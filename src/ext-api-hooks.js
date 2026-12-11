@@ -269,6 +269,75 @@ lastChatOf = () => '', log = () => { }, } = {}) {
         return { ok: true, dir };
     };
     /**
+     * 校验「扩展要当语音发出去的文件」确实在它自己的**数据目录**里。
+     *
+     * 和 `checkExtFile` 唯一的区别是 base 目录：发文件走安装目录
+     * `extensions/<id>/`（市场更新会整目录 rename 覆盖），而语音是扩展异步
+     * 流水线跑出来的产物，必须放用户数据目录 `extension-data/<id>/`——更新
+     * 不动它，备份会带上（见 `extDataRootOf` 的注释）。其余几道关逐条照抄：
+     * `resolve()` 挡 `../`、`realpathSync()` 解软链、大小写不敏感前缀比较
+     * （Windows）、`statSync` 判文件/大小、`DENY_EXT` 判扩展名。
+     *
+     * 复用 `extDataRootOf` 顺带拿到它的 extId 校验（`EXT_ID_RE`）；传
+     * `create:false`，校验不该有「顺手建目录」这种副作用。
+     *
+     * @returns {{ok:true, file:string, bytes:number}|{ok:false, reason:string, internal?:boolean}}
+     */
+    const checkExtDataFile = (extId, input) => {
+        const raw = String(input ?? '').trim();
+        if (!raw)
+            return { ok: false, reason: '语音文件路径是空的' };
+        const rootInfo = extDataRootOf(extId, { create: false });
+        if (!rootInfo.ok) {
+            return {
+                ok: false,
+                reason: String(rootInfo.reason ?? '扩展数据目录不可用'),
+                internal: Boolean(rootInfo.internal),
+            };
+        }
+        const rootRaw = rootInfo.dir;
+        if (!existsSync(rootRaw))
+            return { ok: false, reason: `扩展 ${extId} 的数据目录不存在` };
+        let root;
+        try {
+            root = realpathSync(rootRaw);
+        }
+        catch (e) {
+            return { ok: false, reason: `读不到扩展数据目录：${e?.message ?? e}`, internal: true };
+        }
+        const abs = resolve(root, raw);
+        if (!existsSync(abs))
+            return { ok: false, reason: `文件不存在：${raw}` };
+        let real;
+        try {
+            real = realpathSync(abs);
+        }
+        catch (e) {
+            return { ok: false, reason: `读不到文件：${e?.message ?? e}` };
+        }
+        const lowerRoot = root.toLowerCase();
+        const lowerReal = real.toLowerCase();
+        if (lowerReal !== lowerRoot && !lowerReal.startsWith(lowerRoot.endsWith(sep) ? lowerRoot : lowerRoot + sep)) {
+            return { ok: false, reason: '只能发扩展自己数据目录里的语音' };
+        }
+        let st;
+        try {
+            st = statSync(real);
+        }
+        catch (e) {
+            return { ok: false, reason: `读不到文件信息：${e?.message ?? e}` };
+        }
+        if (!st.isFile())
+            return { ok: false, reason: '只能发文件，不能发目录' };
+        if (st.size > MAX_FILE_BYTES) {
+            return { ok: false, reason: `文件太大（${Math.round(st.size / 1024 / 1024)}MB，上限 20MB）` };
+        }
+        if (DENY_EXT.has(extname(real).toLowerCase())) {
+            return { ok: false, reason: `不许发可执行文件（${extname(real)}）` };
+        }
+        return { ok: true, file: real, bytes: st.size };
+    };
+    /**
      * 把扩展传的相对路径收窄到它自己那一格。
      *
      * **这是本模块唯一的安全边界**，2026-12-04 对抗测试打穿过两轮，写法别简化：
@@ -659,8 +728,10 @@ lastChatOf = () => '', log = () => { }, } = {}) {
             const text = str(body?.text, MAX_TEXT).trim();
             const card = body?.card && typeof body.card === 'object' && !Array.isArray(body.card) ? body.card : null;
             const rawFiles = Array.isArray(body?.files) ? body.files : [];
-            if (!text && !card && !rawFiles.length)
-                return bad('text / files / card 至少给一个');
+            /** 语音只收单个路径字符串（不收数组，避免与 files 的 MAX_FILES 口径打架） */
+            const rawVoice = typeof body?.voice === 'string' ? body.voice.trim() : '';
+            if (!text && !card && !rawFiles.length && !rawVoice)
+                return bad('text / files / card / voice 至少给一个');
             if (rawFiles.length > MAX_FILES)
                 return bad(`一次最多发 ${MAX_FILES} 个文件`);
             if (card) {
@@ -682,6 +753,21 @@ lastChatOf = () => '', log = () => { }, } = {}) {
                     checked.push(v.file);
                 }
             }
+            /**
+             * 语音文件必须在扩展自己的**数据目录**里（不是安装目录，见 `checkExtDataFile`）；
+             * 没绑 extId 的令牌同样不许发——与 files 口径一致。
+             */
+            let voiceFile = '';
+            if (rawVoice) {
+                const extId = String(client?.extId ?? '').trim();
+                if (!extId)
+                    return bad('这个令牌没有绑定扩展，不能发语音', 403, 'forbidden');
+                const v = checkExtDataFile(extId, rawVoice);
+                if (!v.ok) {
+                    return v.internal ? bad(v.reason, 500, 'internal') : bad(v.reason, 400);
+                }
+                voiceFile = v.file;
+            }
             let hasGroupAuthz = true;
             if (scene === 'group') {
                 try {
@@ -695,7 +781,7 @@ lastChatOf = () => '', log = () => { }, } = {}) {
                 }
             }
             const requestId = str(body?.requestId, 80);
-            const out = { ok: true, scene, target, text: null, files: [], card: null };
+            const out = { ok: true, scene, target, text: null, files: [], card: null, voice: null };
             try {
                 const ch = channel().get?.();
                 if (!ch)
@@ -717,7 +803,18 @@ lastChatOf = () => '', log = () => { }, } = {}) {
                     if (!r?.ok)
                         out.ok = false;
                 }
-                /** ③ 卡片：独占一条 */
+                /**
+                 * ③ 语音：走 `channel.sendVoice`（内部已判总开关与试运行，这里不重复判）。
+                 * 只传 `{scene,target,path}`——它的签名没有 `requestId`/`hasGroupAuthz`，
+                 * 照抄 `ch.send` 会带多余键；幂等键本次不处理（另起议题）。
+                 */
+                if (voiceFile) {
+                    const r = await ch.sendVoice({ scene, target, path: voiceFile });
+                    out.voice = { ok: Boolean(r?.ok), id: String(r?.id ?? ''), message: r?.message ?? '' };
+                    if (!r?.ok)
+                        out.ok = false;
+                }
+                /** ④ 卡片：独占一条 */
                 if (card) {
                     const r = await ch.send({
                         scene,
