@@ -8697,23 +8697,330 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
   }
 
   /**
-   * 宿主给脚本的**窄接口**。
+   * `api.llm(prompt, opts)` 的实现（任务 036）：一段提示词换一段文本。
+   *
+   * 边界刻意窄：不挂工具、不开会话、不写任何文件。约束全部在这里判，
+   * **任何异常都转成 `{ok:false, reason}`，绝不抛**——脚本那一侧的 `await`
+   * 不会挂住，宿主也不会被一个写坏的脚本带崩。
+   *
+   * 顺序有讲究：先判长度 → 再判有没有模型服务 → 再选模型 → **最后才扣额度**。
+   * 额度在调模型之前扣（`host.ts:9685` 的注释就是这条教训），但也必须在
+   * 「注定调不动」的几种情况之后扣，否则白烧一次额度。
+   */
+  async function scriptLlm(id, prompt, opts: any = {}) {
+    const started = Date.now();
+    try {
+      const text = String(prompt ?? '');
+      /** 8000 字上限：再长就不是「一句提示词」，而是把整份资料丢给模型 */
+      if (!text.trim()) return { ok: false, reason: 'bad_prompt', message: 'prompt 不能是空的' };
+      if (text.length > 8000) {
+        return { ok: false, reason: 'too_long', message: `prompt 太长（${text.length} 字），上限 8000 字` };
+      }
+      const num = (v, d) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? n : d;
+      };
+      /** 夹而不是拒：脚本写错一个数不该让整次调用失败，但也绝不能真给 999999 */
+      const maxTokens = Math.min(Math.max(Math.round(num(opts?.maxTokens, 800)), 1), 2000);
+      const temperature = Math.min(Math.max(num(opts?.temperature, 0.7), 0), 2);
+      const system = String(opts?.system ?? '').trim().slice(0, 2000)
+        || '你是被一个脚本调用的助手，只输出正文。';
+      const chatId = String(opts?.chatId ?? '');
+      /**
+       * **现取**：插件激活早于宿主把 `llm` 注册进容器，抓成常量会拿到 null，
+       * 然后脚本永远「宿主没暴露模型」（`modelCatalog` 的 `getLlm` 同一个坑）。
+       */
+      const llm = (() => {
+        try { return ctx.get?.('llm'); } catch { return null; }
+      })();
+      if (!llm || typeof llm.stream !== 'function') {
+        return { ok: false, reason: 'no_llm', message: '宿主没有暴露 llm.stream' };
+      }
+      const sel = pickModelFor({
+        byChat: cfg.model?.byChat,
+        byKind: cfg.model?.byKind,
+        defaultSel: cfg.model?.default,
+        chatId,
+        kind: '',
+        globalSel: (() => {
+          try { return ctx.get?.('agentDefaultModel')?.currentSelection?.() || null; } catch { return null; }
+        })(),
+      });
+      if (!sel?.provider || !sel?.model) {
+        return { ok: false, reason: 'no_model', message: '还没选模型' };
+      }
+      /** 额度**在调模型之前**：`!ok` 就早退，别扣完再失败白烧一次 */
+      const q = quota.charge({
+        feature: 'script_llm',
+        per: 'chat',
+        id: chatId || `script:${id}`,
+        bucket: 'script',
+      });
+      if (!q?.ok) return { ok: false, reason: 'quota', message: String(q?.message ?? '额度不够') };
+
+      /** 收流。自己 catch：`llm.stream` 抛错要变成 `exception`，不能冒到外面 */
+      const collect = (async () => {
+        let raw = '';
+        const stream = llm.stream({
+          provider: sel.provider,
+          model: sel.model,
+          system,
+          messages: [{
+            role: 'user',
+            id: (globalThis as any).crypto?.randomUUID?.() || `script-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            content: [{ type: 'text', text }],
+            source: { kind: 'plugin', plugin: 'dsh-roost' },
+          }],
+          maxTokens,
+          temperature,
+        });
+        for await (const chunk of stream) {
+          if (!chunk) continue;
+          if (chunk.type === 'text-delta') raw += String(chunk.text ?? '');
+          if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
+            const f = chunk.reason.failure || {};
+            return { ok: false, reason: 'model_error', message: String(f.message || f.code || '模型报错') };
+          }
+        }
+        return { ok: true, text: raw };
+      })().catch((e) => ({ ok: false, reason: 'exception', message: String(e?.message ?? e) }));
+
+      /**
+       * 30 秒上限。**超时只是本侧放弃**：`llm.stream` 没有取消接口，底层请求
+       * 仍在跑，只是这里不再等它 —— 所以别在注释 / 面板 / 文档里写成「已中断」。
+       *
+       * 用 `timers.after` 而不是裸 `setTimeout`：句柄进生命周期登记表，
+       * 插件卸载时 `clearAll()` 一起清掉（裸定时器在重载后会留着）。
+       * **不主动取消**：句柄一 clear 就再也不会触发，登记表里那条要等 teardown
+       * 才摘得掉；让它自然到点是个已 settle 的空 resolve，代价为零。
+       */
+      const TIMEOUT = Symbol('script-llm-timeout');
+      const gate = new Promise((resolve) => {
+        timers.after(() => resolve(TIMEOUT), 30_000, `脚本 ${id} 的模型超时`);
+      });
+      const got: any = await Promise.race([collect, gate]);
+      if (got === TIMEOUT) {
+        return { ok: false, reason: 'timeout', message: '模型 30 秒没回完，先不等了（底层请求仍在跑）' };
+      }
+      if (!got?.ok) return got;
+      if (!String(got.text ?? '').trim()) {
+        return { ok: false, reason: 'empty', message: '模型没返回内容' };
+      }
+      return { ok: true, text: String(got.text), ms: Date.now() - started };
+    } catch (e) {
+      return { ok: false, reason: 'exception', message: String((e as any)?.message ?? e) };
+    }
+  }
+
+  /**
+   * `api.action(name, payload)` 的实现（任务 036）：三个宿主动作。
+   *
+   * `notify` 只写一条宿主日志；`state` 只读运行状态；`send` **只走 `sendOut`**
+   * —— 直接调 `channels.active().send` 会同时绕过总开关、断线冷却、试运行、
+   * 审核登记、投递账本这五样（见 `sendOut` 的注释）。
+   */
+  async function scriptAction(id, name, payload: any = {}) {
+    try {
+      /**
+       * **第二道权限门**：`buildScriptApi` 已经按声明挡了一层，这里再判一次。
+       * 理由是将来可能有别的路径把 `host` 直接传给 `runInProcessAction`
+       * （比如命令入口、以后新增的自动化入口），那时就没有第一道门了。
+       */
+      const s = scriptOf(id);
+      if (!s || !hasPerm(s.perms, 'panel:action')) {
+        return { ok: false, reason: 'forbidden', message: `脚本 ${id} 没有声明 panel:action` };
+      }
+      const act = String(name ?? '').trim();
+
+      if (act === 'notify') {
+        const text = String(payload?.text ?? '').trim().slice(0, 200);
+        if (!text) return { ok: false, reason: 'bad_payload', message: 'notify 需要非空的 text' };
+        /** 就是一条宿主日志：不写聊天记录、不发消息 */
+        log.info(`[script:${id}] ${text}`);
+        return { ok: true };
+      }
+
+      if (act === 'state') {
+        /** 全部只读，各自兜一层：任何一项取不到都不许把整个动作弄成异常 */
+        let isPaused = false;
+        try { isPaused = Boolean(paused()); } catch { isPaused = false; }
+        let connected = false;
+        try { connected = roostRef?.connected === true; } catch { connected = false; }
+        let model = '';
+        try {
+          /**
+           * 与 `scriptLlm` 用**同一套**回退顺序（含宿主全局默认模型），
+           * 否则会出现「`state` 说没模型、`llm` 却能跑」的自相矛盾。
+           */
+          const sel = pickModelFor({
+            byChat: cfg.model?.byChat,
+            byKind: cfg.model?.byKind,
+            defaultSel: cfg.model?.default,
+            chatId: '',
+            kind: '',
+            globalSel: (() => {
+              try { return ctx.get?.('agentDefaultModel')?.currentSelection?.() || null; } catch { return null; }
+            })(),
+          });
+          model = sel?.provider && sel?.model ? `${sel.provider}::${sel.model}` : '';
+        } catch { model = ''; }
+        return { ok: true, paused: isPaused, connected, bucket: String(lastBucket || ''), model };
+      }
+
+      if (act === 'send') {
+        const chatId = String(payload?.chatId ?? '').trim();
+        if (!chatId) return { ok: false, reason: 'no_chat', message: 'send 需要 chatId' };
+        const text = String(payload?.text ?? '').trim();
+        if (!text) return { ok: false, reason: 'empty_text', message: 'send 需要非空的 text' };
+        const rawScene = payload?.scene;
+        let scene = '';
+        if (rawScene === undefined || rawScene === null || rawScene === '') {
+          /** 缺省按 `group:` 前缀判（真实 chatId 的形态见报告：群聊带这个前缀） */
+          scene = chatId.startsWith('group:') ? 'group' : 'c2c';
+        } else if (rawScene === 'c2c' || rawScene === 'group') {
+          scene = rawScene;
+        } else {
+          return { ok: false, reason: 'bad_scene', message: `不认识的 scene：${String(rawScene)}` };
+        }
+        /** 额度在投递之前：不通过就一条都不发 */
+        const q = quota.charge({ feature: 'script_send', per: 'chat', id: chatId, bucket: 'script' });
+        if (!q?.ok) return { ok: false, reason: 'quota', message: String(q?.message ?? '额度不够') };
+        /** 正文 1200 字上限，与 `deliver` 同口径 */
+        const r = await sendOut({ scene, target: chatId, text: text.slice(0, 1200) });
+        return { ok: Boolean(r?.ok), pending: Boolean(r?.pending), message: String(r?.message ?? '') };
+      }
+
+      return { ok: false, reason: 'unknown_action', message: `脚本没有这个动作：${act}` };
+    } catch (e) {
+      return { ok: false, reason: 'exception', message: String((e as any)?.message ?? e) };
+    }
+  }
+
+  /**
+   * `api.memory` 的实现（任务 036）：**只读**检索，三个方法返回形状统一为
+   * `{ ok, rows, message? }`（脚本作者不必记「哪个是数组、哪个是对象」）。
+   *
+   * 两条硬约束：
+   *   · `chatId` 空 = **全局**（主人 2026-12-12 定），不是「默认查主人私聊」；
+   *   · 返回行**只留白名单字段**：`vec` 是 BLOB，出库既浪费带宽也把向量泄漏
+   *     给脚本；`digest` / `keepUntil` / `evidence` 同理不给。
+   */
+  function scriptMemory(id) {
+    const clip = (r) => ({
+      id: String(r?.id ?? ''),
+      at: Number(r?.at ?? 0),
+      day: String(r?.day ?? ''),
+      chatId: String(r?.chatId ?? ''),
+      sender: String(r?.sender ?? ''),
+      role: String(r?.role ?? ''),
+      text: String(r?.text ?? '').slice(0, 500),
+      kind: String(r?.kind ?? ''),
+      level: String(r?.level ?? ''),
+    });
+    const fail = (e) => ({
+      ok: false,
+      reason: 'exception',
+      message: `脚本 ${id} 记忆检索失败：${String((e as any)?.message ?? e)}`,
+      rows: [],
+    });
+
+    return {
+      /**
+       * 检索。`chatId` 空 = 全局；`from`/`to` 都是 0 时给一个 7 天默认窗口
+       * （全库扫会随库增长越来越慢，而脚本要的多半是「最近的事」）。
+       *
+       * `q` 是**返回结果里的内存过滤**：`inRange` 不支持关键词。所以过滤后
+       * 条数可能少于 `limit` —— 这是预期行为，不是 bug（要精确关键词检索
+       * 得走 `journal.search`，那是有副作用的热路径，不给脚本）。
+       */
+      async search(opts: any = {}) {
+        try {
+          /**
+           * 解构放在 `try` **里面**：调用方传进来的可能是带 getter 的对象，
+           * 解构在参数位抛错会直接冒出去，脚本那一侧的 `await` 就炸了——
+           * 而约定是「任何异常都变成 `{ok:false}`」。
+           */
+          const { chatId = '', from = 0, to = 0, q = '', limit = 20 } = opts || {};
+          const lim = Math.min(Math.max(Math.round(Number(limit) || 20), 1), 50);
+          const now = Date.now();
+          let toAt = Number(to) || 0;
+          let fromAt = Number(from) || 0;
+          if (!toAt) toAt = now;
+          if (!fromAt) fromAt = toAt - 7 * 24 * 3600 * 1000;
+          const key = String(chatId ?? '').trim();
+          /**
+           * 键映射交给 `personaScope.wrapJournal` 统一处理（`inRange` 已在
+           * `PLAN.journal` 登记，见 037）。这里只传逻辑 chatId：隔离关时
+           * 原样透传，开时由包装层转物理键并追加旧键 aliases。
+           */
+          const rows = journal.inRange({
+            from: fromAt,
+            to: toAt,
+            limit: lim,
+            chatId: key,
+          });
+          const kw = String(q ?? '').trim().toLowerCase();
+          const picked = kw
+            ? (rows || []).filter((r) => String(r?.text ?? '').toLowerCase().includes(kw))
+            : (rows || []);
+          return { ok: true, rows: picked.map(clip) };
+        } catch (e) {
+          return fail(e);
+        }
+      },
+
+      /**
+       * 最近 N 条（全局）。`recent` 的签名是 `(chatId, n, kind, aliases)`，
+       * 空 `chatId` 时 `chatKeys()` 返回空数组 → SQL 不带 `chat_id` 过滤
+       * = 全库（已实测）。注意它默认 `kind='chat'`，摘要 / 主动话不在这里。
+       */
+      async recent(n = 10) {
+        try {
+          const lim = Math.min(Math.max(Math.round(Number(n) || 10), 1), 50);
+          return { ok: true, rows: (journal.recent('', lim) || []).map(clip) };
+        } catch (e) {
+          return fail(e);
+        }
+      },
+
+      /** 某一天的全部记录（`day` 形如 `2026-12-12`，本地日） */
+      async byDay(day) {
+        try {
+          const d = String(day ?? '').trim();
+          if (!d) return { ok: false, reason: 'bad_day', message: 'byDay 需要 day（YYYY-MM-DD）', rows: [] };
+          return { ok: true, rows: (journal.byDay(d) || []).map(clip) };
+        } catch (e) {
+          return fail(e);
+        }
+      },
+    };
+  }
+
+  /**
+   * 宿主给脚本的**窄接口**（任务 036）。
    *
    * `buildScriptApi` 只认 `llm` / `action` / `memory` 三个键，**没给就是
-   * `undefined`**（这是 032 的核心设计，不要放宽）。宿主目前没有这三个的
-   * 等价窄接口：
-   *   · `llm` —— 宿主的模型入口是 `ctx.get('llm')` 整个服务与 `systemTurn`
-   *     （跑一整轮带人格的会话），都不是「给一段提示词拿一段文本」的窄接口；
-   *   · `action` —— 没有「宿主动作」这一层可回调；
-   *   · `memory` —— `memory` 对象带写方法，直接给等于把写入权限也给了。
-   * 所以这里返回 `{}`：声明了 `llm` / `panel:action` / `memory:read` 的脚本，
-   * 对应 `api.*` 一律是 `undefined`，权限声明落空而不是被宿主全量对象兜底。
+   * `undefined`**（032 的核心设计，不要放宽）。这里给的是三个**收窄过的**
+   * 实现，不是宿主对象：
+   *   · `llm`    —— 一段提示词换一段文本（`scriptLlm`）：8000 字 / 2000 tokens
+   *                 / 30 秒上限，额度前置；
+   *   · `action` —— `notify` / `state` / `send` 三个动作（`scriptAction`），
+   *                 发送只走 `sendOut`；
+   *   · `memory` —— 只读检索（`scriptMemory`），返回行裁掉 `vec` 等字段。
    *
-   * 留这个函数（而不是在调用点写 `{}`）是为了让「以后哪天真有窄接口了」只有
-   * 一个地方要改；`script-wire.test.js` 的 T12 钉住它不许把整个 host 塞进去。
+   * **三个函数体里一律现取依赖**（`cfg` / `ctx.get('llm')` / `journal` /
+   * `quota`）：`scriptHostOf` 会在预热、面板动作、命令三个入口被反复调用，
+   * 而这些值在运行期都会变（面板改配置、插件重载、人格隔离开关）。闭包抓死
+   * 就是「面板改了不生效 / 重载后拿到旧实例」那类静默失效。
+   *
+   * `script-wire.test.js` 的 T12 钉住「不许拿整个 host 兜底」这一条。
    */
   function scriptHostOf(id) {
-    return {};
+    return {
+      llm: (prompt, opts) => scriptLlm(id, prompt, opts),
+      action: (name, payload) => scriptAction(id, name, payload),
+      memory: scriptMemory(id),
+    };
   }
 
   /** 预热一个脚本。`script:true` **不能漏**：漏了总闸就失效（见 `ensureActions`） */

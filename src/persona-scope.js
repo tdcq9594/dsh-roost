@@ -181,6 +181,13 @@ export const PLAN = {
         /** 对外写方法是 add；insert / searchTerms / withVec 是底层内部方法，不暴露，不用包 */
         add: ['row:0', null, 'write'],
         recent: [0, 3, 'read'], listChat: [0, 2, 'read'], digests: [0, 2, 'read'],
+        /**
+         * `inRange({from, to, limit, chatId, aliases})`：按会话的时间区间查询，
+         * chatId 与 aliases 都在**第一个对象参数**里（下标 0，obj 形式）。
+         * 漏登记的后果同样是静默失效——036 之前就是因为没登记，只好在调用点
+         * 自己算 `scopeKey()`，别人再调一次又忘，就查不到还看不出错。
+         */
+        inRange: ['obj:0', 'obj:0', 'read'],
         recentTimeline: [0, 'obj:1', 'read'], top: [0, 'obj:1', 'read'],
         /**
          * `recentChat(chatId, {limit, aliases})`：chatId 在第一个参数，别名在第二个。
@@ -192,6 +199,16 @@ export const PLAN = {
         invalidated: ['obj:0', 'obj:0', 'read'],
         forget: ['obj:0', null, 'write'],
         clearChat: [0, null, 'write'], purgeChat: [0, null, 'write'],
+        /**
+         * **不登记，且不要"顺手补齐"**：
+         * - `byDay(day)`：签名里没有 chatId，是"某一天的全库记录"，每日整理
+         *   （consolidate）、面板统计、脚本 `memory.byDay` 都靠它。一旦登记，
+         *   按位置写（`[0, 0, 'read']`）会把日期串当 chatId 映射，结果恒空；
+         *   按对象写（`'obj:0'`）则因为日期串没有 `.chatId`、`chatAt` 取到空串，
+         *   整条规则被 `wrap()` 静默跳过——看似没事，只是运气，规则表里不该有它。
+         * - `get(id)` / `activeIds(ids)`：按行 id，不涉及会话。
+         * - `scanChats()` / `rekey()`：维护类（统计、账号迁移），包了会坏事。
+         */
     },
     graph: {
         nowEdges: ['obj:0', 'obj:0', 'read'], entities: ['obj:0', 'obj:0', 'read'],
