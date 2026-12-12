@@ -78,12 +78,12 @@ export const SCRIPT_PERM_INFO = Object.freeze({
     risk: '可以访问外部网络（仍过宿主的内网 / 元数据地址拦截）。它能把你的对话内容发出去。',
   },
   llm: {
-    label: '宿主模型通道',
-    risk: '可以调用宿主的模型（花的是你的额度），并看到宿主给它的提示词。',
+    label: '宿主模型',
+    risk: '可以调用模型（花你的额度，单次 800 tokens 上限、30 秒超时）。',
   },
   'panel:action': {
     label: '面板动作',
-    risk: '可以在面板上挂按钮，并让宿主代它执行脚本自己声明的其它动作。',
+    risk: '可以被面板/命令调用，能发通知、读运行状态，还能以她的身份往指定会话发消息。',
   },
   'context:inject': {
     label: '每轮上下文',
@@ -91,7 +91,7 @@ export const SCRIPT_PERM_INFO = Object.freeze({
   },
   'memory:read': {
     label: '只读记忆',
-    risk: '可以检索她的记忆与日记（只读，不能改）。这是最私密的一类数据。',
+    risk: '可以检索全部会话的日记（只读、不含向量）。',
   },
 });
 
