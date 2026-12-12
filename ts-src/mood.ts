@@ -51,6 +51,14 @@ export const LOW = 0.4;
 export const HIGH = 0.8;
 
 /**
+ * 心情历史最多留多少条（039 · 1.7）。
+ *
+ * 200 条 × 约 60 字节 ≈ 12 KB，跟 `mood.json` 一起整文件重写也不心疼。
+ * 再多就不是「这一周怎么变的」，而是一份没人看的日志。
+ */
+export const MOOD_HISTORY_MAX = 200;
+
+/**
  * 有人说话时，精力和社交意愿往哪儿靠、靠多快。
  *
  * 为什么不是线性 `+0.1 / +0.15`：那样**三条消息就顶满 1.0**，
@@ -222,6 +230,41 @@ function readEmotions(raw) {
   return out;
 }
 
+/**
+ * 读盘上的心情历史（039 · 1.7）。
+ *
+ * 三条硬规则：
+ *   · **非法条目丢弃**——不是对象、没有可用 `at` 的一律不认（`at` 是排序键，
+ *     没有它就等于一条永远排不上位置的行，留着只会污染面板）；
+ *   · **字段缺失用当前值兜底**——老版本写下的行可能只有 valence，
+ *     补上当前 energy/sociability 比显示 0 更接近真相；
+ *   · **按 at 升序、只留最后 200 条**——裁最旧的。
+ *
+ * @param {any} rawHistory 盘上的 `history`
+ * @param {{valence:number, energy:number, sociability:number}} fallback 当前值
+ */
+function readHistory(rawHistory, fallback) {
+  if (!Array.isArray(rawHistory)) return [];
+  const out = [];
+  for (const it of rawHistory) {
+    if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+    const at = Number(it.at);
+    if (!Number.isFinite(at) || at <= 0) continue;
+    const v = Number(it.valence);
+    const e = Number(it.energy);
+    const s = Number(it.sociability);
+    out.push({
+      at,
+      valence: Number.isFinite(v) ? clamp(v, -1, 1) : fallback.valence,
+      energy: Number.isFinite(e) ? clamp(e, 0, 1) : fallback.energy,
+      sociability: Number.isFinite(s) ? clamp(s, 0, 1) : fallback.sociability,
+      reason: String(it.reason ?? '').slice(0, 60),
+    });
+  }
+  out.sort((a, b) => a.at - b.at);
+  return out.length > MOOD_HISTORY_MAX ? out.slice(out.length - MOOD_HISTORY_MAX) : out;
+}
+
 export function createMood(opts = null) {
   /** 3.5：参数现读。两种传法都收：`createMood({ cfgOf })`（与其它模块一致）或直接传函数 */
   const cfgOf = opts && typeof opts === 'object' ? opts.cfgOf : opts;
@@ -249,7 +292,14 @@ export function createMood(opts = null) {
          * 一个字节都不会变。
          */
         emotions: readEmotions(raw?.emotions),
+        /**
+         * 心情历史（039 · 1.7）。老文件没有 → 空数组，`save()` 里同样省掉这个键，
+         * 所以「从没记过历史」的部署升级后 `mood.json` 逐字节不变。
+         * 必须排在最后：键序就是落盘顺序，挪位置会让老文件无谓地变一次。
+         */
+        history: [],
       };
+      cache.history = readHistory(raw?.history, cache);
     } catch {
       cache = {
         valence: 0,
@@ -259,6 +309,7 @@ export function createMood(opts = null) {
         reasonAt: 0,
         reason: '',
         emotions: {},
+        history: [],
       };
     }
     return cache;
@@ -285,18 +336,54 @@ export function createMood(opts = null) {
       }
       m.emotions = kept;
       /**
+       * 历史同样按 `at` 升序只留最后 200 条。
+       *
+       * `pushHistory()` 已经裁过一次，这里再裁一次是防**从盘上读进来的**
+       * 超长历史（手改过、或老版本上限更大）——写盘前必须夹住，
+       * 否则文件会一直长下去。
+       */
+      m.history = readHistory(m.history, m);
+      const out: any = { ...m };
+      /**
        * 没有自定义情绪项就**不写这个键**：`mood.json` 是运行期状态，
        * 但老部署不该因为升级多出一个空字段（字节级「默认不变」）。
+       * 历史同理——**从没记过就不写 `history` 键**。
        */
-      if (!Object.keys(m.emotions).length) {
-        const { emotions, ...rest } = m;
-        writeJsonAtomic(file(), rest);
-        return;
-      }
-      writeJsonAtomic(file(), m);
+      if (!Object.keys(out.emotions).length) delete out.emotions;
+      if (!out.history.length) delete out.history;
+      writeJsonAtomic(file(), out);
     } catch {
       /* 存不下就算了，不能因为情绪把这一轮弄挂 */
     }
+  }
+
+  /**
+   * 记一条历史（039 · 1.7）。
+   *
+   * **只由 `feedback` / `touched`（冷却外）/ `set` 调**，`decay()` 绝不调：
+   * 衰减是每个 `get()` 都会跑的连续函数，记进去等于每次刷新都多一条，
+   * 200 条上限会被噪声一天就吃满。
+   */
+  function pushHistory(m) {
+    m.history.push({
+      at: Date.now(),
+      valence: m.valence,
+      energy: m.energy,
+      sociability: m.sociability,
+      reason: String(m.reason ?? '').slice(0, 60),
+    });
+    if (m.history.length > MOOD_HISTORY_MAX) m.history.splice(0, m.history.length - MOOD_HISTORY_MAX);
+  }
+
+  /**
+   * 对外形状：**不带 `history`**。
+   *
+   * `get()` 的返回值会进 `/mood` 快照、也会经 `moodOf()` 进提示词，
+   * 带上 200 条历史等于每轮都往 prompt 里塞十几 KB。要历史走 `history()`。
+   */
+  function publicOf(m) {
+    const { history, ...rest } = m;
+    return rest;
   }
 
   /**
@@ -366,9 +453,9 @@ export function createMood(opts = null) {
   }
 
   return {
-    /** 当前状态（先衰减再返回） */
+    /** 当前状态（先衰减再返回）。**不带历史**，见 `publicOf` */
     get() {
-      return { ...decay() };
+      return publicOf(decay());
     },
 
     /** 注入用的一句话 */
@@ -385,7 +472,7 @@ export function createMood(opts = null) {
     feedback(kind) {
       const k = normalizeFeedback(kind);
       const m = decay();
-      if (!k) return { ...m, applied: false };
+      if (!k) return { ...publicOf(m), applied: false };
       if (k === 'LIKE') {
         m.valence = clamp(m.valence + 0.25, -1, 1);
         m.sociability = clamp(m.sociability + 0.1, 0, 1);
@@ -397,8 +484,10 @@ export function createMood(opts = null) {
       }
       m.reasonAt = Date.now();
       m.updatedAt = Date.now();
+      /** 记录点 1/3：真被点赞/点踩了才记（认不出来的在上面已经返回） */
+      pushHistory(m);
       save();
-      return { ...m, applied: true };
+      return { ...publicOf(m), applied: true };
     },
 
     /**
@@ -410,14 +499,20 @@ export function createMood(opts = null) {
      */
     touched() {
       const now = Date.now();
-      if (now - lastTouchAt < TOUCH_COOLDOWN) return { ...load() };
+      if (now - lastTouchAt < TOUCH_COOLDOWN) return publicOf(load());
       lastTouchAt = now;
       const m = decay();
       m.energy = clamp(rise(m.energy, TOUCH_TARGET.energy, TOUCH_RATE.energy), 0, 1);
       m.sociability = clamp(rise(m.sociability, TOUCH_TARGET.sociability, TOUCH_RATE.sociability), 0, 1);
       m.updatedAt = now;
+      /**
+       * 记录点 2/3：**必须在冷却判断之后**。
+       * 冷却期内连 `updatedAt` 都不动，当然也不能留一条历史——
+       * 否则一场 10 分钟的对话会往历史里塞几十条一样的行。
+       */
+      pushHistory(m);
       save();
-      return { ...m };
+      return publicOf(m);
     },
 
     /**
@@ -430,12 +525,15 @@ export function createMood(opts = null) {
     set(patch: any = {}) {
       const { valence, energy, sociability, reason } = patch || {};
       const m = decay();
-      if (Number.isFinite(valence)) m.valence = clamp(Number(valence), -1, 1);
-      if (Number.isFinite(energy)) m.energy = clamp(Number(energy), 0, 1);
-      if (Number.isFinite(sociability)) m.sociability = clamp(Number(sociability), 0, 1);
+      /** 真有值被写进去才记历史：空 patch / 全是非法值不该留下一条「什么都没变」 */
+      let changed = false;
+      if (Number.isFinite(valence)) { m.valence = clamp(Number(valence), -1, 1); changed = true; }
+      if (Number.isFinite(energy)) { m.energy = clamp(Number(energy), 0, 1); changed = true; }
+      if (Number.isFinite(sociability)) { m.sociability = clamp(Number(sociability), 0, 1); changed = true; }
       if (reason) {
         m.reason = String(reason).slice(0, 60);
         m.reasonAt = Date.now();
+        changed = true;
       }
       const items = emotionItemsOf(cfgOf);
       if (items.length) {
@@ -447,11 +545,42 @@ export function createMood(opts = null) {
           next[it.key] = clamp(v, 0, 1);
           hit = true;
         }
-        if (hit) m.emotions = next;
+        if (hit) { m.emotions = next; changed = true; }
       }
       m.updatedAt = Date.now();
+      /** 记录点 3/3：真正改了值才记 */
+      if (changed) pushHistory(m);
       save();
-      return { ...m };
+      return publicOf(m);
+    },
+
+    /**
+     * 面板用：最近的心情变化（039 · 1.7）。
+     *
+     * **倒序（新→旧）**，最多 `limit` 条（默认 200 = 全量）。
+     * 返回的是副本，调用方改了不会污染缓存。
+     *
+     * @param {{limit?:number}} [opts]
+     * @returns {Array<{at:number, valence:number, energy:number, sociability:number, reason:string}>}
+     */
+    history({ limit = MOOD_HISTORY_MAX }: any = {}) {
+      const all = [...load().history].sort((a, b) => a.at - b.at);
+      const n = Number.isFinite(Number(limit)) ? Math.max(0, Math.floor(Number(limit))) : MOOD_HISTORY_MAX;
+      const newestFirst = all.reverse();
+      return n > 0 ? newestFirst.slice(0, n) : newestFirst;
+    },
+
+    /**
+     * 清空历史，**不动当前心情**。
+     *
+     * 面板那个「清空心情历史」按钮调的就是它。`mood.json` 里的 `history` 键
+     * 会被省掉（空数组不写键），文件回到「没有历史」的形态。
+     */
+    clearHistory() {
+      const m = load();
+      m.history = [];
+      save();
+      return { cleared: true };
     },
 
     /** 配置里声明了哪些自定义情绪项（键名）。`parseMoodMark` 靠它认标记里的键 */
