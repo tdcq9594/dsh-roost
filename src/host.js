@@ -9113,18 +9113,15 @@ export function apply(ctx) {
                             fromAt = toAt - 7 * 24 * 3600 * 1000;
                         const key = String(chatId ?? '').trim();
                         /**
-                         * 人格隔离的物理键映射**自己算**：`inRange` 没登记在 `persona-scope`
-                         * 的 `PLAN.journal` 里（那边只包 recent / listChat / top / search 等），
-                         * 所以 `journal.inRange` 是裸函数，传逻辑键在人格隔离开启后查不到。
-                         * `scopeKey()` 是幂等的（已带分隔符就原样返回），隔离关着时也原样
-                         * 返回，所以这两条路径都对。
+                         * 键映射交给 `personaScope.wrapJournal` 统一处理（`inRange` 已在
+                         * `PLAN.journal` 登记，见 037）。这里只传逻辑 chatId：隔离关时
+                         * 原样透传，开时由包装层转物理键并追加旧键 aliases。
                          */
                         const rows = journal.inRange({
                             from: fromAt,
                             to: toAt,
                             limit: lim,
-                            chatId: key ? personaScope.scopeKey(key) : '',
-                            aliases: key ? personaScope.legacyKeys(key) : [],
+                            chatId: key,
                         });
                         const kw = String(q ?? '').trim().toLowerCase();
                         const picked = kw
