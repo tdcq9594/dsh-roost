@@ -707,7 +707,18 @@ export function createActions(args) {
   }
 });
 
-test('T12 宿主窄接口：脚本声明的 llm / panel:action / memory:read 拿到 undefined', async () => {
+/**
+ * 任务 036 改了这条的语义。
+ *
+ * 035 时 `scriptHostOf()` 返回 `{}`，三个键全是 `undefined`，所以断言写成
+ * 「全空」。036 给了三个**收窄过的**实现，于是这条从「全空」改成
+ * **「给了，但只给窄的」**：
+ *   · 宿主侧：`api` 的键集合**恰好**是 `action / llm / memory`（没声明 `fs:data` /
+ *     `http` 就没有，宿主内部的 `cfg` / `sendOut` / `journal` 一个都不许漏进来）；
+ *   · 模块侧（`host: {}`）：三个键仍然是 `undefined` —— 这条守的「不许拿整个
+ *     host 兜底」没有放宽，只是宿主侧现在真给了。
+ */
+test('T12 宿主窄接口：只给 llm / action / memory 三个键，且不许拿整个 host 兜底', async () => {
   const s = installScript({
     permissions: ['llm', 'panel:action', 'memory:read'],
     dataDir: tmpDir(),
@@ -715,7 +726,15 @@ test('T12 宿主窄接口：脚本声明的 llm / panel:action / memory:read 拿
 export function createActions({ api }) {
   return {
     async probe() {
-      return { ok: true, llm: api.llm === undefined, action: api.action === undefined, memory: api.memory === undefined };
+      return {
+        ok: true,
+        data: {
+          llm: typeof api.llm,
+          action: typeof api.action,
+          memory: typeof api.memory,
+          keys: Object.keys(api).sort(),
+        },
+      };
     },
   };
 }
@@ -723,16 +742,32 @@ export function createActions({ api }) {
   });
   const h = await bootHost({ dataDir: s.dataDir });
   try {
-    /** 走真宿主：`scriptHostOf()` 返回 `{}`，三个窄接口一个都拿不到 */
+    /** 走真宿主：036 起三个键都有真实现，但只有这三个 */
     const r = await panelAction(h, s.id, 'probe');
     assert.equal(r.status, 200);
-    assert.equal(r.body.data, null, '动作返回对象里没有 data 时面板拿 null');
+    assert.deepEqual(r.body.data, {
+      llm: 'function',
+      action: 'function',
+      memory: 'object',
+      keys: ['action', 'llm', 'memory'],
+    }, '声明了三个权限就该拿到三个窄接口，多一个键都是泄漏');
+    /**
+     * 模块侧仍然钉「不许兜底」：宿主什么都不给时，权限声明必须落空。
+     * 这条**不能删**——它才是 032 那条设计的守卫。
+     *
+     * **先清模块缓存**：`createActions` 的产物按内容指纹缓存，上一次（真宿主）
+     * 那次已经带着三个窄接口建好了；不清的话这次拿到的还是那份，测不到
+     * 「宿主没给」这一面。
+     */
+    clearInProcessCache(s.id);
     const viaModule = await runInProcessAction({
       id: s.id, root: s.root, entry: s.entry, action: 'probe',
       script: true, perms: s.permissions, dataDir: s.dataDir, host: {}, cfg: { scripts: { enabled: true } },
     });
-    assert.deepEqual(viaModule.result, { ok: true, llm: true, action: true, memory: true },
-      '宿主没给窄接口时权限声明必须落空（不许拿整个 host 兜底）');
+    assert.deepEqual(viaModule.result, {
+      ok: true,
+      data: { llm: 'undefined', action: 'undefined', memory: 'undefined', keys: [] },
+    }, '宿主没给窄接口时权限声明必须落空（不许拿整个 host 兜底）');
   } finally {
     h.done();
     clearInProcessCache(s.id);
