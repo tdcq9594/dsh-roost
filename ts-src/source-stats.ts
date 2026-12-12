@@ -50,6 +50,116 @@ export function sourcesOf(row) {
   return [UNKNOWN_SOURCE];
 }
 
+/* ==========================================================================
+ * 场景维度（039 · 1.3）
+ *
+ * 任务书原话是「加 platform 维度」，但那不成立：`journal` 表没有 platform /
+ * channel 列，编一个出来就是假数据。真实可得的是 **`chat_id` 前缀**——
+ * `group:` / `c2c:` / `guild:`（与 `inbound.ts` 的会话键同一套口径）。
+ * 用户真正会问的是「她记的群里的多还是私聊多」，那就是场景。
+ *
+ * **`guild:` 必须先判**：写成 `includes('group')` 会把频道吞进群聊。
+ * 这里统一用 `startsWith`，且顺序写死（guild → group → c2c）。
+ * ======================================================================== */
+
+/** 场景名（固定四档，面板按这个顺序排） */
+export const SCENES = Object.freeze(['group', 'c2c', 'guild', 'unknown']);
+
+/** 场景显示名 */
+export const SCENE_LABELS = Object.freeze({
+  group: '群聊',
+  c2c: '私聊',
+  guild: '频道',
+  [UNKNOWN_SOURCE]: '未知',
+});
+
+/**
+ * 从 chatId 前缀判场景。判不出（空串 / 无前缀 / `dm:` 等其它会话键）→ unknown。
+ *
+ * @param {string} chatId
+ * @returns {'group'|'c2c'|'guild'|'unknown'}
+ */
+export function sceneOf(chatId) {
+  const s = String(chatId ?? '').trim();
+  /** 顺序不能换：`guild:` 若排在 `group:` 之后，虽然 startsWith 不会误吞，
+   *  但有人把它改成 includes 时就会——先把最容易误吞的那条钉在最前 */
+  if (s.startsWith('guild:')) return 'guild';
+  if (s.startsWith('group:')) return 'group';
+  if (s.startsWith('c2c:')) return 'c2c';
+  return UNKNOWN_SOURCE;
+}
+
+/**
+ * 一行属于哪些场景。返回数组，为将来「一条记忆跨多个场景」留口
+ * （与 `sourcesOf` 同形）。
+ */
+export function scenesOf(row) {
+  if (!row || typeof row !== 'object') return [UNKNOWN_SOURCE];
+  return [sceneOf(row.chatId ?? row.chat_id ?? '')];
+}
+
+/**
+ * 一行是否可计入（有正文）。**与 `sourceStats` 共用**——这是口径一致的
+ * 唯一保证：两个函数都只认这一个判据。
+ */
+function usableRow(row) {
+  return Boolean(row) && Boolean(String(row?.text ?? '').trim());
+}
+
+/**
+ * journal 行落哪个桶。**与 `sourceStats` 共用**。
+ * @returns {'digest'|'episodes'|''} 空串 = 这类行不计
+ */
+function journalBucket(row) {
+  const kind = String(row.kind ?? '');
+  const role = String(row.role ?? '');
+  if (kind === 'digest' || role === 'digest') return 'digest';
+  if (kind === 'chat' || role === 'user' || role === 'bot') return 'episodes';
+  return '';
+}
+
+/**
+ * 按场景统计。**计数口径与 `sourceStats` 逐条相同**（同一套 `usableRow` /
+ * `journalBucket`），只是分组键从 `src` 换成场景。
+ *
+ * 扩展记忆没有 chatId → 一律落 `unknown`（不编造场景）。
+ *
+ * @returns {Array<{scene,label,extFacts,episodes,digest,total}>} 按场景名排序，
+ *          只回有数据的行（不产生 0 条的空行，与 `sourceStats` 同）
+ */
+export function sceneStats({ extRows = [], journals = [] }: any = {}) {
+  const counts = new Map();
+  const ensure = (scene) => {
+    if (!counts.has(scene)) {
+      counts.set(scene, { scene, label: SCENE_LABELS[scene] || scene, extFacts: 0, episodes: 0, digest: 0, total: 0 });
+    }
+    return counts.get(scene);
+  };
+  const count = (row, kind) => {
+    for (const sc of scenesOf(row)) {
+      const c = ensure(sc);
+      c[kind]++;
+      c.total++;
+    }
+  };
+
+  for (const group of Array.isArray(extRows) ? extRows : []) {
+    const extId = String(group?.extId ?? '');
+    for (const row of Array.isArray(group?.rows) ? group.rows : []) {
+      if (!usableRow(row)) continue;
+      count({ ...row, extId: row.extId || extId }, 'extFacts');
+    }
+  }
+
+  for (const row of Array.isArray(journals) ? journals : []) {
+    if (!usableRow(row)) continue;
+    const bucket = journalBucket(row);
+    if (bucket) count(row, bucket);
+  }
+
+  return [...counts.values()].sort((a, b) => a.scene.localeCompare(b.scene));
+}
+
 /**
  * 纯统计。输入都是已读好的数据：
  *   extRows: extMemoryStore.listAll() 的 [{extId, rows:[{src,text,...}]}]
@@ -76,17 +186,15 @@ export function sourceStats({ extRows = [], journals = [], labels = {} }: any = 
   for (const group of Array.isArray(extRows) ? extRows : []) {
     const extId = String(group?.extId ?? '');
     for (const row of Array.isArray(group?.rows) ? group.rows : []) {
-      if (!row || !String(row.text ?? '').trim()) continue;
+      if (!usableRow(row)) continue;
       count({ ...row, extId: row.extId || extId }, 'extFacts');
     }
   }
 
   for (const row of Array.isArray(journals) ? journals : []) {
-    if (!row || !String(row.text ?? '').trim()) continue;
-    const kind = String(row.kind ?? '');
-    const role = String(row.role ?? '');
-    if (kind === 'digest' || role === 'digest') count(row, 'digest');
-    else if (kind === 'chat' || role === 'user' || role === 'bot') count(row, 'episodes');
+    if (!usableRow(row)) continue;
+    const bucket = journalBucket(row);
+    if (bucket) count(row, bucket);
   }
 
   return [...counts.values()].sort((a, b) => a.source.localeCompare(b.source));
