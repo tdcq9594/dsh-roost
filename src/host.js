@@ -8839,22 +8839,34 @@ export function apply(ctx) {
          */
         async function scriptLlm(id, prompt, opts = {}) {
             const started = Date.now();
+            /**
+             * 040：把「超上下文」从普通异常里挑出来。**只认明确短语**——
+             * 裸的 `token` / `too long` 不算（限频、鉴权、队列满的 500 里也常有这两个词），
+             * 认不出的一律走 `exception`，不许把普通失败说成 `context_overflow`。
+             *
+             * 注意：这里**不能出现引号**（如 `model's`）——`test/timers.test.js` 的静态
+             * mask 不认正则字面量，会把引号当字符串起点，把后面真正的 `setTimeout(` 一起抹掉。
+             */
+            const isContextOverflow = (m) => /(context[ _-]?(length|window|limit)|maximum context|too many tokens|token limit|reduce the length of (the )?(messages|prompt)|(prompt|input|request) is too long|exceeds? (the )?(model|maximum|context|allowed))/i.test(m);
             try {
                 const text = String(prompt ?? '');
-                /** 8000 字上限：再长就不是「一句提示词」，而是把整份资料丢给模型 */
+                /**
+                 * 040：只挡空，**不设长度上限**。长资料是脚本的正常用法；真超模型上下文
+                 * 由模型侧报错，再翻译成 `context_overflow`（见下面的 catch）。
+                 */
                 if (!text.trim())
                     return { ok: false, reason: 'bad_prompt', message: 'prompt 不能是空的' };
-                if (text.length > 8000) {
-                    return { ok: false, reason: 'too_long', message: `prompt 太长（${text.length} 字），上限 8000 字` };
-                }
-                const num = (v, d) => {
-                    const n = Number(v);
-                    return Number.isFinite(n) ? n : d;
-                };
-                /** 夹而不是拒：脚本写错一个数不该让整次调用失败，但也绝不能真给 999999 */
-                const maxTokens = Math.min(Math.max(Math.round(num(opts?.maxTokens, 800)), 1), 2000);
-                const temperature = Math.min(Math.max(num(opts?.temperature, 0.7), 0), 2);
-                const system = String(opts?.system ?? '').trim().slice(0, 2000)
+                /**
+                 * 040：**不夹**。缺省仍是 800；非法值（NaN / <=0）回默认；其余原样透传，
+                 * 由模型侧决定行不行——「传了 5000 却只得到 2000」这种静默降级不再出现。
+                 */
+                const rawMt = Number(opts?.maxTokens);
+                const maxTokens = Number.isFinite(rawMt) && rawMt > 0 ? Math.round(rawMt) : 800;
+                /** 同样不夹：负数 / 超范围原样交给模型，报错就如实转 `{ok:false}` */
+                const rawTemp = Number(opts?.temperature);
+                const temperature = Number.isFinite(rawTemp) ? rawTemp : 0.7;
+                /** 040：`system` 不截断，整段透传（长度由模型侧判定） */
+                const system = String(opts?.system ?? '').trim()
                     || '你是被一个脚本调用的助手，只输出正文。';
                 const chatId = String(opts?.chatId ?? '');
                 /**
@@ -8922,11 +8934,23 @@ export function apply(ctx) {
                             raw += String(chunk.text ?? '');
                         if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
                             const f = chunk.reason.failure || {};
-                            return { ok: false, reason: 'model_error', message: String(f.message || f.code || '模型报错') };
+                            const msg = String(f.message || f.code || '模型报错');
+                            /** 040：模型用 finish 报超上下文时同样翻译（判定同一套短语，不额外放宽） */
+                            if (isContextOverflow(msg)) {
+                                return { ok: false, reason: 'context_overflow', message: `超出模型上下文：prompt ${text.length} 字；模型侧：${msg}` };
+                            }
+                            return { ok: false, reason: 'model_error', message: msg };
                         }
                     }
                     return { ok: true, text: raw };
-                })().catch((e) => ({ ok: false, reason: 'exception', message: String(e?.message ?? e) }));
+                })().catch((e) => {
+                    const msg = String(e?.message ?? e);
+                    /** 040：`llm.stream` 直接抛的超上下文 → `context_overflow`；其余照旧 `exception` */
+                    if (isContextOverflow(msg)) {
+                        return { ok: false, reason: 'context_overflow', message: `超出模型上下文：prompt ${text.length} 字；模型侧：${msg}` };
+                    }
+                    return { ok: false, reason: 'exception', message: msg };
+                });
                 /**
                  * 30 秒上限。**超时只是本侧放弃**：`llm.stream` 没有取消接口，底层请求
                  * 仍在跑，只是这里不再等它 —— 所以别在注释 / 面板 / 文档里写成「已中断」。
@@ -9045,12 +9069,20 @@ export function apply(ctx) {
                     else {
                         return { ok: false, reason: 'bad_scene', message: `不认识的 scene：${String(rawScene)}` };
                     }
+                    /**
+                     * 040：**不静默截断**。上限仍是 1200（与 `deliver` 同口径，本次只改行为
+                     * 不改数值），但超了如实拒，让脚本自己分段——截断后发出等于悄悄改了
+                     * 脚本想说的话。判定放在扣额度**之前**：注定发不出去的请求不该白烧额度
+                     * （与 `scriptLlm` 里「先判长度 → 最后才扣额度」同一条教训）。
+                     */
+                    if (text.length > 1200) {
+                        return { ok: false, reason: 'too_long', message: `正文 ${text.length} 字，上限 1200（与投递链路同口径）；请分段发送` };
+                    }
                     /** 额度在投递之前：不通过就一条都不发 */
                     const q = quota.charge({ feature: 'script_send', per: 'chat', id: chatId, bucket: 'script' });
                     if (!q?.ok)
                         return { ok: false, reason: 'quota', message: String(q?.message ?? '额度不够') };
-                    /** 正文 1200 字上限，与 `deliver` 同口径 */
-                    const r = await sendOut({ scene, target: chatId, text: text.slice(0, 1200) });
+                    const r = await sendOut({ scene, target: chatId, text });
                     return { ok: Boolean(r?.ok), pending: Boolean(r?.pending), message: String(r?.message ?? '') };
                 }
                 return { ok: false, reason: 'unknown_action', message: `脚本没有这个动作：${act}` };
@@ -9102,8 +9134,13 @@ export function apply(ctx) {
                          * 解构在参数位抛错会直接冒出去，脚本那一侧的 `await` 就炸了——
                          * 而约定是「任何异常都变成 `{ok:false}`」。
                          */
-                        const { chatId = '', from = 0, to = 0, q = '', limit = 20 } = opts || {};
-                        const lim = Math.min(Math.max(Math.round(Number(limit) || 20), 1), 50);
+                        const { chatId = '', from = 0, to = 0, q = '', limit = 20, offset = 0 } = opts || {};
+                        /**
+                         * 040：**去掉 50 条上限**、支持 `offset` 翻页。只夹下界（至少 1 条、
+                         * offset 不为负），上界交给调用方——脚本要 200 条就给 200 条。
+                         */
+                        const lim = Math.max(1, Math.round(Number(limit) || 20));
+                        const off = Math.max(0, Math.round(Number(offset) || 0));
                         const now = Date.now();
                         let toAt = Number(to) || 0;
                         let fromAt = Number(from) || 0;
@@ -9121,13 +9158,14 @@ export function apply(ctx) {
                             from: fromAt,
                             to: toAt,
                             limit: lim,
+                            offset: off,
                             chatId: key,
                         });
                         const kw = String(q ?? '').trim().toLowerCase();
                         const picked = kw
                             ? (rows || []).filter((r) => String(r?.text ?? '').toLowerCase().includes(kw))
                             : (rows || []);
-                        return { ok: true, rows: picked.map(clip) };
+                        return { ok: true, rows: picked.map(clip), offset: off, limit: lim };
                     }
                     catch (e) {
                         return fail(e);
