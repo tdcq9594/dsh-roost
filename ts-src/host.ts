@@ -8848,13 +8848,19 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         try { connected = roostRef?.connected === true; } catch { connected = false; }
         let model = '';
         try {
+          /**
+           * 与 `scriptLlm` 用**同一套**回退顺序（含宿主全局默认模型），
+           * 否则会出现「`state` 说没模型、`llm` 却能跑」的自相矛盾。
+           */
           const sel = pickModelFor({
             byChat: cfg.model?.byChat,
             byKind: cfg.model?.byKind,
             defaultSel: cfg.model?.default,
             chatId: '',
             kind: '',
-            globalSel: null,
+            globalSel: (() => {
+              try { return ctx.get?.('agentDefaultModel')?.currentSelection?.() || null; } catch { return null; }
+            })(),
           });
           model = sel?.provider && sel?.model ? `${sel.provider}::${sel.model}` : '';
         } catch { model = ''; }
