@@ -226,18 +226,16 @@ async function runPendingEffects(ctx) {
 }
 
 /** 跑到「稳定 + 没有在飞请求」（只在初始加载、无挂起时用） */
-async function drain(ctx, tree) {
+async function drain(ctx) {
   let guard = 0;
-  let cur = tree;
   for (;;) {
     await runPendingEffects(ctx);
     if (!ctx.rt.dirty && activeOf.n === 0) break;
     if (guard++ > 200) throw new Error('渲染/请求没有收敛（疑似自激）');
-    if (ctx.rt.dirty) cur = beginRender(ctx);
+    if (ctx.rt.dirty) beginRender(ctx);
     else await tick();
   }
   await tick();
-  return cur;
 }
 
 /** 找 RoostPage 传给页签的 `onPickChat`（就是记忆页下拉里那个切会话函数） */
@@ -266,7 +264,8 @@ async function bootMemory() {
   responder = canned;
   store['roost.tab'] = 'memory';
   const ctx = makePage();
-  await drain(ctx, beginRender(ctx));
+  beginRender(ctx);
+  await drain(ctx);
   return ctx;
 }
 
@@ -372,7 +371,8 @@ test('连点两次 B：允许两次请求，最终状态一致、渲染有上限
   /** 把状态变化走完（真实浏览器里每次 setState 都会重渲染） */
   let guard = 0;
   while (ctx.rt.dirty && guard++ < 20) {
-    await drain(ctx, beginRender(ctx));
+    beginRender(ctx);
+  await drain(ctx);
   }
 
   assert.equal(memOf(ctx)?.chatId, 'B', '最终必须稳定在 B');
