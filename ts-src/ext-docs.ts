@@ -58,6 +58,7 @@ const ROUTE_NOTES = {
   'GET /v1/memory/facts': '带 id 的事实列表（老的 `/v1/memory` 只给纯字符串，改不了）；`?chatId=&scope=global / chat / both&q=&limit=&offset=&includeArchived=1`',
   'POST /v1/memory/facts/edit': '改一条事实：`{ id, chatId, text?, pin?, tier?, archived? }`；**只能改会话那一层**（全局记忆只读，`memory:write` 是默认 scope，放开就等于谁都能污染所有会话）；**没有硬删**，`archived: true` 是归档（可恢复），理由见模块注释',
   'GET /v1/journal': '她的日记：`?chatId=&q=&limit=&digests=1`；有 `q` 走全文检索，否则给最近的。正文按 500 字截断',
+  'POST /v1/history': '只读历史消息（账本原文）：`{ op: recent / chats / search / around, chatId?, limit?, cursor?, from?, to?, q?, uid?, messageId?, include?, before?, after? }`。要 `history:read`（`config.extensions.history.scopeRequired=false` 时 `memory:read` 也行）；跨会话默认关、别人的私聊永不开放；附件只给类型与描述（不含 base64、不含本地路径）。失败一律非 200 并带 `reason`：`history_disabled` / `scope_denied` / `cross_chat_denied` / `no_chat` / `not_found` / `retention_expired` / `query_failed`',
   'GET /v1/usage': '模型用量与花费，`?days=`（1–90，默认 7）',
   'GET /v1/self': '她现在的对外形象（名字 / 签名 / 头像设定）+ 最近 10 条变更历史；不含平台实时状态',
   'GET /v1/stickers': '表情库列表（`rel` = `分类/文件名`，**不给绝对路径**）；`?q=&category=&limit=`',
@@ -128,7 +129,13 @@ function routeRows() {
     const [method, path] = key.split(' ');
     rows.push({
       key, method, path,
-      scope: route.scope ?? '（任意有效令牌）',
+      /**
+       * `scopeLabel` 给「scope 由配置决定」的端点用（`/v1/history`：
+       * `scopeRequired` 关掉时 `memory:read` 也放行）。不写这个字段的话，
+       * 路由的 `scope` 是 null，文档会显示成「任意有效令牌」——那会让
+       * 第三方以为不用申请任何 scope，装上才发现 403。
+       */
+      scope: route.scopeLabel ?? route.scope ?? '（任意有效令牌）',
       note: ROUTE_NOTES[key],
       /** 按 `isRouteImplemented()` 判，不靠人工维护第二份名单。 */
       ready: isRouteImplemented(key),

@@ -20,6 +20,7 @@ export type V1Scope =
   | 'proactive:write'
   | 'session:write'
   | 'prompt:write'
+  | 'history:read'
   | 'config:write'
   | 'rule:write'
   | 'groups:read'
@@ -48,7 +49,8 @@ export type SensitiveScope =
   | 'model:write'
   | 'host:maintenance'
   | 'memory:purge'
-  | 'ext:manage';
+  | 'ext:manage'
+  | 'history:read';
 
 /** 拒绝诊断的五层来源。 */
 export type RejectionLayer =
