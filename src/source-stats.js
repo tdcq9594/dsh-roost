@@ -55,11 +55,11 @@ export function sourcesOf(row) {
  *
  * 任务书原话是「加 platform 维度」，但那不成立：`journal` 表没有 platform /
  * channel 列，编一个出来就是假数据。真实可得的是 **`chat_id` 前缀**——
- * `group:` / `c2c:` / `guild:`（与 `inbound.ts` 的会话键同一套口径）。
+ * `guild:` / `dm:` / `group:` / `c2c:`（与 `inbound.ts` 的会话键同一套口径；`dm:` 是频道私信，归 `guild`）。
  * 用户真正会问的是「她记的群里的多还是私聊多」，那就是场景。
  *
  * **`guild:` 必须先判**：写成 `includes('group')` 会把频道吞进群聊。
- * 这里统一用 `startsWith`，且顺序写死（guild → group → c2c）。
+ * 这里统一用 `startsWith`，且顺序写死（guild → dm → group → c2c）。
  * ======================================================================== */
 /** 场景名（固定四档，面板按这个顺序排） */
 export const SCENES = Object.freeze(['group', 'c2c', 'guild', 'unknown']);

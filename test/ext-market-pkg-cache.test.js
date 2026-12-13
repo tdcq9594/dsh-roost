@@ -246,7 +246,7 @@ test('C6 下载中断留下 .part → 下次忽略它重下，成功后 .part �
   assert.notEqual(installedBody(r), '// 半截\n', '半截内容绝不能落位');
 });
 
-test('C7 sweepPkg：按 at 过期回收 + 条数限额；install 开头自动清一次', async () => {
+test('C7 sweepPkg：按 at 过期回收 + 条数限额；installInner 结束时清一次（保护本次那份）', async () => {
   const r = await rig({ extra: { scopes: ['memory:write'] } });
   const mk = (id, sha, at) => {
     const root = pkgRootAt(r.home, id, sha);

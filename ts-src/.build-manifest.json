@@ -214,7 +214,7 @@
     "setup.ts": "d640d1414ecde59243c7821edb10c4f5c354850c3f9b38ea575a78f0962160a8",
     "shared-deps.ts": "ab0eae77ac8cdead8e48af5ce483ad69649ba806e2dbb1ade1cff69f3d523a8d",
     "simulate.ts": "61e39c982370106f200a955a62f3dc9d79f2aad5581869cfad939b7ae3ac884a",
-    "source-stats.ts": "2cc0f2acbecdf387ec59b072b1ba296a54ac09497ab8f811ddeacb8efd776a2c",
+    "source-stats.ts": "c5301a796586bd008e70505950a002a53ce20f72fe6970a439c419ef063b0b2a",
     "speakup.ts": "69b5983bff77fe03983e6f7f670ba568acfd758527a8c7e105ed5efa2c19e031",
     "speech-style.ts": "450314bd252910f56bfdfff32a3e9c26dae862dc6c4b03a3b0a789b6bd97d7e6",
     "ssrf.ts": "872a5547f5d555d2f9fdc78a8d35c7e22f7fa86155e85954172b1498a08f72de",
