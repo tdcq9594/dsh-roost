@@ -58,10 +58,11 @@ import { refreshMindModel } from './mind-model-refresh.js';
 import { queryAudit } from './audit-query.js';
 import { statsSnapshot, dayOf as localDayOf } from './stats-snapshot.js';
 import { createJournal } from './journal.js';
-/** 数据页（031）：只读开库、结构化筛选、CSV 导出。**不给任意 SQL** */
+/** 数据页（031 → 041 两库五表）：只读开库、结构化筛选、CSV 导出。**不给任意 SQL** */
 import {
   openReadOnly, sqliteAvailable, listTables, queryRows, countRows,
   readRow, exportRows, toCsv, normalizeQuery, JOURNAL_COLUMNS,
+  DB_FILES, DB_KEYS, columnsOf, dbFileOf as dbFileName,
 } from './db-readonly.js';
 import { createLedgerReader } from './ledger-read.js';
 import { createGapMark } from './gap-mark.js';
@@ -13324,12 +13325,14 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
     })
 
     /**
-     * 数据页（031）的三个小工具。
+     * 数据页（031 → 041）的四个小工具。
      *
      * 放在 `offs` 数组**外面**：路由是数组元素（`offs = [route(...), …]`），
      * 数组元素之间只能写表达式，`const` 放不进去。
      */
-    const dbFileOf = () => join(dataDir(), 'journal.sqlite');
+
+    /** 库名 → 库文件绝对路径（文件名只从白名单常量里取，不拼用户输入） */
+    const dbFileOf = (dbKey = 'journal') => join(dataDir(), dbFileName(dbKey) || DB_FILES.journal);
 
     /**
      * 打不开时的人话。
@@ -13342,6 +13345,19 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       : '当前 Node 不支持 node:sqlite（要 22.5 以上），这一页读不了库');
 
     /**
+     * 库不存在时的人话（041）。
+     *
+     * 两个库的原因**不一样**：日记库缺席通常是换成了 JSONL 后端（不是坏了），
+     * 图谱库缺席是还没从对话里抽出过关系（懒建，正常）。混成一句
+     * 「还没有数据库」会让人以为数据丢了。
+     */
+    const dbMissingMessage = (dbKey = 'journal') => (dbKey === 'journal'
+      ? (existsSync(join(dataDir(), 'journal.jsonl'))
+        ? '日记现在用 JSONL 后端，这一页只读 SQLite 库'
+        : '还没有日记库')
+      : '图谱库还没建（还没有从对话里抽出关系时不会创建）');
+
+    /**
      * 请求参数 → 结构化筛选。
      *
      * POST 读 JSON 体、GET 读查询串，两边同形；**只取这几个白名单键**，
@@ -13352,6 +13368,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       const src = body && typeof body === 'object' ? body : {};
       const pick = (k) => (src[k] !== undefined && src[k] !== null ? src[k] : url.searchParams.get(k));
       return {
+        /** 哪个库（041）：缺省仍是日记库，老调用零改动 */
+        db: pick('db'),
         table: pick('table'),
         dayFrom: pick('dayFrom'),
         dayTo: pick('dayTo'),
@@ -16098,50 +16116,73 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       }),
 
       /**
-       * 数据页（031）：只读浏览 `journal.sqlite`。
+       * 数据页（031 → 041）：只读浏览两个 SQLite 库。
        *
        * 为什么不塞进 `/journal`：那条是「她记了什么」的**业务视图**（检索 / 遗忘 /
        * 摘要），这里是「库里有什么」的**原始视图**（分页 / 筛选 / 导出 CSV）。
        * 两种语义的参数混在一条路由里，很快就会互相绊住。
        *
        * 三条路由共用同一条硬边界：**每次请求新开只读连接 + 只认结构化参数**。
-       * 没有 SQL 输入框（主人 2026-12-11 定）；表名只认白名单 `journal`；
-       * `vec`（BLOB）不出库。写操作在这里没有入口，后端也不接受非 SELECT。
+       * 没有 SQL 输入框（主人 2026-12-11 定，2026-12-13 复核维持）；
+       * 库与表都只认白名单（`DB_FILES` / `ALLOWED_TABLES`），**库表必须配对**；
+       * `vec`（BLOB）不出库（靠 `TABLE_META.columns`，不靠 SQL 里手工排除）。
+       *
+       * `db` 缺省 = `journal`：031 的调用点一个都不用改。
        *
        * 信任模型沿用面板现状：这些路由与 `/memory`、`/journal` 同处，
        * 过同一道 `fence`，不额外发明鉴权层。
-       *
-       * 三个小工具（`dbFileOf` / `dbFailMessage` / `dbFiltersOf`）在 `offs` 数组
-       * 外面定义——数组元素之间放不了 `const`。
        */
 
-      /** 表清单：只有白名单里的表会出现在这里 */
+      /**
+       * 表清单：只有白名单里的表会出现在这里，**每项带 `db`**（前端据此分组）。
+       *
+       * `db` 不传 = 两个库都列；传了只列那个库（未知库 400，不回落）。
+       * 两库各自 `existsSync` 判断：日记库缺席时仍然把图谱那四张表列出来，
+       * 两个都不在才真的空。
+       */
       route('/db/tables', (req, res) => {
-        const file = dbFileOf();
-        if (!existsSync(file)) {
-          return send(res, 200, {
-            ok: true,
-            tables: [],
-            total: 0,
-            message: existsSync(join(dataDir(), 'journal.jsonl'))
-              ? '日记现在用 JSONL 后端，这一页只读 SQLite 库'
-              : '还没有日记库',
+        const url = new URL(req.url || '/', 'http://x');
+        const want = String(url.searchParams.get('db') || '').trim();
+        if (want && !(DB_FILES as any)[want]) {
+          return send(res, 400, {
+            ok: false, tables: [], total: 0,
+            message: `库不在白名单：${want}（只允许 ${DB_KEYS.join(' / ')}）`,
           });
         }
-        const db = openReadOnly(file);
-        if (!db) return send(res, 200, { ok: true, tables: [], total: 0, message: dbFailMessage() });
-        try {
-          const tables = listTables(db);
-          return send(res, 200, {
-            ok: true,
-            tables,
-            total: tables.reduce((n, t) => n + (Number(t.rows) || 0), 0),
-          });
-        } catch (e) {
-          return send(res, 200, { ok: false, tables: [], total: 0, message: `读库失败：${e.message}` });
-        } finally {
-          try { db.close(); } catch {}
+        const keys = want ? [want] : DB_KEYS;
+        const tables: any[] = [];
+        const notes: string[] = [];
+        let opened = 0;
+        for (const k of keys) {
+          const file = dbFileOf(k);
+          if (!existsSync(file)) { notes.push(dbMissingMessage(k)); continue; }
+          const db = openReadOnly(file);
+          if (!db) { notes.push(dbFailMessage()); continue; }
+          opened += 1;
+          try {
+            tables.push(...listTables(db, k));
+          } catch (e) {
+            notes.push(`读${k}库失败：${e.message}`);
+          } finally {
+            try { db.close(); } catch {}
+          }
         }
+        if (!opened) {
+          /**
+           * 一个库都打不开：只回**第一条**原因。031 的老文案（「还没有日记库」/
+           * 「日记现在用 JSONL 后端…」）要原样留着——面板与测试都按它判断，
+           * 拼上图谱那句反而会让老调用认不出来。
+           */
+          return send(res, 200, { ok: true, tables: [], total: 0, message: notes[0] || '还没有日记库' });
+        }
+        const total = tables.reduce((n, t) => n + (Number(t.rows) || 0), 0);
+        return send(res, 200, {
+          ok: true,
+          tables,
+          total,
+          /** 有库缺席才带 message（两库都在时不多一个字） */
+          ...(notes.length ? { message: notes.join('；') } : {}),
+        });
       }),
 
       /**
@@ -16158,13 +16199,15 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         } catch (e) {
           return send(res, e?.code === 'DB_REFUSED' ? 400 : 500, { ok: false, message: e.message });
         }
-        const file = dbFileOf();
+        /** 列头按表给（`TABLE_META.columns`），前端不再写死日记那套 */
+        const columns = columnsOf(f.table);
+        const file = dbFileOf(f.db);
         if (!existsSync(file)) {
-          return send(res, 200, { ok: true, ...f, rows: [], total: 0, columns: JOURNAL_COLUMNS, message: '还没有日记库' });
+          return send(res, 200, { ok: true, ...f, rows: [], total: 0, columns, message: dbMissingMessage(f.db) });
         }
         const db = openReadOnly(file);
         if (!db) {
-          return send(res, 200, { ok: true, ...f, rows: [], total: 0, columns: JOURNAL_COLUMNS, message: dbFailMessage() });
+          return send(res, 200, { ok: true, ...f, rows: [], total: 0, columns, message: dbFailMessage() });
         }
         try {
           /**
@@ -16173,13 +16216,13 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
            */
           const id = String(raw.id ?? '').trim();
           if (id) {
-            const row = readRow(db, id);
+            const row = readRow(db, id, f);
             if (!row) return send(res, 200, { ok: false, message: '这一行已经不在了（可能被淡出清理）' });
-            return send(res, 200, { ok: true, row, columns: JOURNAL_COLUMNS });
+            return send(res, 200, { ok: true, row, columns });
           }
           const total = countRows(db, f);
           const rows = queryRows(db, f);
-          return send(res, 200, { ok: true, ...f, rows, total, columns: JOURNAL_COLUMNS });
+          return send(res, 200, { ok: true, ...f, rows, total, columns });
         } catch (e) {
           return send(res, e?.code === 'DB_REFUSED' ? 400 : 500, { ok: false, message: `读库失败：${e.message}` });
         } finally {
@@ -16192,6 +16235,9 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        *
        * 直接回文本而不是 JSON：浏览器拿到 `Content-Disposition` 就落盘，
        * 前端不用把几 MB 字符串再塞进 Blob。失败才回 JSON，前端按 content-type 分岔。
+       *
+       * **被截断要写在头上**（`x-db-truncated` / `x-db-rows` / `x-db-total`）：
+       * CSV 里塞不下元数据，而「导出只有 5000 行」不说清楚，用户会以为库就这么点。
        */
       route('/db/export', async (req, res) => {
         const body = req.method === 'POST' ? await bodyOf(req) : {};
@@ -16202,22 +16248,30 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         } catch (e) {
           return send(res, e?.code === 'DB_REFUSED' ? 400 : 500, { ok: false, message: e.message });
         }
-        const file = dbFileOf();
-        if (!existsSync(file)) return send(res, 200, { ok: false, message: '还没有日记库' });
+        const columns = columnsOf(f.table);
+        const file = dbFileOf(f.db);
+        if (!existsSync(file)) return send(res, 200, { ok: false, message: dbMissingMessage(f.db) });
         const db = openReadOnly(file);
         if (!db) return send(res, 200, { ok: false, message: dbFailMessage() });
         try {
+          /** 先数总数再取：不数就不知道有没有被截断 */
+          const total = countRows(db, f);
           const rows = exportRows(db, f);
-          const csv = toCsv(rows, JOURNAL_COLUMNS);
+          const csv = toCsv(rows, columns);
+          const truncated = total > rows.length;
           const t = new Date();
           const p2 = (n) => String(n).padStart(2, '0');
-          const name = `journal-${t.getFullYear()}${p2(t.getMonth() + 1)}${p2(t.getDate())}`
+          /** 文件名用表名：`journal` 库的单表仍是 `journal-*.csv`（031 的调用点认这个名字） */
+          const name = `${f.table}-${t.getFullYear()}${p2(t.getMonth() + 1)}${p2(t.getDate())}`
             + `-${p2(t.getHours())}${p2(t.getMinutes())}.csv`;
           res.writeHead(200, {
             'content-type': 'text/csv; charset=utf-8',
             /** 文件名只留 ASCII：头里塞中文在部分浏览器上会被截成乱码 */
             'content-disposition': `attachment; filename="${name}"`,
             'cache-control': 'no-store',
+            'x-db-truncated': truncated ? 'true' : 'false',
+            'x-db-rows': String(rows.length),
+            'x-db-total': String(total),
           });
           /** BOM：不加的话 Excel 按本地代码页解，中文全是乱码 */
           res.end('\ufeff' + csv);
