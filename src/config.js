@@ -925,6 +925,36 @@ export const DEFAULTS = {
         enabled: false,
     },
     /**
+     * 发送前审核（B2a）。**默认开、默认 `tone`** —— 主人 2026-12-13 明确「不要最小版」。
+     *
+     * **升级后行为会变**：每条外发文本多一次模型调用，且 `tone` / `rewrite` 档
+     * 审核失败会**拦下不发**。这是有意的取舍（宁可不发，不发错话），
+     * 发版时 `RELEASE_NOTES` 必须写这一条。
+     *
+     * 为什么默认开：这一层解决的是「她已经发出去的话有问题」，
+     * 默认关等于这个功能对 99% 的用户从未存在过（B2 立项的初衷）。
+     */
+    review: {
+        enabled: true,
+        /** `proofread` 只改错字 / `tone` 额外调语气 / `rewrite` 允许改结构 */
+        mode: 'tone',
+        /** 单次审核的模型超时（毫秒）；夹在 1000–30000 */
+        timeoutMs: 4000,
+        /** 超过这个字数**不送审**（截断审会误判，宁可不审） */
+        maxInputChars: 2000,
+        /** 按场景开关：群里 / 私聊 / 频道 / 主动开口 */
+        scopes: { group: true, c2c: true, guild: true, proactive: true },
+        /**
+         * 连续 3 次失败后的策略：`block`（继续拦） / `passthrough`（降级直发）。
+         *
+         * 默认 `block` 守主人口径「宁可不发，不发错话」。**不允许**在未配置的
+         * 情况下自行改成 `passthrough`——那等于让一次模型故障把整层审核悄悄关掉。
+         */
+        onRepeatedFailure: 'block',
+        /** 预留：本批**只落库不解析**，一律走 `systemTurn` 的默认模型（052 面板用） */
+        model: '',
+    },
+    /**
      * 对外联动（实验，默认关）：别的 DSH 插件 `ctx.get('aurabot')` 拿她。
      * 只给主动发送 + 只读状态；**接口可能变**，面板标「实验」。
      */
@@ -2444,6 +2474,55 @@ export function formatSpan(sec) {
  *
  * 就地改并返回同一个对象：调用方拿到的仍是 `cfg.scripts` 那个引用。
  */
+/**
+ * 发送前审核配置的**读盘兜底**（051）。
+ *
+ * `pruneTo` 只裁键不裁值，手写 `"mode": "proofreader"` 会原样留在内存里，
+ * 而运行时按 `tone` 走 —— 面板显示与行为对不上。这里统一成合法值。
+ *
+ * 与 `leakGuard` 同款处理：非法 `mode` 回 `tone`、`timeoutMs` 夹到
+ * 1000–30000、`scopes` 缺键按 `true`（默认审）。
+ */
+/** 三档模式（与 `review.ts` 的 `REVIEW_MODES` 同值；这里不 import 是为了 config 不依赖业务模块） */
+const REVIEW_MODE_SET = new Set(['proofread', 'tone', 'rewrite']);
+export function normalizeReview(review) {
+    const box = review && typeof review === 'object' && !Array.isArray(review) ? review : {};
+    /** 默认**开**：认不出的值不能把它关掉（关掉等于这层审核从未存在） */
+    const bool = (v, d) => {
+        if (typeof v === 'boolean')
+            return v;
+        if (typeof v !== 'string')
+            return d;
+        const s = v.trim().toLowerCase();
+        if (s === 'false')
+            return false;
+        if (s === 'true')
+            return true;
+        return d;
+    };
+    const num = (v, d, lo, hi) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : d;
+    };
+    box.enabled = bool(box.enabled, true);
+    const mode = String(box.mode ?? '').trim();
+    box.mode = REVIEW_MODE_SET.has(mode) ? mode : 'tone';
+    box.timeoutMs = num(box.timeoutMs, 4000, 1000, 30000);
+    box.maxInputChars = num(box.maxInputChars, 2000, 200, 20000);
+    const scopes = box.scopes && typeof box.scopes === 'object' && !Array.isArray(box.scopes) ? box.scopes : {};
+    /** 缺键 = 审（默认开）；只有显式 `false` / `'false'` 才算关 */
+    box.scopes = {
+        group: bool(scopes.group, true),
+        c2c: bool(scopes.c2c, true),
+        guild: bool(scopes.guild, true),
+        proactive: bool(scopes.proactive, true),
+    };
+    /** 只认两个值；认不出的回 `block`——**绝不 fail-open 成 passthrough** */
+    box.onRepeatedFailure = String(box.onRepeatedFailure ?? '').trim() === 'passthrough' ? 'passthrough' : 'block';
+    /** 预留字段：本批只落库不解析，长度夹一下免得被写成一大段 */
+    box.model = String(box.model ?? '').slice(0, 80);
+    return box;
+}
 export function normalizeScriptsCfg(scripts) {
     const box = scripts && typeof scripts === 'object' && !Array.isArray(scripts) ? scripts : { enabled: true };
     const v = box.enabled;
@@ -2565,6 +2644,8 @@ export function loadConfig() {
     normalizeChatImpression(cfg.memory);
     /** 032：脚本总开关的读盘兜底（默认开；`"false"` 字符串也要判成关） */
     normalizeScriptsCfg(cfg.scripts);
+    /** 051：发送前审核的读盘兜底（默认开；非法 mode / 越界数值 / 缺 scopes 键都归一化） */
+    normalizeReview(cfg.review);
     return cfg;
 }
 /**
@@ -2830,6 +2911,8 @@ export function saveConfig(next) {
     normalizeChatImpression(cfg.memory);
     /** 032：存盘也归一化，别把 `"false"` 字符串写进磁盘（与 loadConfig 同一口径） */
     normalizeScriptsCfg(cfg.scripts);
+    /** 051：存盘也归一化（与 loadConfig 出口同一口径） */
+    normalizeReview(cfg.review);
     normalizeChatGroup(cfg.group);
     normalizeChatCommandsCfg(cfg.commands);
     /** 自定义情绪项：读盘兜底（面板存过、手改过都要过一遍） */
