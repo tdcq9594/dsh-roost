@@ -22,8 +22,14 @@
  *   `<<remember: 内容`      没闭合（截断、模型手滑）
  */
 
-/** 带值的标记名。`clear` 没有值，不在此列。 */
-export const VALUE_MARKERS = ['remember-here', 'remember', 'replace', 'persona', 'mood', 'forget', 'close'];
+/**
+ * 带值的标记名。`clear` 没有值，不在此列。
+ *
+ * `affinity` 进这张表只有一个作用：**让 `stripUnclosed` 认它**。
+ * 闭合写法的摘除不靠这张表（`stripUnknown` 本来就会兜底），所以这里漏了它
+ * 的表现是「截断的 `<<affinity: +3` 原样进群」，而不是「正常标签漏出去」。
+ */
+export const VALUE_MARKERS = ['remember-here', 'remember', 'replace', 'persona', 'mood', 'forget', 'close', 'affinity'];
 
 /**
  * 出站动作层负责执行的标记，记忆标记清洗这一步必须原样放行闭合写法。
