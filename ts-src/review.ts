@@ -45,6 +45,17 @@ export const REVIEW_DIMS = ['typo', 'tone', 'fact', 'safety', 'length'];
 /** 本地判据追加的维度（不是模型自报的） */
 export const LOCAL_DIM_UNSAFE_REWRITE = 'unsafe_rewrite';
 
+/**
+ * 「排不上队」的维度（051b）。
+ *
+ * 与 `unsafe_rewrite` 同类：不是模型自报的，是本地事实。面板看到这一维
+ * 就该知道「这条没审过，但照发了」，而不是「这条有问题」。
+ */
+export const LOCAL_DIM_BUSY = 'busy';
+
+/** 排队等不到执行权时抛的错误码（`host.ts` 的 `reviewTurn` 抛，这里认） */
+export const REVIEW_BUSY = 'REVIEW_BUSY';
+
 /** 各档的行为说明，直接进提示词 */
 const MODE_RULES: Record<string, string> = {
   proofread: '只改错别字、标点、明显病句。语气、结构、信息量一律不动。',
@@ -398,6 +409,71 @@ export function createReviewRoutes({ store, send, now = () => Date.now() }: any 
 }
 
 /* ------------------------------------------------------------------ *
+ * 审核轮串行队列（051b）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 审核轮的串行队列：**前一轮审完才开下一轮，等不到就按「忙」降级**。
+ *
+ * ## 为什么需要它
+ *
+ * `turns.run` 对**同一会话并发是抛 `busy`，不是排队**（`turn.ts:581`），而
+ * 所有审核共用 `system:review` 一个会话。两条外发文本在审核窗口（1–3 s）
+ * 内重叠时，第二条直接失败 → 失败在 `tone` 档就是「拦下不发」→ **那条回复
+ * 被静默吞掉**（051 验收退回项 ④，已最小复现）。
+ *
+ * ## 语义（主人 2026-12-14 裁定的 A+B）
+ *
+ * · **A 排队**：每次 `acquire()` 接在链尾，前一轮 `release()` 之后才轮到它；
+ * · **B 忙即直发**：等待**有上限**（`waitMs`），等不到抛 `REVIEW_BUSY`，
+ *   由 `review()` 归到 `skipped` 降级直发——资源类失败不该变哑巴；
+ * · **超时预算不含排队**：队列只管排队，`timeoutMs` 由调用方在**拿到执行权
+ *   之后**才传给模型回合。
+ *
+ * ## 两处必须小心的地方
+ *
+ * 1. **链要吞掉拒绝**：`tail` 永远是「已收尾」的 promise，否则一次失败会让
+ *    后面每一次审核都跟着挂。
+ * 2. **等超时也要放门**：没拿到执行权就抛错时，必须 `release()` 自己的门，
+ *    否则后面全部堵在这道门上（比丢一条消息更糟）。
+ */
+export function createReviewQueue() {
+  /** 链尾。`prev.then(() => mine)`：既等上一轮跑完，也等这一轮放行 */
+  let tail: Promise<void> = Promise.resolve();
+
+  /**
+   * 申请执行权。**成功返回释放函数**（调用方必须在 `finally` 里调）。
+   *
+   * @param waitMs 最多等多久（`host.ts` 传 `max(200, timeoutMs / 2)`）
+   */
+  function acquire(waitMs: number): Promise<() => void> {
+    const prev = tail;
+    let release!: () => void;
+    const mine = new Promise<void>((res) => { release = res; });
+    tail = prev.then(() => mine).catch(() => {});
+
+    return new Promise<() => void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        /** 没拿到执行权，但门已经排进链里了，必须自己放掉 */
+        release();
+        reject(Object.assign(new Error('审核排队超时'), { code: REVIEW_BUSY }));
+      }, Math.max(1, Math.round(Number(waitMs) || 1)));
+      prev.then(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(release);
+      });
+    });
+  }
+
+  return { acquire };
+}
+
+/* ------------------------------------------------------------------ *
  * 审核器
  * ------------------------------------------------------------------ */
 
@@ -529,6 +605,19 @@ export function createReviewer({ runTurn, cfg = () => ({}), quota = null, log = 
     try {
       raw = await runWithTimeout(runTurn, buildPrompt(before, mode), timeoutMs);
     } catch (e) {
+      /**
+       * **资源类失败**：`busy` 的意思是「审核排不上队」，不是「这话有问题」。
+       * 与「配额超限降级直发」同一逻辑——排不上队就直发并记维度，绝不拦下。
+       *
+       * 这一档必须放在 `REVIEW_TIMEOUT` 判定**之前**：`REVIEW_BUSY` 一旦被归成
+       * `timeout` / `model_error`，`tone` 档就会拦下，又回到「并发吞消息」的老路。
+       * 两种形状都认：队列自己抛的 `code`，以及 `turns.run` 直接抛的 `kind`。
+       *
+       * 三档一致（`proofread` 也不走本地兜底）：**没审就是没审**，别假装审过。
+       */
+      if (e?.code === REVIEW_BUSY || e?.kind === 'busy') {
+        return finish({ decision: 'skipped', mode, dims: [LOCAL_DIM_BUSY], reason: 'busy' });
+      }
       return fail(e?.code === 'REVIEW_TIMEOUT' ? 'timeout' : 'model_error', mode);
     }
 

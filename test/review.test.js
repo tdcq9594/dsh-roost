@@ -15,8 +15,10 @@ import {
   createReviewer,
   createReviewLog,
   createReviewRoutes,
+  createReviewQueue,
   reviewLogAppend,
   REVIEW_LOG_MAX,
+  LOCAL_DIM_BUSY,
 } from '../src/review.js';
 import { DEFAULTS, normalizeReview } from '../src/config.js';
 import { QUOTA_DEFAULTS, QUOTA_LABELS, QUOTA_SUGGEST, QUOTA_WIRED } from '../src/quota.js';
@@ -404,4 +406,145 @@ test('日志落盘：before/after 截断到 1000 字', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/* ================================================================== *
+ * 051b：排队与忙态（`busy` 属资源类失败，任何档位都不许 blocked）
+ *
+ * 退回项：所有审核共用 `system:review` 一个会话，`turns.run` 对同一会话
+ * 并发是**抛 `busy` 不是排队**；`tone` 档把 `busy` 当 `model_error` 拦下，
+ * 那条回复就被静默吞掉。裁定 A+B：先排队（有上限），等不到就按忙直发。
+ * ================================================================== */
+
+/**
+ * 把队列接成 `host.ts` 里 `reviewTurn` 的形状：
+ * `acquire(max(200, timeoutMs/2))` → 跑 → `finally` 放门。
+ *
+ * 这里复刻的是**三行接线**，被测的是真队列（`createReviewQueue`）与真分档
+ * （`createReviewer`）——队列埋在 `host.ts` 的闭包里，测试根本触达不到。
+ */
+function queuedTurn(queue, turn) {
+  return async (prompt, opts = {}) => {
+    const timeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 4000;
+    const release = await queue.acquire(Math.max(200, Math.floor(timeoutMs / 2)));
+    try {
+      return await turn(prompt, opts);
+    } finally {
+      release();
+    }
+  };
+}
+
+test('T19 busy 三档都 skipped：REVIEW_BUSY / kind:busy 两种形状都不许 blocked', async () => {
+  const shapes = [
+    ['code:REVIEW_BUSY', () => Object.assign(new Error('审核排队超时'), { code: 'REVIEW_BUSY' })],
+    ['kind:busy', () => Object.assign(new Error('这个会话上一轮还没结束'), { kind: 'busy' })],
+  ];
+  const before = '这句话要发出去看看，别被吞掉';
+
+  for (const [label, mk] of shapes) {
+    for (const mode of ['tone', 'rewrite', 'proofread']) {
+      const runTurn = fakeTurn(() => { throw mk(); });
+      const r = createReviewer({ runTurn, cfg: () => ({ mode }) });
+      const out = await r.review({ text: before, scene: 'group', chatId: 'g1' });
+
+      assert.equal(out.decision, 'skipped', `${label}/${mode} 要 skipped，实际 ${out.decision}`);
+      assert.notEqual(out.decision, 'blocked', `${label}/${mode} 绝不许 blocked`);
+      assert.deepEqual(out.dims, ['busy'], `${label}/${mode} dims 只有 busy`);
+      assert.ok(out.dims.includes(LOCAL_DIM_BUSY));
+      assert.equal(out.after, before, `${label}/${mode} 直发就是原文`);
+      assert.equal(out.reason, 'busy');
+      assert.equal(out.mode, mode, '档位不能被改掉');
+    }
+  }
+
+  /** `proofread` 也不许再走本地兜底：没审就是没审，别假装审过 */
+  const r = createReviewer({
+    runTurn: fakeTurn(() => { throw Object.assign(new Error('忙'), { kind: 'busy' }); }),
+    cfg: () => ({ mode: 'proofread' }),
+  });
+  const out = await r.review({ text: '他迫不急待的想走' });
+  assert.equal(out.decision, 'skipped');
+  assert.equal(out.after, '他迫不急待的想走', '不许偷偷改错字冒充审过');
+
+  /** busy 是资源类失败，**不许**计入连续失败：之后真模型错仍要拦下 */
+  const busyOnce = () => { throw Object.assign(new Error('忙'), { kind: 'busy' }); };
+  const mixed = createReviewer({
+    runTurn: fakeTurn(busyOnce, busyOnce, busyOnce, busyOnce, () => { throw new Error('上游 502'); }),
+    cfg: () => ({ mode: 'tone', onRepeatedFailure: 'passthrough' }),
+  });
+  for (let i = 0; i < 4; i++) {
+    const b = await mixed.review({ text: `第 ${i} 条要发出去的话`, scene: 'group' });
+    assert.equal(b.decision, 'skipped', 'busy 不占失败次数');
+  }
+  const real = await mixed.review({ text: '模型真错的这一条', scene: 'group' });
+  assert.equal(real.decision, 'blocked', '真失败仍要拦下（busy 不该把降级提前）');
+  assert.match(real.reason, /model_error/);
+});
+
+test('T19b 排队有上限：第一轮占住 5 秒，第二轮约 500ms 就放弃并 skipped', async () => {
+  const queue = createReviewQueue();
+  const hang = () => new Promise((res) => {
+    const t = setTimeout(() => res(jsonPass()), 5000);
+    /** 不让这条 5 秒的定时器拖住整个测试进程（它只是「占住执行权」） */
+    t.unref?.();
+  });
+  const runTurn = queuedTurn(queue, async (prompt) => (
+    String(prompt).includes('慢的那一条') ? await hang() : jsonPass()
+  ));
+  const r = createReviewer({ runTurn, cfg: () => ({ mode: 'tone', timeoutMs: 1000 }) });
+
+  const slow = r.review({ text: '这是慢的那一条要发出去的话', scene: 'group', chatId: 'g1' });
+  /** 让第一条先拿到执行权：第二条才是「排队」，不是「先到先得」 */
+  await new Promise((res) => setTimeout(res, 50));
+
+  const startedAt = Date.now();
+  const fast = await r.review({ text: '这是快的那一条要发出去的话', scene: 'group', chatId: 'g2' });
+  const waited = Date.now() - startedAt;
+
+  assert.equal(fast.decision, 'skipped', '等不到执行权要按忙直发，不能 blocked');
+  assert.equal(fast.reason, 'busy');
+  assert.deepEqual(fast.dims, ['busy']);
+  assert.equal(fast.after, '这是快的那一条要发出去的话');
+  assert.ok(waited < 900, `等待上限是 timeoutMs/2（≈500ms），实际等了 ${waited}ms`);
+
+  /** 第一轮自己仍按**真超时**处理——这条是 T9 的同向守卫，不是 busy */
+  const slowOut = await slow;
+  assert.equal(slowOut.decision, 'blocked');
+  assert.match(slowOut.reason, /timeout/);
+
+  /** 接线：队列必须真的挂在 `host.ts` 的 `reviewTurn` 上（不是测试里自己排的队） */
+  const host = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
+  assert.ok(host.includes('createReviewQueue'), 'host.ts 要建一条串行队列');
+  assert.ok(host.includes('reviewQueue.acquire('), 'reviewTurn 要真的去排队');
+  assert.ok(host.includes('REVIEW_BUSY'), '等不到执行权要按 REVIEW_BUSY 交回去');
+});
+
+test('T20 并发两条：都不 blocked，且第二条在第一条之后才拿到执行权', async () => {
+  const queue = createReviewQueue();
+  const order = [];
+  let seq = 0;
+  const runTurn = queuedTurn(queue, async (prompt) => {
+    const n = ++seq;
+    order.push(`start:${n}`);
+    const fixed = String(prompt).includes('第一条') ? '第一条要发出去的话呀' : '第二条要发出去的话呀';
+    /** 第一条故意慢 200 ms：队列坏了就会看到 start:1 / start:2 / end:1 */
+    if (n === 1) await new Promise((res) => setTimeout(res, 200));
+    order.push(`end:${n}`);
+    return jsonFix(fixed, ['tone'], '调了语气');
+  });
+  const r = createReviewer({ runTurn, cfg: () => ({ mode: 'tone', timeoutMs: 4000 }) });
+
+  const [a, b] = await Promise.all([
+    r.review({ text: '第一条要发出去的话', scene: 'group', chatId: 'g1' }),
+    r.review({ text: '第二条要发出去的话', scene: 'group', chatId: 'g1' }),
+  ]);
+
+  assert.notEqual(a.decision, 'blocked', '并发时第一条不许被吞');
+  assert.notEqual(b.decision, 'blocked', '并发时第二条不许被吞');
+  assert.equal(a.decision, 'fixed');
+  assert.equal(b.decision, 'fixed');
+  assert.equal(a.after, '第一条要发出去的话呀');
+  assert.equal(b.after, '第二条要发出去的话呀');
+  assert.deepEqual(order, ['start:1', 'end:1', 'start:2', 'end:2'], '串行：第二条在第一条收尾之后才开始');
 });

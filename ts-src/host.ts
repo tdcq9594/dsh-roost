@@ -103,7 +103,7 @@ import { createExtPersona } from './ext-persona.js';
 import { createExtConfigHooks } from './ext-config-hooks.js';
 import { createExtMemoryEdit } from './ext-memory-edit.js';
 import { createExtObserve } from './ext-observe.js';
-import { createReviewer, createReviewLog, createReviewRoutes } from './review.js';
+import { createReviewer, createReviewLog, createReviewRoutes, createReviewQueue } from './review.js';
 import { createExtAct } from './ext-act.js';
 import { createExtPatch } from './ext-patch.js';
 import { createExtMarket, marketGuardOpts } from './ext-market.js';
@@ -1427,6 +1427,19 @@ export function apply(ctx) {
   };
 
   /**
+   * 审核轮串行链（051b）：**所有审核共用 `system:review` 一个会话，必须自己排队**。
+   *
+   * `turns.run` 对同一会话并发是**抛 `busy` 而不是排队**（`turn.ts:581`）。
+   * 两条外发文本在审核窗口内重叠时，第二条原本会直接失败 → `tone` 档拦下
+   * → 那条回复被静默吞掉（051 验收退回项 ④）。队列语义见 `review.ts` 的
+   * `createReviewQueue`：串行执行 + 有界等待 + 等不到按「忙」降级直发。
+   *
+   * 只建一次：链是模块级的，建在 `reviewTurn` 里面就变成每次调用一条新链，
+   * 排队等于没排。
+   */
+  const reviewQueue = createReviewQueue();
+
+  /**
    * 审核轮：**只准说话，一个工具都不给**。
    *
    * 这不是「顺手收一下工具」，是安全边界：审核轮里模型只要能调 `qq_send`，
@@ -1440,34 +1453,51 @@ export function apply(ctx) {
    * 一个窗口；**不要按调用点换 name**，否则侧栏会攒一堆「发出去之前」。
    */
   async function reviewTurn(prompt, { timeoutMs = 4000 }: any = {}) {
-    const chat = {
-      chatId: 'system:review', sessionKey: 'system:review',
-      kind: 'system', name: '发出去之前',
-    };
-    const { agent } = await agentFor(chat);
-    const cut = restrictTurnTools(agent, {
-      mode: 'all', bucket: 'owner', chatId: chat.chatId, noTools: true,
-    });
-    /** 限制没落地就**不跑**：带着全量工具硬跑等于这条限制从未存在 */
-    if (!cut?.ok) throw new Error(`审核轮工具限制没落地：${cut?.reason || 'unknown'}`);
     /**
-     * `noTools` 的保留名单是 `NO_TOOLS_KEEP`（`qq_send` / `qq_close` /
-     * `qq_send_file`，追问轮要发言所以留着）。审核轮一个都不许留——
-     * 这里再核一次：真还挂着就放弃这一轮（fail-closed，按 model_error 走分档）。
+     * 排队**有上限**：`timeoutMs / 2`（至少 200 ms）。
+     *
+     * 等不到就抛 `REVIEW_BUSY`，由 `review.ts` 归到 `skipped` 直发——
+     * 资源类失败（排不上队）不该让这句话变成哑巴；「宁可不发」只针对
+     * 审核有结论地否决与模型真错（`timeout` / `model_error` / `bad_json`）。
+     *
+     * `timeoutMs` 是**拿到执行权之后**才传给 `turns.run` 的，所以排队时间
+     * 不占模型的超时预算。
      */
+    const waitMs = Math.max(200, Math.floor(Number(timeoutMs) / 2) || 200);
+    const release = await reviewQueue.acquire(waitMs);
     try {
-      const left = (agent?.ctx?.tools?.schemas?.() || [])
-        .map((s) => String(s?.name ?? s?.tool?.name ?? ''));
-      const danger = left.filter((n) => n === 'qq_send' || n === 'qq_close' || n === 'qq_send_file');
-      if (danger.length) throw new Error(`审核轮还留着 ${danger.join('、')}`);
-    } catch (e) {
-      if (String(e?.message || '').startsWith('审核轮还留着')) throw e;
-      /** `schemas()` 本身读不出来不算致命：`restrict` 已经把工具收走了 */
+      const chat = {
+        chatId: 'system:review', sessionKey: 'system:review',
+        kind: 'system', name: '发出去之前',
+      };
+      const { agent } = await agentFor(chat);
+      const cut = restrictTurnTools(agent, {
+        mode: 'all', bucket: 'owner', chatId: chat.chatId, noTools: true,
+      });
+      /** 限制没落地就**不跑**：带着全量工具硬跑等于这条限制从未存在 */
+      if (!cut?.ok) throw new Error(`审核轮工具限制没落地：${cut?.reason || 'unknown'}`);
+      /**
+       * `noTools` 的保留名单是 `NO_TOOLS_KEEP`（`qq_send` / `qq_close` /
+       * `qq_send_file`，追问轮要发言所以留着）。审核轮一个都不许留——
+       * 这里再核一次：真还挂着就放弃这一轮（fail-closed，按 model_error 走分档）。
+       */
+      try {
+        const left = (agent?.ctx?.tools?.schemas?.() || [])
+          .map((s) => String(s?.name ?? s?.tool?.name ?? ''));
+        const danger = left.filter((n) => n === 'qq_send' || n === 'qq_close' || n === 'qq_send_file');
+        if (danger.length) throw new Error(`审核轮还留着 ${danger.join('、')}`);
+      } catch (e) {
+        if (String(e?.message || '').startsWith('审核轮还留着')) throw e;
+        /** `schemas()` 本身读不出来不算致命：`restrict` 已经把工具收走了 */
+      }
+      return await turns.run(agent, String(prompt ?? ''), {
+        source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
+        timeoutMs,
+      });
+    } finally {
+      /** 无论成败都要放门，否则后面每一轮都堵在这条链上 */
+      release();
     }
-    return turns.run(agent, String(prompt ?? ''), {
-      source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
-      timeoutMs,
-    });
   }
 
   /** 观测数据层：`<dataDir>/review-log.json`（环形 200 条，052 面板直接消费） */
