@@ -9689,44 +9689,61 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 数据页（031）：只读浏览日记库。
+     * 数据页（031 → 041）：只读浏览两个 SQLite 库。
      *
      * 记忆页给的是**加工结果**（事实 / 摘要 / TopK），这页给的是**原始行**：
-     * 用户说了什么、什么时候、落在哪个会话，出了问题能自己核对。
+     * 日记库是「她记下了哪句话」，图谱库是「她记住了谁、什么关系、什么时候开始的」。
+     * 出了问题（记错了 / 记漏了 / 关系不对）能自己核对，不用开终端。
      *
-     * 四条硬约束（与宿主 `db-readonly.ts` 同源）：
+     * 五条硬约束（与宿主 `db-readonly.ts` 同源）：
      *   · 没有写入口，也没有 SQL 输入框——筛选只给结构化条件；
+     *   · 库与表都只能从白名单里选（日记库 1 张、图谱库 4 张），前端不发明表名；
+     *   · **列头按后端给的 `columns` 渲染**，不写死日记那套：换库换表就换列，
+     *     后端加一列这里不用改；
      *   · 列表里正文只显示前 200 字，点开一行再取全文；
-     *   · 全文一律当**纯文本**渲染（`h('div', null, text)`），不碰 `innerHTML`；
-     *   · 空库 / 库正被写 / 筛不到，都给一句人话，不白屏也不报 500。
+     *   · 全文一律当**纯文本**渲染（`h('div', null, text)`），不碰 `innerHTML`。
      */
     function DbTab({ toast }) {
       /** 每页固定 50；宿主侧上限 200，这里不给用户调 */
       const PAGE = 50
       const EMPTY = { dayFrom: '', dayTo: '', chatId: '', kind: '', q: '' }
+      /** 库只有两个：两段按钮比下拉快，也不会多出一个「空选项」 */
+      const DBS = [{ key: 'journal', label: '日记库' }, { key: 'graph', label: '图谱库' }]
+      /** 表清单还没到手时先按这个跳，免得切库瞬间查了个空表名 */
+      const FIRST_TABLE = { journal: 'journal', graph: 'entity' }
       const [tables, setTables] = useState(null)
+      const [db, setDb] = useState('journal')
+      const [table, setTable] = useState('journal')
       const [draft, setDraft] = useState(EMPTY)
       const [filters, setFilters] = useState(EMPTY)
-      const [data, setData] = useState({ rows: [], total: 0, limit: PAGE, offset: 0, message: '' })
+      const [data, setData] = useState({
+        rows: [], total: 0, limit: PAGE, offset: 0, message: '', columns: [],
+      })
       const [openId, setOpenId] = useState('')
       const [detail, setDetail] = useState(null)
       const [busy, setBusy] = useState(false)
 
-      /** 空条件不拼进查询串（后端也会把空串当没填，少传一节省得看日志时分不清） */
-      const qsOf = (f, offset) => {
+      /**
+       * 空条件不拼进查询串（后端也会把空串当没填，少传一节省得看日志时分不清）。
+       * `db` / `table` **每次都带**：后端缺省是日记库，但面板上切了库就得说清楚，
+       * 靠「不传」表达状态迟早会和默认值错位。
+       */
+      const qsOf = (f, offset, d, t) => {
         const p = new URLSearchParams()
+        p.set('db', d)
+        p.set('table', t)
         for (const k of ['dayFrom', 'dayTo', 'chatId', 'kind', 'q']) if (f[k]) p.set(k, f[k])
         p.set('limit', String(PAGE))
         p.set('offset', String(offset))
         return p.toString()
       }
 
-      const load = async (f, offset) => {
+      const load = async (f, offset, d = db, t = table) => {
         setBusy(true)
         try {
-          const r = await get('/db/query?' + qsOf(f || EMPTY, offset || 0))
+          const r = await get('/db/query?' + qsOf(f || EMPTY, offset || 0, d, t))
           if (r?.ok === false) {
-            setData({ rows: [], total: 0, limit: PAGE, offset: 0, message: r.message || '读库失败' })
+            setData({ rows: [], total: 0, limit: PAGE, offset: 0, message: r.message || '读库失败', columns: [] })
             return
           }
           setData({
@@ -9735,6 +9752,7 @@ window.__ModuleLoader__.load({
             limit: Number(r?.limit) || PAGE,
             offset: Number(r?.offset) || 0,
             message: r?.message || '',
+            columns: Array.isArray(r?.columns) ? r.columns : [],
           })
         } finally {
           setBusy(false)
@@ -9752,6 +9770,39 @@ window.__ModuleLoader__.load({
 
       useEffect(() => { loadTables(); load(EMPTY, 0) }, [])
 
+      /** 当前库里的表（后端每项都带 `db`，这里只按库过滤，不再假设只有日记） */
+      const list = tables?.list || []
+      const inDb = list.filter((t) => t.db === db)
+      const rowsIn = (k) => list.filter((t) => t.db === k).reduce((n, t) => n + (Number(t.rows) || 0), 0)
+      /** 表的中文名只为了好认；认不出来的直接显示表名 */
+      const TABLE_LABELS = {
+        journal: '日记', entity: '实体', episode: '片段', edge: '关系', suppress: '屏蔽',
+      }
+
+      /** 换库：表跟着换到该库第一张，条件清空（日记的日期条件套到图谱上没意义） */
+      const pickDb = (d) => {
+        if (d === db) return
+        const first = (list.find((t) => t.db === d) || {}).table || FIRST_TABLE[d] || ''
+        setDb(d)
+        setTable(first)
+        setDraft(EMPTY)
+        setFilters(EMPTY)
+        setOpenId('')
+        setDetail(null)
+        load(EMPTY, 0, d, first)
+      }
+
+      /** 换表：同理，列头由后端 `columns` 决定，这里不用知道有哪些列 */
+      const pickTable = (t) => {
+        if (!t || t === table) return
+        setTable(t)
+        setDraft(EMPTY)
+        setFilters(EMPTY)
+        setOpenId('')
+        setDetail(null)
+        load(EMPTY, 0, db, t)
+      }
+
       /**
        * 展开一行：再点一次收起。
        *
@@ -9762,7 +9813,9 @@ window.__ModuleLoader__.load({
         if (openId === id) { setOpenId(''); setDetail(null); return }
         setOpenId(id)
         setDetail(null)
-        const r = await get('/db/query?id=' + encodeURIComponent(id))
+        const r = await get('/db/query?db=' + encodeURIComponent(db)
+          + '&table=' + encodeURIComponent(table)
+          + '&id=' + encodeURIComponent(id))
         if (r?.ok === false) { toast?.(r.message || '这一行打不开'); return }
         setDetail(r?.row || null)
       }
@@ -9773,27 +9826,34 @@ window.__ModuleLoader__.load({
        * 成功是 `text/csv`（带 `Content-Disposition`），失败是 JSON——
        * 这样「还没有日记库」也能用一句人话告诉用户，而不是下载一个装着
        * `{"ok":false}` 的 .csv。
+       *
+       * 被截断（超过 5,000 行）由响应头 `x-db-truncated` 告知：CSV 里塞不下
+       * 元数据，而「只导出 5,000 行」不说清楚，用户会以为库就这么点。
        */
       const exportCsv = async () => {
         setBusy(true)
         try {
-          const res = await fetch(API + '/db/export?' + qsOf(filters, 0))
+          const res = await fetch(API + '/db/export?' + qsOf(filters, 0, db, table))
           const ct = String(res.headers.get('content-type') || '')
           if (ct.includes('json')) {
             const j = await res.json().catch(() => ({}))
             toast?.(j.message || '导出失败')
             return
           }
+          const truncated = String(res.headers.get('x-db-truncated') || '') === 'true'
+          const total = Number(res.headers.get('x-db-total') || 0)
           const blob = await res.blob()
           const url = URL.createObjectURL(blob)
           const a = document.createElement('a')
           a.href = url
-          a.download = 'journal-' + new Date().toISOString().slice(0, 10) + '.csv'
+          a.download = table + '-' + new Date().toISOString().slice(0, 10) + '.csv'
           document.body.appendChild(a)
           a.click()
           a.remove()
           setTimeout(() => URL.revokeObjectURL(url), 2000)
-          toast?.('已导出当前筛选结果（上限 5,000 行）')
+          toast?.(truncated
+            ? `已导出前 5,000 行（共 ${total} 行，超出部分未导出）`
+            : '已导出当前筛选结果')
         } catch (e) {
           toast?.('导出失败：' + e.message)
         } finally {
@@ -9806,16 +9866,32 @@ window.__ModuleLoader__.load({
         month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
       })
 
-      /** 表里只放最常看的几列；其余字段在展开里给全 */
-      const COLS = [
-        { key: 'at', label: '时间', of: (r) => (r.at ? stamp(r.at) : '') },
-        { key: 'day', label: '日期', of: (r) => r.day || '' },
-        { key: 'chat_id', label: '会话', of: (r) => r.chat_id || '（全局）' },
-        { key: 'sender', label: '谁', of: (r) => r.sender || '' },
-        { key: 'kind', label: '类型', of: (r) => r.kind || '' },
-        { key: 'level', label: '级别', of: (r) => r.level || '' },
-        { key: 'text', label: '正文（前 200 字）', of: (r) => r.text || '' },
-      ]
+      /**
+       * 列头：**只从后端给的 `columns` 来**（041）。这里只负责两件事——
+       * 给人话表头、把毫秒列渲染成时间；表里没有的列一律不显示。
+       */
+      const LABELS = {
+        id: 'id', at: '时间', day: '日期', chat_id: '会话', sender: '谁', role: '角色',
+        kind: '类型', level: '级别', text: '正文（前 200 字）', digest: '摘要',
+        keep_until: '保留到', accessed: '读过', last_access: '上次读', vec_model: '向量',
+        event_ids: '来源事件', evidence: '出处', invalid_at: '作废', superseded_by: '被推翻',
+        status: '可信度', key: '键', name: '名字', aliases_json: '别名',
+        first_seen: '首次', last_seen: '最近', last_hit: '上次命中',
+        src_id: '主语 id', rel: '关系', dst_id: '宾语 id', valid_from: '生效',
+        valid_to: '失效', episode_id: '片段 id', src_key: '主语', dst_key: '宾语',
+        why: '理由', journal_id: '日记 id',
+      }
+      /** 毫秒时间戳列：渲染成「月-日 时:分」，其余原样显示 */
+      const EPOCH_COLS = ['at', 'first_seen', 'last_seen', 'last_hit', 'valid_from',
+        'valid_to', 'keep_until', 'last_access', 'invalid_at']
+      /** 长文本列：限宽换行，不把表格撑成一条线 */
+      const LONG_COLS = ['text', 'evidence', 'why', 'aliases_json', 'digest']
+      const COLS = (data.columns || []).map((key) => ({ key, label: LABELS[key] || key }))
+      const textOfCell = (r, key) => {
+        const v = r?.[key]
+        if (v === null || v === undefined || v === '') return ''
+        return EPOCH_COLS.includes(key) ? stamp(v) : String(v)
+      }
       const cell = { padding: '5px 8px', verticalAlign: 'top', fontVariantNumeric: 'tabular-nums' }
       const head = {
         ...cell,
@@ -9827,53 +9903,78 @@ window.__ModuleLoader__.load({
         background: 'var(--dsw-alias-bg-l1, #fff)',
         borderBottom: '1px solid var(--line-soft)',
       }
+      const cellOf = (key) => (LONG_COLS.includes(key)
+        ? { ...cell, maxWidth: 360, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }
+        : { ...cell, whiteSpace: 'nowrap' })
       const rows = data.rows || []
       const from = rows.length ? data.offset + 1 : 0
       const to = data.offset + rows.length
       const setF = (k) => (e) => setDraft({ ...draft, [k]: e?.target?.value ?? '' })
 
+      /**
+       * 展开一行：通用键值视图，**不按日记的字段写死**。
+       *
+       * 长文本列（`text` / `evidence` / `why`）单独一大块，其余列走键值列表——
+       * 这样日记、实体、关系、墓碑共用一套展开，后端加列也不用改这里。
+       */
       const detailView = !openId
         ? null
         : !detail
           ? h('div', { className: 'roost-note' }, '读取全文…')
           : h('div', null,
               h('div', { className: 'roost-note' },
-                'id ' + String(detail.id || '') + '　' + String(detail.day || '')
-                + '　' + String(detail.chat_id || '（全局）')),
-              h('div', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word', margin: '6px 0' } },
-                String(detail.text || '')),
-              detail.evidence
-                ? h('div', null,
-                    h('div', { className: 'roost-diag-h' }, '出处（evidence 原文快照）'),
-                    h('div', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } },
-                      String(detail.evidence)))
-                : null,
-              detail.digest
-                ? h('div', { className: 'roost-note' }, '摘要：' + String(detail.digest))
-                : null,
-              detail.event_ids
-                ? h('div', { className: 'roost-note' }, '来源事件：' + String(detail.event_ids))
-                : null,
-              h('div', { className: 'roost-note' },
-                '级别 ' + String(detail.level || '') + '　类型 ' + String(detail.kind || '')
-                + '　角色 ' + String(detail.role || '') + '　状态 ' + String(detail.status || 'fact')
-                + '　向量 ' + (detail.vec_model ? String(detail.vec_model) : '无')
-                + (Number(detail.invalid_at) ? '　已作废' : '')
-                + (detail.superseded_by ? '　被 ' + String(detail.superseded_by) + ' 推翻' : '')))
+                table + ' · id ' + String(detail.id ?? '')),
+              ...['text', 'evidence', 'why'].filter((c) => data.columns.includes(c) && detail[c]).map((c) =>
+                h('div', { key: c },
+                  h('div', { className: 'roost-diag-h' }, LABELS[c] || c),
+                  h('div', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word', margin: '6px 0' } },
+                    String(detail[c])))),
+              h('div', null, data.columns
+                .filter((c) => !['text', 'evidence', 'why'].includes(c))
+                .map((c) => h('div', { key: c, className: 'roost-note' },
+                  (LABELS[c] || c) + '：'
+                  + (detail[c] === null || detail[c] === undefined || detail[c] === ''
+                    ? '—'
+                    : textOfCell(detail, c))))))
+
+      /** 搜什么要说清楚：图谱的表没有「正文」，写「正文关键词」会让人白搜 */
+      const Q_HINT = {
+        journal: '正文关键词', episode: '片段正文', entity: '名字 / 键',
+        edge: '关系', suppress: '关系 / 理由',
+      }
 
       return h('div', null,
-        h(Sec, { n: '01', title: '日记库' },
+        h(Sec, { n: '01', title: '数据库（只读）' },
           h('div', { className: 'roost-note' },
             '只读：能翻、能筛、能导出，没有写入口，也不能输入 SQL。'
             + '列表里正文只显示前 200 字，点开一行看全文。',
             tables
-              ? h('span', null, '　表：' + (tables.list.map((t) => `${t.name}（${t.rows} 行）`).join('、') || '无'))
+              ? h('span', null, '　共 ' + (tables.list.length || 0) + ' 张表、' + (tables.total || 0) + ' 行')
+              : null),
+          /** 库切换：只有两个值，两段按钮比下拉少一次点击 */
+          h('div', { className: 'ov-filter', style: { marginBottom: 4 } },
+            DBS.map((d) => h('button', {
+              key: d.key,
+              type: 'button',
+              className: 'roost-btn' + (db === d.key ? ' roost-primary' : ''),
+              disabled: busy,
+              onClick: () => pickDb(d.key),
+            }, d.label + (tables ? `（${rowsIn(d.key)} 行）` : ''))),
+            /** 表下拉随库变；表名后面带行数，一眼能看出哪张有数据 */
+            inDb.length
+              ? h(Dropdown, {
+                  className: 'roost-input', value: table, disabled: busy,
+                  title: '选表', 'aria-label': '表',
+                  onChange: (e) => pickTable(e?.target?.value ?? ''),
+                }, inDb.map((t) => h('option', { key: t.table, value: t.table },
+                  (TABLE_LABELS[t.table] || t.table) + '（' + t.rows + ' 行）')))
               : null),
           tables && tables.message ? h('div', { className: 'roost-empty' }, tables.message) : null,
           h('div', { className: 'ov-filter' },
             h('input', {
-              className: 'roost-input ov-search', type: 'search', placeholder: '正文关键词',
-              value: draft.q, onChange: setF('q'), 'aria-label': '正文关键词',
+              className: 'roost-input ov-search', type: 'search',
+              placeholder: Q_HINT[table] || '关键词',
+              value: draft.q, onChange: setF('q'), 'aria-label': '关键词',
             }),
             h('input', {
               className: 'roost-input', type: 'date', value: draft.dayFrom,
@@ -9887,10 +9988,13 @@ window.__ModuleLoader__.load({
               className: 'roost-input', type: 'text', placeholder: '会话 chat_id',
               value: draft.chatId, onChange: setF('chatId'), 'aria-label': '会话',
             }),
-            h('input', {
-              className: 'roost-input', type: 'text', placeholder: '类型 kind',
-              value: draft.kind, onChange: setF('kind'), 'aria-label': '类型',
-            }),
+            /** `kind` 只有日记和实体有：别的表不显示这个框，免得筛出 400 */
+            data.columns.includes('kind')
+              ? h('input', {
+                  className: 'roost-input', type: 'text', placeholder: '类型 kind',
+                  value: draft.kind, onChange: setF('kind'), 'aria-label': '类型',
+                })
+              : null,
             h('button', {
               type: 'button', className: 'roost-btn roost-primary', disabled: busy,
               onClick: () => {
@@ -9934,7 +10038,7 @@ window.__ModuleLoader__.load({
                           /** 斑马纹用行内样式：这一页不加 CSS，免得和主题变量打架 */
                           background: i % 2 ? 'transparent' : 'color-mix(in srgb, currentColor 4%, transparent)',
                         },
-                      }, COLS.map((c) => h('td', { key: c.key, style: cell }, c.of(r)))),
+                      }, COLS.map((c) => h('td', { key: c.key, style: cellOf(c.key) }, textOfCell(r, c.key)))),
                       isOpen
                         ? h('tr', { key: r.id + ':detail' },
                             h('td', {
@@ -9948,7 +10052,9 @@ window.__ModuleLoader__.load({
                 /** 首屏还没拿到表清单时别急着说「没有记录」——那会让人以为库是空的 */
                 tables === null
                   ? '读取中…'
-                  : (data.total ? '这一页没有记录' : '这个筛选下没有记录')),
+                  : (!inDb.length
+                    ? '这个库里还没有表（库可能还没建）'
+                    : (data.total ? '这一页没有记录' : '这个筛选下没有记录'))),
           h('div', { className: 'ov-filter', style: { marginTop: 8 } },
             h('button', {
               type: 'button', className: 'roost-btn', disabled: busy || data.offset <= 0,
@@ -9962,7 +10068,7 @@ window.__ModuleLoader__.load({
               `第 ${from}–${to} 行 / 共 ${data.total} 行`)),
         ),
         h('div', { className: 'roost-note' },
-          '写操作（记一条、改一条、删一条）这里一个都没有：日记的写入只走她说话那条路。'
+          '写操作（记一条、改一条、删一条）这里一个都没有：日记与图谱的写入只走她说话那条路。'
           + '库里没有表或打不开时，这一页只给一句提示，不影响别的页。'),
       )
     }
@@ -23701,6 +23807,8 @@ window.__ModuleLoader__.load({
       const [marketSrc, setMarketSrc] = useState('github')
       const [marketSrcUrl, setMarketSrcUrl] = useState('')
       const [marketSrcInfo, setMarketSrcInfo] = useState(null)
+      /** 042：严格模式开关正在保存（防连点；值本身只认后端回来的那份） */
+      const [strictBusy, setStrictBusy] = useState(false)
       const progressTimer = useRef(null)
       const marketFilters = () => ({ q: marketQuery, category: marketCategory, tag: marketTag })
       const stopProgress = () => {
@@ -23756,6 +23864,24 @@ window.__ModuleLoader__.load({
         const missing = Array.isArray(row?.configStatus?.missing) ? row.configStatus.missing : []
         return missing.length ? { id, missing } : null
       }
+      /**
+       * 042 严格模式开关：写进 `config.json` 的 `extensions.strictRequired`。
+       *
+       * 走 `/config?mode=patch`（与设置页同一条保存路径，深合并不动 marketSource
+       * 等兄弟键）；开关值只认 `extensions.get` 回来的那份，前端不自己存一份
+       * —— 否则和磁盘漂移之后，面板显示的和真正生效的会是两件事。
+       */
+      const toggleStrict = async (on) => {
+        setStrictBusy(true)
+        try {
+          const r = await post('/config?mode=patch', { extensions: { strictRequired: on } })
+          if (r?.ok === false) { toast(r.error || r.message || '保存失败'); return }
+          toast(on
+            ? '严格模式已开：缺必填不能启用 / 更新；已启用的扩展不受影响'
+            : '严格模式已关：必填缺失只提示，不拦启用')
+          await load()
+        } finally { setStrictBusy(false) }
+      }
       const marketAct = async (op, id, extra = {}) => {
         setMarketBusy(id)
         if (op === 'extensions.market.install') startProgress()
@@ -23787,6 +23913,17 @@ window.__ModuleLoader__.load({
               tier: r.tier || '', tierLabel: r.tierLabel || '', tierColor: r.tierColor || '',
               confirm: r.confirm || '', risks: r.risks || [], message: r.message || '',
             })
+            return
+          }
+          /**
+           * 042 严格模式：宿主在「启用 / 安装」那一刻就拒了（目录没落位、
+           * 令牌记录也没写）。这里必须**点名缺哪几项**并一步跳到设置——
+           * 只说一句「失败」，用户只会以为扩展坏了。
+           */
+          if (r?.reason === 'strict_required') {
+            const miss = Array.isArray(r.missing) ? r.missing : []
+            toast(`没启用：缺 ${miss.length} 项必填（${miss.join('、')}）。补齐后再点一次安装`)
+            await openCfg(id)
             return
           }
           toast(r.message || (r.ok ? '完成' : '失败'))
@@ -24526,6 +24663,35 @@ window.__ModuleLoader__.load({
         ...(showInstalled ? [
         h('div', { className: 'roost-diag-h', style: { marginTop: 12 } }, '已装扩展'),
         /**
+         * 042 严格模式开关（默认关）。
+         *
+         * 放这里而不是设置页：它只管「已装扩展能不能启用」，跟这一页的列表
+         * 是同一件事。值来自后端（`extensions.get.strictRequired`），开关只
+         * 负责把选择写进 `config.json`；关 = 015 的只提示，开 = 缺必填不能启用。
+         */
+        h('div', {
+          className: 'roost-item',
+          style: { marginTop: 6, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
+        },
+          h('span', { className: 't' }, '必填缺失时禁止启用（严格模式）',
+            h('span', { className: 'd' }, ` · ${data?.strictRequired ? '已开启' : '已关闭'}`)),
+          h('label', {
+            style: {
+              marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6,
+              fontSize: 11.5, fontWeight: 400,
+            },
+          },
+            h('input', {
+              type: 'checkbox',
+              checked: data?.strictRequired === true,
+              disabled: strictBusy || !data,
+              onChange: (e) => toggleStrict(e.target.checked),
+            }),
+            data?.strictRequired ? '已开启' : '已关闭'),
+        ),
+        h('div', { className: 'roost-note' },
+          '关 = 只提示（红点 + 「缺 N 项」）；开 = 缺必填不能启用 / 更新，拒绝时点名缺哪几项；不影响已启用的扩展。'),
+        /**
          * 有目录、但清单不合格的扩展：`list()` 会静默跳过，面板就只剩一句
          * 「还没有东西」，用户根本不知道自己的扩展怎么了。把原因直接摆出来。
          */
@@ -24567,7 +24733,9 @@ window.__ModuleLoader__.load({
                    * 直到调用时 401 / 缺 token 才暴露——那时用户只会怀疑「扩展坏了」。
                    * 这里把「缺哪几项」直接摆出来，点一下展开设置。
                    *
-                   * 只展示、不拦截：见上面 `installGapOf` 的注释与 handoff/015 §一。
+                   * 只展示、不拦截（默认）：见上面 `installGapOf` 的注释与 handoff/015 §一。
+                   * 042 之后「要不要拦」由上面那个严格模式开关决定，而红点点名的
+                   * 与拒绝时点名的是**同一份** `missing`。
                    */
                   x.configStatus && x.configStatus.ok === false
                     ? h('span', {
