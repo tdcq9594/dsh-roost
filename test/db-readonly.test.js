@@ -112,7 +112,7 @@ test('T2 表白名单：journal_fts / sqlite_master 一律拒', { skip }, () => 
     const tables = listTables(db);
     assert.deepEqual(tables.map((t) => t.name), ['journal']);
     assert.equal(tables[0].rows, ROWS.length);
-    assert.equal(ALLOWED_TABLES.join(','), 'journal');
+    assert.equal(ALLOWED_TABLES.journal.join(','), 'journal');
   });
 });
 
