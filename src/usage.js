@@ -5,7 +5,7 @@
  * 面板原来只有「当前会话的缓存命中率」——那是调压缩阈值用的，回答不了
  * 用户真正会问的两个问题：**这个群这个月花了多少**、**哪个群最费**。
  *
- * 这里按「天 × 会话」累计 token，落一个 JSON。只记数字，不记内容。
+ * 这里按「天 × 会话」累计 token，落 JSON。只记数字，不记内容。
  *
  * ## 为什么要自己算增量
  *
@@ -15,14 +15,37 @@
  *
  * 会话被压缩（换新 sessionId）后累计会归零——差值变负。这时**这一轮按全量算**：
  * 宁可多记一次，也不要因为负数把整段抹掉。
+ *
+ * ## 为什么按天拆文件（048）
+ *
+ * 原来只有一本 `usage.json`，每记一轮就把**整本**序列化重写：写盘量随历史
+ * 天数线性增长（365 天约 1.8 MB），而且是主线程同步写，多群并发时其它请求
+ * 一起等。`summary()` 本来就只按天取（`m.days[d]`）——按天拆文件是顺着现有
+ * 语义走，不是改语义。
+ *
+ * ```
+ * <dataDir>/usage/days/<YYYY-MM-DD>.json   一天一份，内容 = 原来的 days[那天]
+ * <dataDir>/usage/last.json                只有 last（每个会话上次读数）
+ * <dataDir>/usage.json                     旧账本；迁移后改名 usage.json.migrated-<stamp>
+ * ```
+ *
+ * `last` 必须单独一份：它决定「重启后首轮不会把整个会话累计再记一遍」
+ * （见 `load()` 里那段注释）。和按天文件混在一起，就变成「每天写两次全量」，
+ * 等于白改。
+ *
+ * `createUsage()` 的 `file` 参数语义变成「旧账本位置 + 目录基准」：目录由它推出来，
+ * 宿主接线一个参数都不用改。
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJsonAtomic } from './atomic.js';
 import { costOfModels } from './pricing.js';
 /** 一天一个桶，桶里按会话再分 */
 const EMPTY = () => ({ uncached: 0, cacheRead: 0, cacheWrite: 0, output: 0, turns: 0 });
 /** 计入的五个字段，`normalizeBucket()` 只认这些 */
 const BUCKET_FIELDS = ['uncached', 'cacheRead', 'cacheWrite', 'output', 'turns'];
+/** 日文件名：只有严格的 `YYYY-MM-DD.json` 才算日文件（`.corrupt-` / `.migrated-` 不算） */
+const DAY_FILE_RE = /^(\d{4}-\d{2}-\d{2})\.json$/;
 /**
  * 桶形状归一：只留五个数值字段，非有限数一律归零。
  *
@@ -49,6 +72,9 @@ function normalizeBucket(b) {
  * `days[日期]` 写成了**记录数组**（`[{at, module, in, out}]`）。那套计数口径
  * 与本模块不同，硬转只会把金额算错，所以**整桶丢弃并 warn**：
  * 少一段历史，好过整页「读不到宿主状态」。
+ *
+ * 048 之后它一次只洗一个天桶（`ensureDay()` 与迁移各调一次），但校验口径没变——
+ * 迁移进来的旧数据、运行中读到的日文件，走的是同一份规则。
  *
  * @returns {{days:object, dropped:string[]}}
  */
@@ -104,48 +130,71 @@ function addInto(bucket, delta) {
 /**
  * @param {{file:string, log?:(m:string)=>void, keepDays?:number,
  *          tierOf?:(at:number)=>'peak'|'idle'}} o
+ *   `file`（048）：**旧账本位置 + 目录基准**。`<dir>/usage.json` 推成
+ *   `<dir>/usage/days/*.json` 与 `<dir>/usage/last.json`；宿主仍传原来那个路径。
  *   `tierOf`（3.1）：这轮 token 发生在峰还是谷。host 传 `priceTierOf` 包装；
  *   不传按空闲档记 —— 只影响金额拆分，不影响 token 记数。
  */
 export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = null } = {}) {
+    /** 目录基准：`file` 只当旧账本位置，不再当写入目标 */
+    const baseDir = path.dirname(file);
+    const root = path.join(baseDir, 'usage');
+    const daysDir = path.join(root, 'days');
+    const lastFile = path.join(root, 'last.json');
+    const legacyFile = file;
     let cache = null;
+    /**
+     * 日志入口归一：`log` 有两种形状。
+     *
+     * - 测试与插件传**函数** `(m) => void`；
+     * - `host.ts`（7252 那处接线，本项不动宿主）传的是 **logger 对象**
+     *   `{debug, info, warn, error}`。
+     *
+     * 原代码一律 `log(...)`，碰到对象就是 `TypeError: log is not a function`；
+     * 而它恰好发生在 `load()` 的 try 里，被 catch 一口吞掉——结果是畸形天桶那条
+     * warn **从来没真打出来过**，而且整个账本（连正常的那几天）一起被丢成空。
+     * 048 把日志点从「加载出错时」扩到「迁移、单天损坏、落盘失败」，这个隐患
+     * 必须先修掉：对象形态走 `warn`，函数形态原样调用。
+     */
+    const say = typeof log === 'function'
+        ? log
+        : (m) => { try {
+            log?.warn?.(m);
+        }
+        catch { /* 日志通道坏掉不影响记账 */ } };
     /** 每个会话上一次的读数，用来算增量 */
     const last = new Map();
-    function load() {
-        if (cache)
-            return cache;
+    /**
+     * 盘上现存的日文件（`YYYY-MM-DD`）：`readdir` 一次，进程内缓存。
+     *
+     * 每轮都 `readdir` 也能跑，但那是把「少写」省下的开销又还回去一半；
+     * 而 `prune()` / `record()` 都会同步维护它，不需要指盘上的真实状态以外的东西。
+     */
+    let dayIndex = new Set();
+    /** 已判过坏的天：不必每次 `summary()` 都重读一遍、再复制一份 corrupt 副本 */
+    let badDays = new Set();
+    /** 文件名后缀用到的时刻戳（本地时分秒，排序即先后） */
+    function stamp() {
+        const d = new Date();
+        const p = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    }
+    function indexDays() {
+        dayIndex = new Set();
         try {
-            const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-            if (!raw || typeof raw !== 'object' || !raw.days) {
-                cache = { days: {} };
-                return cache;
+            for (const name of fs.readdirSync(daysDir)) {
+                const m = DAY_FILE_RE.exec(name);
+                if (m)
+                    dayIndex.add(m[1]);
             }
-            /**
-             * 形状校验放在读盘这一步，而不是在 `summary()` 里逐处兜底：
-             * 一份畸形文件会在每个调用点各崩一次，清洗一次就够了。
-             */
-            const { days, dropped } = sanitizeDays(raw.days);
-            if (dropped.length) {
-                log(`用量记账：${dropped.length} 天的数据结构不认识，已跳过（${dropped.slice(0, 3).join('、')}${dropped.length > 3 ? '…' : ''}）`);
-                /**
-                 * **丢弃之前先原样复制一份。**
-                 *
-                 * 那些天大概率是另一个插件按自己的口径写的（`{at, module, in, out}`
-                 * 记录数组），硬转会把金额算错，所以不读它们；但直接扔掉就再也找
-                 * 不回来了——留个副本几乎零成本，出事时能翻。
-                 *
-                 * `load()` 每个进程只跑一次，所以一个进程最多留一个副本，不会堆积。
-                 * 文件名留在同目录（带 `.corrupt-` 后缀），便于和正常账本一起看。
-                 */
-                try {
-                    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
-                    const backup = `${file}.corrupt-${stamp}`;
-                    fs.copyFileSync(file, backup);
-                    log(`用量记账：原始文件已备份为 ${backup}`);
-                }
-                catch { /* 备份失败不影响主流程 */ }
-            }
-            cache = { ...raw, days };
+        }
+        catch {
+            /* 目录还不存在（首次启动 / 还没迁移）：空索引 */
+        }
+    }
+    function readLast() {
+        try {
+            const raw = JSON.parse(fs.readFileSync(lastFile, 'utf8'));
             /**
              * 把上次的读数恢复回来。
              *
@@ -153,24 +202,189 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
              * ——会话是活的、累计继续往上走，等于把重启前已经记过的又记一次。
              * 表现是"重启一次，用量翻一倍"，而面板上看起来只是数字大了点。
              */
-            for (const [cid, v] of Object.entries(cache.last || {})) {
-                if (v && typeof v === 'object')
+            for (const [cid, v] of Object.entries(raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {})) {
+                if (v && typeof v === 'object' && !Array.isArray(v))
                     last.set(cid, v);
             }
         }
         catch {
-            cache = { days: {} };
+            /* 首次启动 / 文件坏了：没有上次读数，从 0 起算 —— 比 return 掉整个账本安全 */
         }
-        return cache;
     }
-    function save() {
+    /**
+     * 把旧账本改名留档。
+     *
+     * **无条件留原件**：不管它结构认不认识、迁移成不成功，原件都原样改名保存，
+     * 而不是删掉或覆盖。搬迁出过错时，这是唯一能拿回来的东西。
+     */
+    function renameLegacy(reason) {
+        const target = `${legacyFile}.migrated-${stamp()}`;
         try {
-            fs.mkdirSync(path.dirname(file), { recursive: true });
-            cache.last = Object.fromEntries(last);
-            fs.writeFileSync(file, JSON.stringify(cache, null, 2), 'utf8');
+            fs.renameSync(legacyFile, target);
+            say(`用量记账：旧账本已改名为 ${path.basename(target)}（${reason}）`);
         }
         catch (e) {
-            log(`用量记账落盘失败：${e.message}`);
+            /**
+             * 改名失败不阻断记账：日文件已经写好，只是旧文件还留在原地。
+             * 下次启动会再走一次「收尾」分支（见 `migrate()`），不会重复拆数据。
+             */
+            say(`用量记账：旧账本改名失败（${e.message}），本次按已迁移的数据记账`);
+        }
+    }
+    /**
+     * 启动时一次的迁移：`usage.json` → `usage/days/*.json` + `last.json`。
+     *
+     * 两个分支：
+     * 1. `usage/days` 不存在 + 旧账本存在 → 真的拆一遍；
+     * 2. `usage/days` 已存在 + 旧账本还在 → 上次搬迁写完数据、改名那一步被打断，
+     *    这里只补改名（**不重复拆**，否则每次启动都迁一遍）。
+     */
+    function migrate() {
+        if (!fs.existsSync(legacyFile))
+            return;
+        if (fs.existsSync(daysDir)) {
+            renameLegacy('迁移早已完成，补做改名');
+            return;
+        }
+        let raw = null;
+        try {
+            raw = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+        }
+        catch {
+            /** 旧账本是坏 JSON：照样走完流程（迁出空账本 + 原件留档），不让它卡住启动 */
+            raw = null;
+        }
+        const { days, dropped } = sanitizeDays(raw && typeof raw === 'object' ? raw.days : null);
+        const lastObj = {};
+        for (const [cid, v] of Object.entries(raw && typeof raw === 'object' ? raw.last || {} : {})) {
+            if (v && typeof v === 'object' && !Array.isArray(v))
+                lastObj[cid] = v;
+        }
+        if (dropped.length) {
+            say(`用量记账：${dropped.length} 天的数据结构不认识，已跳过（${dropped.slice(0, 3).join('、')}${dropped.length > 3 ? '…' : ''}）`);
+        }
+        /**
+         * 先写进一个暂存目录，整体 `rename` 成 `days/`。
+         *
+         * 直接往 `days/` 里逐天写的话，中途被杀会留下「半个历史 + 目录已存在」——
+         * 下次启动按分支 2 只补改名，那一半历史就永久缺了。整目录 rename 是原子的，
+         * 要么「一天都没有」，要么「全都在」。
+         */
+        const staging = path.join(root, `.migrating-${stamp()}`);
+        fs.mkdirSync(staging, { recursive: true });
+        const names = Object.keys(days).sort();
+        for (const day of names)
+            writeJsonAtomic(path.join(staging, `${day}.json`), days[day]);
+        /**
+         * `last.json` 先于 `days/` 落盘：若在两者之间被杀，`days/` 还不存在，
+         * 下次启动整份重迁（幂等，`last.json` 被同值覆盖），不会留下残缺账本。
+         */
+        writeJsonAtomic(lastFile, lastObj);
+        fs.renameSync(staging, daysDir);
+        say(`用量记账：旧账本已按天迁移为 ${names.length} 个日文件 + last.json`);
+        renameLegacy('旧账本内容已拆分完成');
+    }
+    /**
+     * 读一天。返回 `null` = 这天没有数据（或结构不认识）。
+     *
+     * 只在 `dayIndex` 里有才读文件——`summary()` 会按日历补齐 400 天，
+     * 逐天空转一次 `readFile` 是白费。
+     */
+    function ensureDay(m, day) {
+        if (m.days[day])
+            return m.days[day];
+        if (!dayIndex.has(day) || badDays.has(day))
+            return null;
+        const f = path.join(daysDir, `${day}.json`);
+        let text;
+        try {
+            text = fs.readFileSync(f, 'utf8');
+        }
+        catch {
+            /** 文件被外部删了：从索引里摘掉，别每轮再试 */
+            dayIndex.delete(day);
+            return null;
+        }
+        let b = null;
+        try {
+            b = sanitizeDays({ [day]: JSON.parse(text) }).days[day] || null;
+        }
+        catch {
+            b = null;
+        }
+        if (!b) {
+            /**
+             * **丢弃之前先原样留一份。**
+             *
+             * 那些天大概率是另一个插件按自己的口径写的（`{at, module, in, out}` 记录数组），
+             * 硬转会把金额算错，所以不读它；但直接扔掉就再也找不回来了。
+             * 副本用**读到的原文**写（不再二次读盘，免得拿到别人刚写一半的内容），
+             * 后缀 `.corrupt-<时间>`，一个进程一天最多留一份。
+             */
+            badDays.add(day);
+            say(`用量记账：${day} 的数据结构不认识，已跳过`);
+            try {
+                const backup = `${f}.corrupt-${stamp()}`;
+                fs.writeFileSync(backup, text, 'utf8');
+                say(`用量记账：原始文件已备份为 ${path.basename(backup)}`);
+            }
+            catch { /* 备份失败不影响主流程 */ }
+            return null;
+        }
+        m.days[day] = b;
+        return b;
+    }
+    function load() {
+        if (cache)
+            return cache;
+        cache = { days: {} };
+        badDays = new Set();
+        try {
+            /**
+             * 形状校验放在读盘这一步，而不是在 `summary()` 里逐处兜底：
+             * 一份畸形文件会在每个调用点各崩一次，清洗一次就够了。
+             * 048 之后「读盘」= 迁移（首个进程一次）+ 建日索引 + 读 last，
+             * 天桶本身等到 `ensureDay()` 被问到那一天才读。
+             */
+            migrate();
+        }
+        catch (e) {
+            /** 迁移失败不能拖垮记账主流程：旧账本还在，按空账本先跑起来 */
+            say(`用量记账迁移失败：${e.message}`);
+        }
+        indexDays();
+        readLast();
+        return cache;
+    }
+    /** 只留最近 keepDays 天：内存桶、日索引、盘上文件三处一起裁 */
+    function prune(m, at) {
+        const keys = [...new Set([...dayIndex, ...Object.keys(m.days)])].sort();
+        if (keys.length <= keepDays)
+            return;
+        for (const k of keys.slice(0, keys.length - keepDays)) {
+            delete m.days[k];
+            dayIndex.delete(k);
+            try {
+                fs.unlinkSync(path.join(daysDir, `${k}.json`));
+            }
+            catch { /* 已经不在盘上（外部删过）：索引也一并摘掉了，不算错 */ }
+        }
+    }
+    function saveLast() {
+        try {
+            writeJsonAtomic(lastFile, Object.fromEntries(last));
+        }
+        catch (e) {
+            say(`用量记账落盘失败（last.json）：${e.message}`);
+        }
+    }
+    function saveDay(day) {
+        try {
+            writeJsonAtomic(path.join(daysDir, `${day}.json`), cache.days[day]);
+            dayIndex.add(day);
+        }
+        catch (e) {
+            say(`用量记账落盘失败（${day}.json）：${e.message}`);
         }
     }
     /**
@@ -223,7 +437,11 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
         }
         last.set(chatId, cur);
         const day = dayOf(at);
-        const bucket = (m.days[day] = m.days[day] || { total: EMPTY(), chats: {} });
+        /**
+         * 当天那一个桶：盘上已有就先读进来再累加。
+         * 直接新建会把这天已有的数据整段盖掉（原来的 `load()` 读全本，没有这个坑）。
+         */
+        const bucket = (m.days[day] = m.days[day] || ensureDay(m, day) || { total: EMPTY(), chats: {} });
         addInto(bucket.total, delta);
         const cb = (bucket.chats[chatId] = bucket.chats[chatId] || EMPTY());
         addInto(cb, delta);
@@ -249,16 +467,23 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
         const tb = (tiers[tier] = tiers[tier] || EMPTY());
         addInto(tb, delta);
         prune(m, at);
-        save();
+        /**
+         * 落盘顺序：**先 `last.json`，再 `days/<天>.json`**，绝不能反。
+         *
+         * - 只写完 `last` 就被杀：这一轮的数字丢了（**少记**一次）；
+         * - 反过来先写 day 再写 last，被杀时 `last` 还是旧读数，重启后这一轮的
+         *   累计会被**再记一遍**（**多记**）。
+         *
+         * 两条都是错，但「少记一轮」是唯一可接受的错法：它只是少一个数，
+         * 「多记」会把会话累计当成新用量灌进去，数字直接翻倍且无法回滚。
+         *
+         * 注意这和上面「宁可多记一次也不抹掉」那段取舍**方向相反**，不是同一件事：
+         * 那里防的是「压缩后累计归零把历史抹掉」（宁可全量记一次），
+         * 这里防的是「同一段用量被记两遍」，两者目标不同，所以顺序要求也不同。
+         */
+        saveLast();
+        saveDay(day);
         return true;
-    }
-    /** 只留最近 keepDays 天 */
-    function prune(m, at) {
-        const keys = Object.keys(m.days).sort();
-        if (keys.length <= keepDays)
-            return;
-        for (const k of keys.slice(0, keys.length - keepDays))
-            delete m.days[k];
     }
     /**
      * 汇总。
@@ -279,7 +504,8 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
             keys.push(dayOf(now - i * 86400000));
         const out = {
             days: keys.map((d) => {
-                const b = m.days[d];
+                /** 只读被问到的那几天：`ensureDay()` 会缓存，重复调用不重复读盘 */
+                const b = m.days[d] || ensureDay(m, d);
                 if (!b)
                     return { day: d, ...EMPTY(), cost: costOfModels(null, pricing) };
                 /**
@@ -294,7 +520,7 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
             total: { ...EMPTY() },
         };
         for (const d of keys) {
-            const b = m.days[d];
+            const b = m.days[d] || ensureDay(m, d);
             if (!b)
                 continue; // 那天没有任何数据（日历补齐的空白天）
             for (const [cid, v] of Object.entries(b.chats || {})) {
@@ -334,5 +560,19 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
         })();
         return out;
     }
-    return { record, summary, dayOf, _reset: () => { cache = { days: {} }; last.clear(); } };
+    return {
+        record,
+        summary,
+        dayOf,
+        /**
+         * 测试用：把「进程内已读」全部丢掉，下一次调用重新按盘上的样子加载
+         * ——日索引一起清，否则 `_reset()` 之后会以为自己读过了、其实没读。
+         */
+        _reset: () => {
+            cache = null;
+            dayIndex = new Set();
+            badDays = new Set();
+            last.clear();
+        },
+    };
 }
