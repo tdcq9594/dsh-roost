@@ -367,20 +367,25 @@ test('T6 q 在 entity 上：命中 name / key，不命中 aliases_json', { skip 
   try {
     /** 单空格 = 只可能命中 key（name 是双空格） */
     const byKey = await call('/db/query?db=graph&table=entity&q=' + encodeURIComponent('al pha'));
+    assert.equal(byKey.status, 200, 'entity 应该能查（基线会 400）');
     assert.deepEqual(byKey.json.rows.map((r) => r.name), ['Al  pha'], 'key 要被搜到');
 
     /** 双空格 = 只可能命中 name（key 被 normKey 压成了单空格） */
     const byName = await call('/db/query?db=graph&table=entity&q=' + encodeURIComponent('Al  pha'));
+    assert.equal(byName.status, 200);
     assert.deepEqual(byName.json.rows.map((r) => r.name), ['Al  pha'], 'name 要被搜到');
 
     /** 别名只在 aliases_json 里：搜它必须一条都不命中（否则是假命中） */
     const alias = await call('/db/query?db=graph&table=entity&q=zeta');
+    assert.equal(alias.status, 200);
     assert.deepEqual(alias.json.rows, [], 'aliases_json 的子串不该被搜到');
 
     /** 别的表也能按自己的列搜 */
     const ep = await call('/db/query?db=graph&table=episode&q=ep-two');
+    assert.equal(ep.status, 200);
     assert.deepEqual(ep.json.rows.map((r) => r.text.slice(0, 6)), ['ep-two']);
     const sup = await call('/db/query?db=graph&table=suppress&q=' + encodeURIComponent('不是真的'));
+    assert.equal(sup.status, 200);
     assert.equal(sup.json.rows.length, 1, 'suppress 要能按 why 搜');
   } finally {
     off?.();
@@ -393,15 +398,16 @@ test('T7 导出 6000 行：只出 5000 且明确标截断', { skip }, async () =
   const dir = mkdtempSync(join(tmpdir(), 'roost-db-g-t7-'));
   const { createJournal } = await import('../src/journal.js');
   const file = join(dir, 'journal.sqlite');
+  /** 只为了让 journal.ts 把建表语句跑一遍（它没有单独的 open 出口，加一行最省事） */
   const j = createJournal({ file });
   j.add({ id: 'seed', at: at(2026, 11, 1), chatId: 'g1', text: 'seed' });
   j.close();
 
-  /** 批量灌 6000 行：直接写表（读侧不关心行是怎么进去的，事务里灌才快） */
+  /** 再灌 5,999 行，总数正好 6,000：直接写表（读侧不关心行怎么进去的，事务里才快） */
   const w = new sqlite.DatabaseSync(file);
   w.exec('BEGIN');
   const ins = w.prepare('INSERT INTO journal(id,at,day,text) VALUES (?,?,?,?)');
-  for (let i = 0; i < 6000; i++) {
+  for (let i = 0; i < 5999; i++) {
     ins.run('bulk' + i, at(2026, 11, 2) + i * 1000, '2026-11-02', 'bulk ' + i);
   }
   w.exec('COMMIT');
@@ -416,7 +422,7 @@ test('T7 导出 6000 行：只出 5000 且明确标截断', { skip }, async () =
     const lines = csv.text.replace(/^\ufeff/, '').trimEnd().split('\r\n');
     assert.equal(lines.length, 5001, '表头 + 5000 行（不是 6000）');
     assert.equal(String(csv.headers['x-db-truncated']), 'true', '超限必须明说被截断');
-    assert.equal(Number(csv.headers['x-db-total']), 6001, '要给未截断前的总数');
+    assert.equal(Number(csv.headers['x-db-total']), 6000, '要给未截断前的总数');
     assert.equal(Number(csv.headers['x-db-rows']), 5000);
 
     /** 列表侧的上限没被放大：limit=9999 仍然只给 200 */
