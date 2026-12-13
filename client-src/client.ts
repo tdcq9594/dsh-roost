@@ -23807,6 +23807,8 @@ window.__ModuleLoader__.load({
       const [marketSrc, setMarketSrc] = useState('github')
       const [marketSrcUrl, setMarketSrcUrl] = useState('')
       const [marketSrcInfo, setMarketSrcInfo] = useState(null)
+      /** 042：严格模式开关正在保存（防连点；值本身只认后端回来的那份） */
+      const [strictBusy, setStrictBusy] = useState(false)
       const progressTimer = useRef(null)
       const marketFilters = () => ({ q: marketQuery, category: marketCategory, tag: marketTag })
       const stopProgress = () => {
@@ -23862,6 +23864,24 @@ window.__ModuleLoader__.load({
         const missing = Array.isArray(row?.configStatus?.missing) ? row.configStatus.missing : []
         return missing.length ? { id, missing } : null
       }
+      /**
+       * 042 严格模式开关：写进 `config.json` 的 `extensions.strictRequired`。
+       *
+       * 走 `/config?mode=patch`（与设置页同一条保存路径，深合并不动 marketSource
+       * 等兄弟键）；开关值只认 `extensions.get` 回来的那份，前端不自己存一份
+       * —— 否则和磁盘漂移之后，面板显示的和真正生效的会是两件事。
+       */
+      const toggleStrict = async (on) => {
+        setStrictBusy(true)
+        try {
+          const r = await post('/config?mode=patch', { extensions: { strictRequired: on } })
+          if (r?.ok === false) { toast(r.error || r.message || '保存失败'); return }
+          toast(on
+            ? '严格模式已开：缺必填不能启用 / 更新；已启用的扩展不受影响'
+            : '严格模式已关：必填缺失只提示，不拦启用')
+          await load()
+        } finally { setStrictBusy(false) }
+      }
       const marketAct = async (op, id, extra = {}) => {
         setMarketBusy(id)
         if (op === 'extensions.market.install') startProgress()
@@ -23893,6 +23913,17 @@ window.__ModuleLoader__.load({
               tier: r.tier || '', tierLabel: r.tierLabel || '', tierColor: r.tierColor || '',
               confirm: r.confirm || '', risks: r.risks || [], message: r.message || '',
             })
+            return
+          }
+          /**
+           * 042 严格模式：宿主在「启用 / 安装」那一刻就拒了（目录没落位、
+           * 令牌记录也没写）。这里必须**点名缺哪几项**并一步跳到设置——
+           * 只说一句「失败」，用户只会以为扩展坏了。
+           */
+          if (r?.reason === 'strict_required') {
+            const miss = Array.isArray(r.missing) ? r.missing : []
+            toast(`没启用：缺 ${miss.length} 项必填（${miss.join('、')}）。补齐后再点一次安装`)
+            await openCfg(id)
             return
           }
           toast(r.message || (r.ok ? '完成' : '失败'))
@@ -24632,6 +24663,35 @@ window.__ModuleLoader__.load({
         ...(showInstalled ? [
         h('div', { className: 'roost-diag-h', style: { marginTop: 12 } }, '已装扩展'),
         /**
+         * 042 严格模式开关（默认关）。
+         *
+         * 放这里而不是设置页：它只管「已装扩展能不能启用」，跟这一页的列表
+         * 是同一件事。值来自后端（`extensions.get.strictRequired`），开关只
+         * 负责把选择写进 `config.json`；关 = 015 的只提示，开 = 缺必填不能启用。
+         */
+        h('div', {
+          className: 'roost-item',
+          style: { marginTop: 6, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
+        },
+          h('span', { className: 't' }, '必填缺失时禁止启用（严格模式）',
+            h('span', { className: 'd' }, ` · ${data?.strictRequired ? '已开启' : '已关闭'}`)),
+          h('label', {
+            style: {
+              marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6,
+              fontSize: 11.5, fontWeight: 400,
+            },
+          },
+            h('input', {
+              type: 'checkbox',
+              checked: data?.strictRequired === true,
+              disabled: strictBusy || !data,
+              onChange: (e) => toggleStrict(e.target.checked),
+            }),
+            data?.strictRequired ? '已开启' : '已关闭'),
+        ),
+        h('div', { className: 'roost-note' },
+          '关 = 只提示（红点 + 「缺 N 项」）；开 = 缺必填不能启用 / 更新，拒绝时点名缺哪几项；不影响已启用的扩展。'),
+        /**
          * 有目录、但清单不合格的扩展：`list()` 会静默跳过，面板就只剩一句
          * 「还没有东西」，用户根本不知道自己的扩展怎么了。把原因直接摆出来。
          */
@@ -24673,7 +24733,9 @@ window.__ModuleLoader__.load({
                    * 直到调用时 401 / 缺 token 才暴露——那时用户只会怀疑「扩展坏了」。
                    * 这里把「缺哪几项」直接摆出来，点一下展开设置。
                    *
-                   * 只展示、不拦截：见上面 `installGapOf` 的注释与 handoff/015 §一。
+                   * 只展示、不拦截（默认）：见上面 `installGapOf` 的注释与 handoff/015 §一。
+                   * 042 之后「要不要拦」由上面那个严格模式开关决定，而红点点名的
+                   * 与拒绝时点名的是**同一份** `missing`。
                    */
                   x.configStatus && x.configStatus.ok === false
                     ? h('span', {
