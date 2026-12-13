@@ -23,12 +23,66 @@
  * 升级前后召回结果逐字一致。
  */
 const DAY_MS = 86_400_000;
+/**
+ * 失败退避的默认时长（分钟）。
+ *
+ * 为什么要退避：本地模型没装好 / onnx 加载失败 / embedding 服务挂了，抛错是
+ * **确定性**的——每一轮召回都再试一次、再抛一次、再回落一次，白付一次失败开销，
+ * 而面板上看起来「重排开着」，实际一直悄悄走规则。
+ */
+export const RERANK_BACKOFF_DEFAULT_MIN = 5;
+/**
+ * 失败退避：`mode → { until, ref }`。
+ *
+ * `until` 是解禁时间戳（毫秒）；`ref` 是**当时失败的那个实例**
+ * （`localReranker` / `embedder`）。
+ *
+ * 为什么带上实例：失败是**某个模型句柄**的属性，不是「local 这种模式」的属性。
+ * 换了一个实例（模型重载、用户改了向量端点、测试里新建的桩）就是一次新的机会，
+ * 不该被上一个实例的失败牵连。只用 `mode` 做键的话，同一进程里先失败的实例
+ * 会把后一个正常实例一起压住——`test/rerank.test.js` 就是这种写法（每个用例
+ * 新建一个桩），会被上一条用例的失败污染。
+ *
+ * 不落盘：重启即清，符合「运行期状态不新增持久文件」的既有约定。
+ */
+const backoffUntil = new Map();
+/** 该模式还要等多久（毫秒）；0 = 没在退避。热路径：一次 Map.get + 一次比较 */
+function backoffLeft(mode, ref, now) {
+    const b = backoffUntil.get(mode);
+    if (!b)
+        return 0;
+    /**
+     * 过期就当作没退避，但**不在这里删**：删掉的时机只有「成功」那一处，
+     * 这样「成功有没有清零」才是可观察的（见 `rerankBackoffSnapshot`）。
+     * 表最多两个键（模式数固定），过期条目不会攒成泄漏。
+     */
+    if (b.until <= now)
+        return 0;
+    if (b.ref !== ref)
+        return 0;
+    return b.until - now;
+}
+/**
+ * 仅供测试 / 诊断：退避表快照（**含已经过期但没被删掉的条目**）。
+ *
+ * 为什么要能看见过期条目：退避判断按时间戳做，过期条目不改变任何对外行为，
+ * 所以「成功时忘了 delete」只能从表里看出来——它会让一个已经没用的条目
+ * 一直挂着，也会掩盖「成功分支根本没走到」这种回归。不要在召回热路径里调它。
+ */
+export function rerankBackoffSnapshot() {
+    return [...backoffUntil].map(([mode, b]) => ({ mode, until: b.until }));
+}
 export const RERANK_DEFAULTS = Object.freeze({
     enabled: false,
     /** 相关性在最终分里占多少；剩下给原名次 */
     weight: 0.6,
     /** 配了向量就用向量，配了但算不出来会回落规则 */
     useVector: true,
+    /**
+     * 某种模式失败后，多少分钟内不再尝试它（0 = 不退避）。
+     * 本地 / 向量各自独立计时；成功一次立刻清掉。
+     */
+    backoffMin: RERANK_BACKOFF_DEFAULT_MIN,
 });
 /** 字符二元组（与 memory.js 的 bigramsOf 同一套思路，避免两处口径不一致） */
 function bigramsOf(text) {
@@ -154,9 +208,13 @@ export async function localRerank(query, hits, { localReranker, weight = RERANK_
 /**
  * 统一入口：关着就原样返回，开着按可用能力选模式。
  * 优先级：本地 cross-encoder（最准）→ 向量 → 规则。
- * @returns {{hits:Array, mode:'off'|'rule'|'vector'|'local'}}
+ *
+ * 某种模式失败一次就退避 `backoffMin` 分钟（本地 / 向量各自独立计时），
+ * 退避期内直接跳到下一优先级；成功一次立刻清掉该模式的退避。
+ *
+ * @returns {{hits:Array, mode:'off'|'rule'|'vector'|'local', backoff?:{local?:number,vector?:number}}}
  */
-export async function rerankHits(query, hits, { cfg = {}, embedder = null, localReranker = null, now = Date.now() } = {}) {
+export async function rerankHits(query, hits, { cfg = {}, embedder = null, localReranker = null, now = Date.now(), log = null } = {}) {
     const c = { ...RERANK_DEFAULTS, ...(cfg?.recall?.rerank || {}) };
     const list = Array.isArray(hits) ? hits : [];
     /**
@@ -167,26 +225,62 @@ export async function rerankHits(query, hits, { cfg = {}, embedder = null, local
     const enabled = c.enabled === true || c.useLocal === true;
     if (!enabled || list.length < 2)
         return { hits: list, mode: 'off' };
-    /** 本地 cross-encoder 优先：配了模型就用，没装/算不出来安静回落 */
-    if (c.useLocal === true) {
+    const backoffMs = Math.max(0, Number(c.backoffMin ?? RERANK_BACKOFF_DEFAULT_MIN) || 0) * 60_000;
+    /** 退避可见性：剩余毫秒，只在非零时出现（既有调用方只读 hits / mode） */
+    const seen = () => {
+        const out = {};
+        for (const mode of ['local', 'vector']) {
+            const left = backoffLeft(mode, mode === 'local' ? localReranker : embedder, now);
+            if (left)
+                out[mode] = left;
+        }
+        return Object.keys(out).length ? out : undefined;
+    };
+    const ret = (out, mode) => {
+        const r = { hits: out, mode };
+        const left = seen();
+        if (left)
+            r.backoff = left;
+        return r;
+    };
+    const arm = (mode, ref, err) => {
+        if (!backoffMs)
+            return;
+        backoffUntil.set(mode, { until: now + backoffMs, ref });
+        /** 只打一次；`log` 没传就静默，日志本身也绝不许把召回带崩 */
+        if (typeof log === 'function') {
+            try {
+                log(`重排（${mode}）失败，退避 ${Math.round(backoffMs / 60_000)} 分钟：${err?.message || err}`);
+            }
+            catch { /* 忽略 */ }
+        }
+    };
+    /** 本地 cross-encoder 优先：配了模型就用，没装/算不出来/退避中安静回落 */
+    if (c.useLocal === true && !backoffLeft('local', localReranker, now)) {
         try {
             const out = await localRerank(query, list, { localReranker, weight: c.weight });
-            if (out)
-                return { hits: out, mode: 'local' };
+            if (out) {
+                backoffUntil.delete('local');
+                return ret(out, 'local');
+            }
         }
-        catch {
-            /* 本地模型抖了就回落，别让召回整轮失败 */
+        catch (err) {
+            /* 本地模型抖了就退避 + 回落，别让召回整轮失败 */
+            arm('local', localReranker, err);
         }
     }
-    if (c.useVector !== false) {
+    if (c.useVector !== false && !backoffLeft('vector', embedder, now)) {
         try {
             const out = await vectorRerank(query, list, { embedder, weight: c.weight });
-            if (out)
-                return { hits: out, mode: 'vector' };
+            if (out) {
+                backoffUntil.delete('vector');
+                return ret(out, 'vector');
+            }
         }
-        catch {
-            /* 向量服务抖了就回落规则，别让召回整轮失败 */
+        catch (err) {
+            /* 向量服务抖了就退避 + 回落规则 */
+            arm('vector', embedder, err);
         }
     }
-    return { hits: ruleRerank(query, list, { now, weight: c.weight }), mode: 'rule' };
+    return ret(ruleRerank(query, list, { now, weight: c.weight }), 'rule');
 }

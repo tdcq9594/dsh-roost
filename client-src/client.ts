@@ -6677,17 +6677,40 @@ window.__ModuleLoader__.load({
             '这是「哪个来源」（扩展 id / 面板 / 工具），不是「B站/抖音」社交平台；已忘内容不计。'),
           !srcStats
             ? h('div', { className: 'roost-empty' }, '点「看来源」拉一张统计（只读，不改记忆）')
-            : (srcStats.sources || []).length
-              ? h('div', {},
-                  h('div', { className: 'roost-metrics' },
-                    (srcStats.sources || []).map((s) => h('div', { key: s.source, className: 'roost-metric' },
-                      h('div', { className: 'v', style: { fontSize: 13 } }, s.label || s.source),
-                      h('div', { className: 's' },
-                        `扩展记忆 ${s.extFacts ?? 0} · 流水 ${s.episodes ?? 0} · 摘要 ${s.digest ?? 0}`),
-                      h('div', { className: 'k' }, `合计 ${s.total ?? 0} 条`),
-                    ))),
-                )
-              : h('div', { className: 'roost-empty' }, '还没有可统计的记忆来源'),
+            : h('div', {},
+                (srcStats.sources || []).length
+                  ? h('div', { className: 'roost-metrics' },
+                      (srcStats.sources || []).map((s) => h('div', { key: s.source, className: 'roost-metric' },
+                        h('div', { className: 'v', style: { fontSize: 13 } }, s.label || s.source),
+                        h('div', { className: 's' },
+                          `扩展记忆 ${s.extFacts ?? 0} · 流水 ${s.episodes ?? 0} · 摘要 ${s.digest ?? 0}`),
+                        h('div', { className: 'k' }, `合计 ${s.total ?? 0} 条`),
+                      )))
+                  : h('div', { className: 'roost-empty' }, '还没有可统计的记忆来源'),
+                /**
+                 * 039 · 1.3：场景维度。与上面的来源表**并列**，不是替换——
+                 * 「哪个扩展写的」和「来自群还是私聊」是两个问题。
+                 * 四行固定（群聊/私聊/频道/未知），后端只回有数据的行，
+                 * 缺的那几行显示 0，读不到就一行「暂无」。
+                 */
+                h('div', { className: 'roost-note', style: { marginTop: 10, marginBottom: 6 } },
+                  '按场景：这些记忆来自哪种会话。扩展记忆没有会话，落「未知」。'),
+                (() => {
+                  const scenes = Array.isArray(srcStats.scenes) ? srcStats.scenes : []
+                  if (!scenes.length) return h('div', { className: 'roost-empty' }, '暂无')
+                  const byScene: any = new Map(scenes.map((x: any) => [x.scene, x]))
+                  const rows = [['group', '群聊'], ['c2c', '私聊'], ['guild', '频道'], ['unknown', '未知']]
+                  return h('div', { className: 'roost-metrics' },
+                    rows.map(([k, label]) => {
+                      const s: any = byScene.get(k) || {}
+                      return h('div', { key: k, className: 'roost-metric' },
+                        h('div', { className: 'v', style: { fontSize: 13 } }, label),
+                        h('div', { className: 's' },
+                          `流水 ${s.episodes ?? 0} · 摘要 ${s.digest ?? 0} · 扩展记忆 ${s.extFacts ?? 0}`),
+                        h('div', { className: 'k' }, `合计 ${s.total ?? 0} 条`))
+                    }))
+                })(),
+              ),
         ),
 
         h(Sec, { title: '时间轴', right: h('button', {
@@ -10481,13 +10504,25 @@ window.__ModuleLoader__.load({
 
         h(Sec, { n: '04', title: '变化记录' },
           (mood?.history || []).length
-            ? h('div', { className: 'roost-list roost-scroll', style: { maxHeight: 180 } },
+            ? h('div', { className: 'roost-list roost-scroll', style: { maxHeight: 260 } },
                 mood.history.map((x, i) =>
-                  h('div', { key: i, className: 'roost-item' },
+                  h('div', { key: x.at ? `${x.at}-${i}` : i, className: 'roost-item' },
                     h('span', { className: 'd' }, x.at ? ago(x.at) : (x.time || '')),
-                    h('span', { className: 't' }, x.reason || x.source || '—'),
+                    h('span', { className: 't' },
+                      /**
+                       * 039 · 1.7：每行「时间 · 三维 · 原因」。
+                       * 数字是内部量，这里仍翻成词（与上面三条滑块同一套读法），
+                       * 老环里那些只有 valence 的行会拿当前值兜底，不会显示成 0。
+                       */
+                      `${MOOD[0].label} ${wordOf(x.valence, MOOD[0].words, true)} · `
+                      + `${MOOD[1].label} ${wordOf(x.energy, MOOD[1].words, false)} · `
+                      + `${MOOD[2].label} ${wordOf(x.sociability, MOOD[2].words, false)}`,
+                      x.reason ? h('span', { className: 'roost-muted' }, ` · ${x.reason}`) : null,
+                    ),
                   )))
-            : h('div', { className: 'roost-empty' }, mood ? '还没有心情变化' : '读不到心情数据'),
+            : h('div', { className: 'roost-empty' }, mood ? '还没有记录' : '读不到心情数据'),
+          h('div', { className: 'roost-note', style: { marginTop: 6 } },
+            '最多留 200 条：只记被夸/被凶、有人说话（5 分钟一次）、她自己改心情；自然衰减不记。'),
           h(ConfirmLink, {
             label: '清空心情历史', confirmLabel: '确认清空（当前心情不动）',
             onConfirm: async () => {

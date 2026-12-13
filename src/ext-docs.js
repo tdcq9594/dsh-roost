@@ -20,6 +20,12 @@ import { ALLOWED_ENV_KEYS } from './ext-patch.js';
 import { USAGE_CHAR_LIMIT, USAGE_TOTAL_BYTE_LIMIT } from './ext-usage.js';
 import { DEFAULT_EXT_ACL } from './ext-memory.js';
 import { MAX_DEPTH as MAX_CONFIG_DEPTH, MAX_FIELDS as MAX_CONFIG_FIELDS } from './ext-config.js';
+/**
+ * `ui` 段的枚举与上限**从真实校验代码取**，不在这里重抄一遍：
+ * 抄一遍就是第二份事实来源，`UI_KINDS` 加一个值而文档没跟上，
+ * `--check` 也发现不了（它只比对生成结果与磁盘）。
+ */
+import { UI_KINDS, MAX_FIELDS as MAX_UI_FIELDS, MAX_UI_ACTIONS, MAX_CHAT_COMMANDS, } from './ext-ui.js';
 export const API_DOC = 'API.md';
 export const DTS_DOC = 'extension.d.ts';
 /**
@@ -159,6 +165,9 @@ ${version ? `>\n> 对应版本：\`${version}\`\n` : ''}
 | \`memory\` | **保留字段**：\`onClear\` / \`maxRows\` 由 store 读取但安装时不会写入；\`visibility\` 未映射到 ACL |
 | \`usage\` | 可选，覆盖自动生成的能力说明（单条上限 **${USAGE_CHAR_LIMIT} 字**、全部合计 **${USAGE_TOTAL_BYTE_LIMIT} 字节**） |
 | \`config\` | 可选，**可调设置**的声明（见 §3.1）。面板据此画表单，宿主负责存储与下发 |
+| \`form\` | 扩展形态（**必须是字符串**，写数字直接拒装）。决定它落在哪一档、能不能被继承；认不出的值按 L3 最保守处理，不拒装 |
+| \`overrides\` | 覆写声明（字符串数组）：要接管的内置能力名。去重去空后逐项判，认不出的能力同样按最保守处理 |
+| \`ui\` | 自带页面 / 运行方式：\`nav\` 必填，\`page\`（自己的 html）或 \`view\`（声明式）**二选一**。安装时按 \`normalizeUiSpec\` 校验，坏声明直接拒装；完整字段见 \`docs/extension.d.ts\` 的 \`ExtensionUiSpec\` |
 | \`sha256\` / \`size\` / \`publishedAt\` | 市场条目用于本地完整性校验；**编辑 usage 后 \`sha256\` 会被宿主置空并标注「${LOCALLY_MODIFIED_LABEL}」** |
 
 **清单不许自带 \`env\` 键**（方案 L：env 由 launcher 注入）。受管块里只允许下面这几个变量名
@@ -376,6 +385,67 @@ export type ConfigField =
     properties: Record<string, ConfigField>;
   };
 
+/**
+ * 扩展自带页面 / 运行方式的声明（清单里的 \`ui\` 段，安装时按 \`normalizeUiSpec\` 校验）。
+ *
+ * 两种运行方式：
+ *   · \`mcp\`（默认）—— 扩展是独立子进程，面板动作进队列，扩展自己来取；
+ *   · \`inprocess\` —— 扩展提供 \`.mjs\`，宿主 \`import()\` 后直接调函数。
+ *
+ * 页面只有两种来源：自己写的 \`.html\`（\`page\`，iframe 加载），或声明式
+ * \`view\`（宿主读扩展目录里的 JSON，按 \`fields\` 白名单渲染）。
+ * **扩展拿不到样式与脚本控制权**：面板里能改人格、能读全部记忆，不能让扩展往里塞代码。
+ */
+export interface ExtensionUiSpec {
+  /** 必填：导航里的页名（≤ 12 字）与分组。分组不写默认 \`mods\`；也可写中文（人设 / 表达 / 群聊 / 能力 / 扩展 / 系统）。 */
+  nav: { label: string; group?: string };
+  /** 扩展目录内的 \`.html\` / \`.htm\` 相对路径（不许绝对路径或 \`..\`）。 */
+  page?: string;
+  /** 默认 \`mcp\`。 */
+  runtime?: 'mcp' | 'inprocess';
+  /** \`runtime: 'inprocess'\` 时必填：入口 \`.js\` / \`.mjs\`（扩展目录内相对路径）。 */
+  entry?: string;
+  /**
+   * \`inprocess\` 的权限声明。**有没有这个字段本身就是契约**：不写 = 存量扩展，
+   * 宿主按全量旧行为跑；写了就只按声明的放行。未知权限名直接拒装。
+   */
+  permissions?: string[];
+  /** 声明式页面：与 \`page\` 二选一（都没有则安装被拒）。 */
+  view?: {
+    /** 排版形态。扩展能控制的只有「这一页长什么样」，不是执行能力。 */
+    kind: ${UI_KINDS.map((k) => `'${k}'`).join(' | ')};
+    /** 缺省用 \`nav.label\`。 */
+    title?: string;
+    /** 数据多久算「旧」（秒）；面板据此把更新时间标灰。0 = 不提示。 */
+    staleSec?: number;
+    /** 数据文件：扩展目录内的相对路径（不许绝对路径或 \`..\`）。 */
+    source: { file: string };
+    /** 最多 ${MAX_UI_FIELDS} 个；**没声明的字段一个都不会给前端**。 */
+    fields?: Array<string | {
+      /** 字母开头，只含字母数字 \`_ . -\`，最多 40 位；\`__proto__\` / \`constructor\` / \`prototype\` 是保留字。 */
+      key: string;
+      label?: string;
+      type?: 'text' | 'number' | 'url' | 'time' | 'tag' | 'image' | 'progress';
+    }>;
+  };
+  /**
+   * 设置表单：\`true\` = 显示 \`config\` 里的全部设置项；数组 = 只显示这几项；
+   * \`{ keys, title }\` = 带小标题。只是**声明**，读写仍走宿主已有的配置接口。
+   */
+  form?: boolean | string[] | { keys?: string[]; title?: string };
+  /** 页面按钮，最多 ${MAX_UI_ACTIONS} 个。点了进队列，宿主不替扩展执行。 */
+  actions?: Array<string | { id: string; label: string; confirm?: boolean }>;
+  /** 聊天内命令，最多 ${MAX_CHAT_COMMANDS} 条；只能转调已声明的 \`actions\`。 */
+  commands?: Array<{
+    name: string;
+    action: string;
+    desc: string;
+    aliases?: string[];
+    admin?: boolean;
+    ownerOnly?: boolean;
+  }>;
+}
+
 export interface ExtensionManifest {
   /** 固定 \`1\`。 */
   api?: 1;
@@ -404,6 +474,24 @@ export interface ExtensionManifest {
    * \`ROOST_EXT_SECRET_<KEY>\` 下发。
    */
   config?: Record<string, ConfigField>;
+  /**
+   * 扩展要用的权限（\`/v1\` 的 scope）。**不写 = 只有 \`memory:write\` + \`state:read\`**。
+   * 敏感项（\`say:write\` / \`proactive:write\` / \`message:write\` 等）安装时需主人二次确认；
+   * 未知项直接拒装。合法值见 \`V1Scope\`。
+   */
+  scopes?: V1Scope[];
+  /**
+   * 扩展形态。必须是字符串（写数字直接拒装）。决定它落在哪一档、能不能被继承；
+   * 认不出的值**不拒装**，由 \`ext-tier\` 按 L3 最保守处理并在安装确认里说明。
+   */
+  form?: string;
+  /**
+   * 覆写声明：要接管的内置能力名（字符串数组）。元素会去重、去空、trim
+   * （与 \`ext-tier\` 的 \`listOf\` 同一口径）；认不出的能力同样按最保守处理。
+   */
+  overrides?: string[];
+  /** 自带页面 / 运行方式。安装时按 \`normalizeUiSpec\` 校验，坏声明直接拒装。 */
+  ui?: ExtensionUiSpec;
   /** 市场元数据：本地完整性校验用。 */
   sha256?: string | null;
   size?: number;
