@@ -76,7 +76,7 @@ import { createForgetFilter } from './forget-filter.js';
 import { createForgetPerson, FORGET_MODES } from './forget-person.js';
 import { createGroupChatProfiles } from './group-chat-profile.js';
 import { createImpressionStore, buildImpressionPrompt, cleanImpression, crystallizeCandidates, IMPRESSION_MIN_HITS, DEFAULT_IMPRESSION_DAYS } from './gist-impression.js';
-import { sourceStats } from './source-stats.js';
+import { sourceStats, sceneStats } from './source-stats.js';
 import { offpeakState, shouldDeferHeavy } from './offpeak.js';
 import { createClientStore, createExtSecrets, createExtRegistry, extEnabledOf, MANIFEST_FILE } from './ext-registry.js';
 import { guardQuickCall, PANEL_MARK } from './ext-quick-guard.js';
@@ -15006,6 +15006,11 @@ export function apply(ctx) {
                             /** B4：心情历史属行为日志，独立清空，不随记忆清；当前心情不动 */
                             case 'mood.history.clear':
                                 moodHistory.clear();
+                                /**
+                                 * 039 · 1.7：面板 04 段现在读的是 `mood.json` 里那份历史，
+                                 * 只清旧环等于按了没反应——两份一起清，按钮才名副其实。
+                                 */
+                                mood.clearHistory();
                                 return send(res, 200, { ok: true, message: '心情历史清了，当前心情没动' });
                             /** D8：经历层独立清空入口（开关关着也能清），不碰日记与 facts */
                             case 'events.clear':
@@ -15308,9 +15313,33 @@ export function apply(ctx) {
                                         }
                                     }
                                     catch { /* 展示名拿不到不影响计数 */ }
+                                    /**
+                                     * 039 · 1.3：场景维度（群聊 / 私聊 / 频道 / 未知）。
+                                     * 与 `sources` **互不影响**：`sources` 的字段与口径一个字节都没动，
+                                     * 这里只是多给一个分组视角。
+                                     *
+                                     * `listChat('', 0)` 的 `0` = **不限条数**（见 `journal.ts` 注释）；
+                                     * 传 500 会让场景统计漏掉旧记录。
+                                     * 读失败只让 `scenes` 变空数组，**不能连累来源统计整块失败**。
+                                     */
+                                    let journals = [];
+                                    try {
+                                        journals = journal.listChat('', 0) || [];
+                                    }
+                                    catch {
+                                        journals = [];
+                                    }
+                                    let scenes = [];
+                                    try {
+                                        scenes = sceneStats({ extRows, journals });
+                                    }
+                                    catch {
+                                        scenes = [];
+                                    }
                                     return send(res, 200, {
                                         ok: true,
                                         sources: sourceStats({ extRows, labels }),
+                                        scenes,
                                         note: '按记忆来源统计（扩展/面板/工具）；不是社交平台来源。已忘内容不计。',
                                     });
                                 }
@@ -15975,7 +16004,12 @@ export function apply(ctx) {
                              * 不给前端两套形状——`emotions` 永远是一个数组。
                              */
                             emotions: mood.listEmotions(),
-                            history: moodHistory.list(20),
+                            /**
+                             * 039 · 1.7：历史改成 `mood.json` 里那份（三维齐全、200 条上限），
+                             * 不再是旧的 `mood-history.json` 环（那份只记 valence+reason 且只回 20 条）。
+                             * 随状态一起下发，不新开接口——面板只发一个请求就够。
+                             */
+                            history: mood.history({ limit: 200 }),
                         });
                     }
                     const body = await readBody(req);
