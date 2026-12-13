@@ -165,6 +165,7 @@ import { priceTierOf } from './offpeak.js';
 import { createOwnership, createPersonaScope, unscopeKey, scopeKey, legacyKeysFor, inheritGuard, SCOPE_JOIN, LEGACY_POLICIES, LEGACY_LABELS } from './persona-scope.js';
 import { segmentsOf } from './timing.js';
 import { createMarkerApplier } from './apply-markers.js';
+import { createAffinity } from './affinity.js';
 import { createJournalBridge } from './journal-bridge.js';
 import { createRoostHostChannel, createChannelRegistry } from './channel.js';
 import { createActionRunner } from './outbound-actions.js';
@@ -4460,6 +4461,20 @@ export function apply(ctx) {
     log: (m) => log.warn(m),
   });
   /**
+   * B1a 好感度：对**每个人**一个分，独立 `affinity.json`（200 人）。
+   *
+   * 不并进 `profiles`：那边上限 50 人，而且按天缓存渲染结果保 prompt cache，
+   * 数值天天变的东西混进去等于每天早上白丢一次缓存。
+   *
+   * 配置**现读**（`cfgOf`）：面板改了初始分 / 开关，下一轮就生效，不用重启。
+   * 导出给面板路由复用（044 才挂路由，这一版只建实例）。
+   */
+  const affinity = createAffinity({
+    file: join(dataDir(), 'affinity.json'),
+    cfgOf: () => cfg.affinity,
+    log: (m) => log.warn(m),
+  });
+  /**
    * 群印象档案：按 chatId 存气氛/常聊什么/印象，独立 chat-profiles.json。
    * 和 profiles 一样不进人格隔离（数据本身是"这个群什么样"），默认不注入。
    */
@@ -6293,7 +6308,20 @@ export function apply(ctx) {
         quotedImageUrls: payload.quotedImageUrls ?? [],
       });
       /** 多条批次里每条已经自带 `名字(openid)：`，上层不要再套统一标签 */
-      (payload as any).batch = { count: batch.count, multi: batch.multi, refs: batch.refs };
+      /**
+       * `speakers` 是给好感度标签用的（B1a / 043）：一批里可能几个人一起说，
+       * 模型写 `<<affinity: 小李 +3>>` 时宿主得在这一批里找人。
+       * 只带 id + 显示名——别名不在这里查，`profiles` 那边才是权威。
+       */
+      (payload as any).batch = {
+        count: batch.count,
+        multi: batch.multi,
+        refs: batch.refs,
+        speakers: (batch.items ?? []).map((it) => ({
+          id: String(it?.sender?.openid ?? it?.sender?.id ?? ''),
+          name: String(it?.sender?.name ?? ''),
+        })),
+      };
       /**
        * **合并批的出处必须补全**（2026-11-25 修）。
        *
@@ -7968,13 +7996,55 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
   }
 
   /**
+   * 这一轮都有谁说过话（B1a / 043）。
+   *
+   * 好感度标签允许写名字（`<<affinity: 小李 +3>>`），宿主得知道「小李」指谁。
+   * 多条攒批时可能几个人一起说，所以优先用 `payload.batch.speakers`
+   * （`deliverBatch` 从 `batch.items` 里拍平的），没有就退回当前说话人。
+   *
+   * **只认这一轮**：拿全群成员表去匹配等于允许模型给任何人群里没见过的人打分，
+   * 那是猜。
+   */
+  function speakersOf(payload) {
+    const out = [];
+    const seen = new Set();
+    for (const s of (Array.isArray(payload?.batch?.speakers) ? payload.batch.speakers : [])) {
+      const id = String(s?.id ?? '').trim();
+      const name = String(s?.name ?? '').trim();
+      const key = id || name;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ id, name });
+    }
+    if (out.length) return out;
+    const id = String(payload?.sender?.id ?? '').trim();
+    const name = String(payload?.sender?.name ?? '').trim();
+    return id || name ? [{ id, name }] : [];
+  }
+
+  /**
+   * 交给 `applyMemoryMarkers` 的「这一轮是谁」。
+   *
+   * 以前只传档位字符串；好感度还要 senderId（省略名字时的目标）和本轮
+   * speakers（写名字时的匹配范围），所以改成对象。`apply-markers` 两种都收，
+   * 老调用（传字符串）行为不变。
+   */
+  function callerOf(payload) {
+    return {
+      bucket: bucketOf(payload),
+      senderId: String(payload?.sender?.id ?? '').trim(),
+      speakers: speakersOf(payload),
+    };
+  }
+
+  /**
    * 把回复里的记忆标记摘出来执行，返回干净文本。
    *
    * 标记是模型写在回复里的，所以只能等回复到手再处理。
    * 摘干净再发出去——群里不该看到 `<<remember: ...>>`。
    */
   /** 标记执行拆到 `apply-markers.js`（阶段 8）：依赖注入，能单测 */
-  const applyMemoryMarkers = createMarkerApplier({ memory, journal, self, closing, mood, aliasesOf, log });
+  const applyMemoryMarkers = createMarkerApplier({ memory, journal, self, closing, mood, affinity, aliasesOf, log });
 
   /** 裁到上限，超了加省略号 */
   function clip(text, max) {
@@ -9793,9 +9863,10 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
            * 复用同一个函数而不是另写一份清理：标记的语义不该因为
            * 它出现在正文还是工具参数里而不同。
            */
-          const { text, touched, rejected } = applyMemoryMarkers(raw, c.chatId, c.said, c.kind, srcOf(c.payload), bucketOf(c.payload));
+          const { text, touched, rejected, affinity: aff } = applyMemoryMarkers(raw, c.chatId, c.said, c.kind, srcOf(c.payload), callerOf(c.payload));
           if (touched) log.info(`工具发言里的标记已执行：${touched}`);
           if (rejected?.length) log.warn(`工具发言里的标记被拒：${rejected.join('、')}`);
+          if (aff?.changed || aff?.skipped) log.debug(`好感度：记了 ${aff.changed} 条，忽略 ${aff.skipped} 条`);
           if (!text) {
             /**
              * 整段都是标记，没有可发的内容。
@@ -10742,7 +10813,29 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           text: () => {
             const cur = sid ? speaker.get(sid) : null;
             if (!cur) return '';
-            return `${describeSpeaker(cur.payload, cur.bucket)}\n${rulesFor(cur.bucket)}`;
+            /**
+             * 好感度（B1a / 043）：**只注入当前说话人那一行**，不注入全表。
+             *
+             * 全表既吃 token，又会让她把「对 A 的印象」串到 B 身上；而且这段
+             * 每轮重发，塞进 200 人等于每轮白烧几千字。一行 `好感 62（友善）`
+             * 就够模型判断「该用什么态度说话」。
+             *
+             * 开关 `affinity.inject`（默认开）；拿不到 openid 就不注入——
+             * 用显示名当键会和 `affinity.json` 的主 openid 对不上，宁可不给。
+             */
+            const affinityLine = (() => {
+              if (cfg.affinity?.inject === false) return '';
+              const who = String(cur.payload?.sender?.id ?? '').trim();
+              if (!who) return '';
+              try {
+                return affinity.injectText(who, cur.bucket);
+              } catch {
+                return '';
+              }
+            })();
+            return [describeSpeaker(cur.payload, cur.bucket), affinityLine, rulesFor(cur.bucket)]
+              .filter(Boolean)
+              .join('\n');
           },
         }),
       );
@@ -11457,16 +11550,18 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        * 所以「模型说记住了什么」也该由这边落盘，然后把标记从回复里摘掉，
        * 发到群里的就是干净的一句话。
        */
-      const { text: reply, touched, rejected } = applyMemoryMarkers(
+      const { text: reply, touched, rejected, affinity: aff } = applyMemoryMarkers(
         rawReply,
         chat.chatId,
         String(payload?.text ?? ''),
         chat.kind,
         srcOf(payload),
-        bucketOf(payload),
+        callerOf(payload),
       );
       if (touched) log.info(`记忆：${touched}`);
       if (rejected?.length) log.warn(`记忆标记被拒：${rejected.join('、')}`);
+      /** 好感度只打 debug：它是内部量，用户不需要每轮看到「记了 1 条」 */
+      if (aff?.changed || aff?.skipped) log.debug(`好感度：记了 ${aff.changed} 条，忽略 ${aff.skipped} 条`);
 
       /** 这一轮模型自己发了几段（用 `qq_send` 的话） */
       const used = sidTurn ? qqTurn.get(sidTurn) : null;
