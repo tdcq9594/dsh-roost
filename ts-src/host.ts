@@ -64,7 +64,7 @@ import {
   readRow, exportRows, toCsv, normalizeQuery, JOURNAL_COLUMNS,
   DB_FILES, DB_KEYS, columnsOf, dbFileOf as dbFileName,
 } from './db-readonly.js';
-import { createLedgerReader } from './ledger-read.js';
+import { createLedgerReader, historyRowOf } from './ledger-read.js';
 import { createGapMark } from './gap-mark.js';
 import { mergeRecentRows, inBody, normText } from './recent-rows.js';
 import { createChannelPost, normalizePostCfg, guide, humanError, pickErrorCode, shareUrlOf } from './channel-post.js';
@@ -3718,6 +3718,15 @@ export function apply(ctx) {
     }),
     ownerOf: ownerId,
     resolveRecentGroupOf: resolveRecentGroup,
+    /**
+     * 历史出口（045）：与 `chat_look` 共用同一份账本 reader 与会话映射。
+     *
+     * 传函数不传值：`ledgerRead` / `sessions` 在本函数更前面就建好了，但
+     * 「最近说话的会话」是运行期一直在变的，闭包抓死就永远是启动时那一个。
+     */
+    ledgerOf: () => ledgerRead,
+    sessionOf: (id) => sessions.entry(id),
+    lastChatOf: () => lastChat,
     log,
   });
 
@@ -4205,6 +4214,18 @@ export function apply(ctx) {
    * 默认 member：没收到过消息时不泄露任何人的名字。
    */
   let lastBucket = 'member';
+
+  /**
+   * 最近一个**真实说过话**的会话（045）。
+   *
+   * 用途只有一个：`/v1/history` 不传 `chatId` 时的「当前会话」。扩展没有
+   * 自己的会话，不给一个默认值就只能逼它猜——而任务书明确「不做猜」。
+   * 取「最近一轮入站」与 `chat_look` 的 `me.chatId` 是同一个口径。
+   *
+   * 只放内存：重启后第一条消息就会重新填，落盘没有意义（而且面板改了
+   * 会话映射也不会同步这份值）。
+   */
+  let lastChat = '';
 
   /**
    * 会话 → 备用键（号码 + 该号码名下的所有 openid）。
@@ -6578,6 +6599,11 @@ export function apply(ctx) {
         const rawName = String(data?.name ?? '').trim();
         const gate = scriptActionOf(s, rawName);
         if (!gate.ok) return void await done(false, '', gate.reason);
+        /**
+         * 登记「这次是从哪个会话叫起来的」（045）：`api.history` 只认它。
+         * 命令一定来自某个会话，所以这里一定拿得到 chatId。
+         */
+        const clearChat = scriptChatFor(s.id, String(msg?.chat?.chatId ?? msg?.chat?.groupId ?? ''));
         try {
           const run = await runInProcessAction({
             id: s.id,
@@ -6600,6 +6626,8 @@ export function apply(ctx) {
           return void await done(true, reply ? String(reply) : '');
         } catch (e) {
           return void await done(false, '', e?.message ?? e);
+        } finally {
+          clearChat();
         }
       }
     }
@@ -6786,6 +6814,11 @@ export function apply(ctx) {
       if (s) {
         const gate = scriptActionOf(s, action);
         if (!gate.ok) return void await done(false, null, gate.reason);
+        /**
+         * 直连协议的 `ext.call` 没有 QQ 会话（045）：登记空串，
+         * `api.history` 只会回 `no_chat`，不去猜别的会话。
+         */
+        const clearChat = scriptChatFor(s.id, '');
         try {
           const run = await runInProcessAction({
             id: s.id,
@@ -6804,6 +6837,8 @@ export function apply(ctx) {
           return void await done(true, run.result ?? null, '');
         } catch (e) {
           return void await done(false, null, e?.message ?? e);
+        } finally {
+          clearChat();
         }
       }
     }
@@ -9054,11 +9089,166 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
    *
    * `script-wire.test.js` 的 T12 钉住「不许拿整个 host 兜底」这一条。
    */
+  /**
+   * 脚本的「当前会话」（045）。
+   *
+   * 脚本没有自己的会话——它是被**某条消息**（聊天命令）或**某次点击**
+   * （面板按钮）叫起来的。`api.history` 只能读「叫起它的那个会话」，
+   * 所以调用方在跑脚本之前把 chatId 记在这里，跑完清掉。
+   *
+   * 为什么不用参数传：`api` 是**建动作表那一刻**按权限拼好的，之后所有
+   * 调用复用同一个对象（`ext-inprocess.js` 的 `ensureActions`）。要按次
+   * 传会话，只能从这里现读。
+   *
+   * 并发说明：同一个脚本在两个会话里同时被调用时，这里只有一个槽位
+   * （后写的赢）。脚本动作是短任务、且命令入口本来就在单个会话的链路里，
+   * 这个窗口可以接受；真要严格隔离得把会话塞进 `api` 的每次调用，那要
+   * 改脚本契约，不在这一项的范围里。
+   */
+  const scriptChat = new Map();
+
+  /** 跑一个脚本动作前登记它的会话；面板按钮（没有会话）传空串。 */
+  function scriptChatFor(id, chatId) {
+    const key = String(id ?? '');
+    const prev = scriptChat.has(key) ? scriptChat.get(key) : null;
+    scriptChat.set(key, String(chatId ?? ''));
+    return () => {
+      if (prev === null) scriptChat.delete(key);
+      else scriptChat.set(key, prev);
+    };
+  }
+
+  /**
+   * `api.history` 的实现（045）：只读，**窄化到触发它的那个会话**。
+   *
+   * 与 `/v1/history` 的三处差别（都是任务书 3.6 明写的）：
+   *   · `op` 只有 `recent` / `search` / `around` —— 会话清单属跨会话能力，不给；
+   *   · `chatId` 只能是触发它的那个会话（传别的 → `cross_chat_denied`），
+   *     而且**永远不跨会话**，不看 `crossChat`；
+   *   · 没有会话上下文（面板按钮触发）时直接 `no_chat`，不去猜「最近那个」。
+   *
+   * 返回形状与 `/v1/history` 同形（`{ ok, op, rows, next, hasMore, reason? }`），
+   * 脚本拿 `rows` 直接遍历。任何异常都转成 `{ok:false}`，不往脚本里抛。
+   */
+  function scriptHistory(id) {
+    const fail = (reason, message) => ({
+      ok: false, reason, message, rows: [], next: '', hasMore: false,
+    });
+    const confOf = () => cfg?.extensions?.history ?? {};
+    const ownChat = () => String(scriptChat.get(String(id)) ?? '').trim();
+
+    const run = (op, opts) => {
+      try {
+        const conf = confOf();
+        if (conf.enabled === false) {
+          return fail('history_disabled', '宿主关掉了历史出口（config.extensions.history.enabled = false）');
+        }
+        if (conf.allowScript === false) {
+          return fail('history_disabled', '宿主关掉了脚本读历史（config.extensions.history.allowScript = false）');
+        }
+        const own = ownChat();
+        const want = String(opts?.chatId ?? '').trim();
+        /**
+         * 顺序要紧：**先判外跳，再判「没有会话」**。
+         *
+         * 反过来写的话，面板按钮（没有会话）里传任何 `chatId` 都会得到
+         * `no_chat`，而真正的原因是「你指了别的会话」——脚本作者照着
+         * `no_chat` 去改，改不出结果。
+         */
+        if (want && want !== own) {
+          return fail('cross_chat_denied', '脚本只能读触发它的那个会话，不能翻别的会话');
+        }
+        if (!own) {
+          return fail('no_chat', '脚本没有会话上下文（面板按钮触发时没有会话），只能在聊天命令里读历史');
+        }
+        if (!ledgerRead?.available?.()) {
+          return fail('history_disabled', '这个机器人没开账本（找不到 events.db），历史读不到');
+        }
+        const maxLimit = Math.min(Math.max(Math.round(Number(conf.maxLimit) || 500), 1), 2000);
+        const asked = Math.max(Math.round(Number(opts?.limit) || 100), 1);
+        const limit = Math.min(asked, maxLimit);
+        const clampedTo = asked > maxLimit ? maxLimit : 0;
+        const include = Array.isArray(conf.defaultInclude) && conf.defaultInclude.length
+          ? conf.defaultInclude.map((x) => String(x))
+          : ['text', 'sender', 'time'];
+        const owner = String(ownerId() ?? '');
+        const from = Math.max(Number(opts?.from) || 0, 0);
+        const to = Math.max(Number(opts?.to) || 0, 0);
+        const retentionDays = Math.max(Number(conf.retentionDays) || 0, 0);
+        if (retentionDays > 0 && from > 0 && from < Date.now() - retentionDays * 24 * 3600 * 1000) {
+          return fail('retention_expired', `from 早于保留期（${retentionDays} 天）`);
+        }
+        const cursor = Math.max(Number(String(opts?.cursor ?? '').replace(/[^\d]/g, '')) || 0, 0);
+        const uid = String(opts?.uid ?? '').trim();
+        const q = String(opts?.q ?? '').trim();
+
+        if (op === 'around') {
+          const messageId = String(opts?.messageId ?? '').trim();
+          if (!messageId) return fail('bad_request', 'around 需要 messageId');
+          /** `before: 0` 是合法请求（只要中心），NaN 才回默认值 */
+          const num = (v, d) => {
+            const n = Number(v);
+            return Number.isFinite(n) ? n : d;
+          };
+          const before = Math.min(Math.max(num(opts?.before, 20), 0), 200);
+          const after = Math.min(Math.max(num(opts?.after, 20), 0), 200);
+          const got = ledgerRead.historyAround({ chatId: own, messageId, before, after, from, to });
+          if (got.error) return fail('query_failed', '账本查询失败（宿主已记日志）');
+          if (!got.found) return fail('not_found', `这个会话里没有 id / msgId 为「${messageId.slice(0, 60)}」的消息`);
+          return {
+            ok: true,
+            op,
+            chatId: own,
+            rows: got.rows.map((r) => historyRowOf(r, { include, ownerId: owner })),
+            next: got.next,
+            hasMore: got.hasMore,
+            ...(clampedTo ? { clampedTo } : {}),
+          };
+        }
+        if (op === 'search' && !q) return fail('bad_request', 'search 需要 q（关键词）');
+        const got = op === 'search'
+          ? ledgerRead.historySearch({
+            chatId: own, q, limit, beforeSeq: cursor, from, to, uid, searchAttachments: conf.searchAttachments === true,
+          })
+          : ledgerRead.historyRecent({ chatId: own, limit, beforeSeq: cursor, from, to, uid });
+        if (got.error) return fail('query_failed', '账本查询失败（宿主已记日志）');
+        return {
+          ok: true,
+          op,
+          chatId: own,
+          rows: got.rows.map((r) => historyRowOf(r, { include, ownerId: owner })),
+          next: got.next,
+          hasMore: got.hasMore,
+          ...(clampedTo ? { clampedTo } : {}),
+        };
+      } catch (e) {
+        return fail('exception', `脚本 ${id} 读历史失败：${String((e as any)?.message ?? e)}`);
+      }
+    };
+
+    return {
+      recent: (opts: any = {}) => run('recent', opts),
+      search: (opts: any = {}) => run('search', opts),
+      around: (opts: any = {}) => run('around', opts),
+    };
+  }
+
   function scriptHostOf(id) {
     return {
       llm: (prompt, opts) => scriptLlm(id, prompt, opts),
       action: (name, payload) => scriptAction(id, name, payload),
       memory: scriptMemory(id),
+      /**
+       * `allowScript:false` 时**不挂这个键** —— 脚本里 `api.history` 就是
+       * `undefined`，而不是「挂一个永远返回 history_disabled 的对象」。
+       * 与 032 的「没声明就是 undefined」是同一条口径。
+       *
+       * 代价：这一层只按**建动作表那一刻**的配置决定，面板改了要等脚本
+       * 重新加载（改文件 / 重启）才生效。所以 `scriptHistory` 的每个方法
+       * 还会现读配置再判一次——关掉之后即使对象还在，也会如实回
+       * `history_disabled`，不会继续把历史交出去。
+       */
+      ...(cfg?.extensions?.history?.allowScript === false ? {} : { history: scriptHistory(id) }),
     };
   }
 
@@ -10971,6 +11161,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
     /** 这一句是谁说的、他能让 AI 干到什么程度 */
     const bucket = bucketOf(payload);
     lastBucket = bucket;
+    /** `/v1/history` 的「当前会话」：最近一个真实入站的会话（045） */
+    if (chat.chatId) lastChat = String(chat.chatId);
     /** 给「按档位配额」用：出站那一层只拿得到原始事件，没有 bucket 字段 */
     turnBucket.set(chat.chatId, bucket);
     if (turnBucket.size > PERSONA_MAP_MAX) {
@@ -13671,6 +13863,11 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                 if (s) {
                   const gate = scriptActionOf(s, action);
                   if (!gate.ok) return send(res, 400, { ok: false, message: gate.reason });
+                  /**
+                   * 面板按钮**没有会话**（045）：登记空串，`api.history` 因此
+                   * 只会回 `no_chat`，不会去猜「最近那个会话」。
+                   */
+                  const clearChat = scriptChatFor(s.id, '');
                   try {
                     const run = await runInProcessAction({
                       id: s.id,
@@ -13703,6 +13900,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                       ok: false, mode: 'inprocess',
                       message: String(e?.message ?? e).slice(0, 300),
                     });
+                  } finally {
+                    clearChat();
                   }
                 }
               }
