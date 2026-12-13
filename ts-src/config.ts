@@ -840,6 +840,48 @@ export const DEFAULTS = {
   profiles: {
     enabled: false,
   },
+  /**
+   * 好感度（B1a / 043）：数据落在**独立的** `affinity.json`，覆盖 200 人。
+   *
+   * 为什么不并进 `profiles`：那边 `PROFILE_MAX = 50` 是硬上限，而且
+   * `profiles.text()` 按天缓存保 prompt cache——数值天天变的东西混进去，
+   * 每天早上白丢一次缓存。
+   *
+   * 默认开：模型不写标记就一个分都不会变，注入的那一行也只是一句
+   * 「好感 60（友善）」，不改任何既有行为。关掉之后**标签仍然会被剥离**，
+   * 只是不记分（见 `apply-markers.ts`）。
+   *
+   * `upMin/upMax/downMin/downMax` 是给模型看的**建议幅度**（写进判定段），
+   * 不是硬限制；硬上限是 `maxStep`（解析层另有写死的 15，与它保持一致）。
+   * `decay` 先留位置，**044 实现**——这一版不做衰减，也不做自定义判定模式。
+   */
+  affinity: {
+    enabled: true,
+    /** 注入「好感 62（友善）」这一行（只有当前说话人，不注入全表） */
+    inject: true,
+    /** 普通人第一次被记分时的起始分 */
+    initial: 60,
+    /** 主人第一次被记分时的起始分（对自己人别一副公事公办） */
+    ownerInitial: 85,
+    /** 分数区间。越界一律在 `affinity.save()` 里截断，别在别处再夹一次 */
+    min: -100,
+    max: 100,
+    /** 建议幅度：一次夸奖涨多少 / 一次不愉快降多少（给模型看的，不是硬限制） */
+    upMin: 1,
+    upMax: 3,
+    downMin: 1,
+    downMax: 5,
+    /** 单条标签最多推多少分。解析层另有写死的 ±15 硬上限，改这里不会突破它 */
+    maxStep: 15,
+    /** 衰减：**044 实现**，这一版只占位（打开也不生效，免得用户以为已经在了） */
+    decay: {
+      enabled: false,
+      /** 多少天没互动开始衰减 */
+      idleDays: 30,
+      /** 每次衰减掉多少分 */
+      step: 1,
+    },
+  },
   /** 经历层（D8）：数据落在 events.json，随 memory.clear 清 */
   events: {
     enabled: false,
@@ -902,6 +944,46 @@ export const DEFAULTS = {
      * 永远补不上，等于死锁。
      */
     strictRequired: false,
+    /**
+     * 历史消息只读出口（045）：`POST /v1/history` 与脚本 `api.history`。
+     *
+     * 默认值按「能用、但边界最紧」定：
+     *   · `enabled: true` —— 不给 `history:read` 的扩展根本调不到，
+     *     开着不会放大任何已有权限；
+     *   · `crossChat: false` —— 只能查当前会话（`chat_look` 同口径）；
+     *   · `maxLimit: 500` —— 单次上限，要更多就自己分页；
+     *   · `retentionDays: 0` —— 不额外限制，按账本实际保留；
+     *   · `allowScript: true` —— 脚本仍要单独声明 `history:read` 才有 `api.history`。
+     *
+     * **这些键必须全列在这里**：`saveConfig` 用 `pruneTo(DEFAULTS)` 裁键，
+     * 漏一个就是「面板上改了、存盘就没了」。
+     */
+    history: {
+      enabled: true,
+      /**
+       * 是否必须单独授 `history:read`。
+       *
+       * `false` = 只给了 `memory:read` 的扩展也能读（给「想全开」的部署）。
+       * 默认 `true`：读原文与读记忆不是一回事，安装确认要能分开点头。
+       */
+      scopeRequired: true,
+      /** 跨会话（列会话清单 / 查别的群）。默认关，打开后私聊仍然一律拒 */
+      crossChat: false,
+      /** 单次返回上限。要 1000 只给 500，并在返回里带 `clampedTo` */
+      maxLimit: 500,
+      /** 保留期（天）。0 = 不限制；`from` 早于它就回 `retention_expired` */
+      retentionDays: 0,
+      /** 默认返回哪几段（`text` / `sender` / `time` / `attachments`） */
+      defaultInclude: ['text', 'sender', 'time'],
+      /** 关掉则脚本侧不挂 `api.history`（扩展侧的 `/v1/history` 不受影响） */
+      allowScript: true,
+      /**
+       * `search` 要不要把附件描述（`payload` 里的文件名 / 卡片标题）也算进
+       * 命中范围。默认关：附件名不是「说过的话」，混进来会让关键词命中的
+       * 是一张图的文件名。
+       */
+      searchAttachments: false,
+    },
   },
   /**
    * 单文件脚本（任务 032）：一个 `index.mjs`，宿主 `import()` 进来直接调。
@@ -2070,6 +2152,46 @@ export function normalizeMoodEmotions(mood) {
 }
 
 /**
+ * 归一化 `config.affinity`（B1a / 043）。
+ *
+ * `pruneTo` 只裁键不裁值：手改 `"enabled": "false"` 时字符串不等于 `false`，
+ * 功能会被当成开着——「面板关、实际开」正是这一批要消灭的那种分裂。
+ * 数值同理：`initial: "abc"` 会让首次分变成 NaN，一路夹到 0。
+ *
+ * @param {object} a `cfg.affinity`，原地改
+ */
+export function normalizeAffinity(a) {
+  if (!a || typeof a !== 'object' || Array.isArray(a)) return;
+  a.enabled = a.enabled === undefined ? true : isOn(a.enabled);
+  a.inject = a.inject === undefined ? true : isOn(a.inject);
+  const num = (v, d, min, max) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d;
+  };
+  a.initial = Math.round(num(a.initial, 60, -100, 100));
+  a.ownerInitial = Math.round(num(a.ownerInitial, 85, -100, 100));
+  a.min = Math.round(num(a.min, -100, -100, 100));
+  a.max = Math.round(num(a.max, 100, -100, 100));
+  /** 区间写反了（`min > max`）就当没配过，别让钳制变成「永远等于 min」 */
+  if (a.min >= a.max) {
+    a.min = -100;
+    a.max = 100;
+  }
+  a.upMin = num(a.upMin, 1, 1, 15);
+  a.upMax = num(a.upMax, 3, 1, 15);
+  a.downMin = num(a.downMin, 1, 1, 15);
+  a.downMax = num(a.downMax, 5, 1, 15);
+  a.maxStep = num(a.maxStep, 15, 1, 15);
+  if (!a.decay || typeof a.decay !== 'object' || Array.isArray(a.decay)) {
+    a.decay = { enabled: false, idleDays: 30, step: 1 };
+  } else {
+    a.decay.enabled = a.decay.enabled === undefined ? false : isOn(a.decay.enabled);
+    a.decay.idleDays = num(a.decay.idleDays, 30, 1, 3650);
+    a.decay.step = num(a.decay.step, 1, 1, 20);
+  }
+}
+
+/**
  * 群印象自动生成（030）的读盘/写盘归一化。
  *
  * 为什么需要：`pruneTo` 只裁键不裁值。手改 `chatImpression: "false"` 时，
@@ -2271,6 +2393,8 @@ export function loadConfig() {
   normalizeChatCommandsCfg(cfg.commands);
   /** 自定义情绪项：读盘兜底（面板存过、手改过都要过一遍） */
   normalizeMoodEmotions(cfg.mood);
+  /** 好感度（043）：`enabled: "false"` 这种手写值也要真的算关（读盘/写盘同一口径） */
+  normalizeAffinity(cfg.affinity);
   /**
    * 小闹钟/追问四键的**读盘兜底**（对齐 aurabot core/config.js:738-740）。
    * pruneTo 只裁键不裁值：没有这层，config.json 里写 reminderLimit=100 就真允许
@@ -2585,6 +2709,8 @@ export function saveConfig(next) {
   normalizeChatCommandsCfg(cfg.commands);
   /** 自定义情绪项：读盘兜底（面板存过、手改过都要过一遍） */
   normalizeMoodEmotions(cfg.mood);
+  /** 好感度（043）：`enabled: "false"` 这种手写值也要真的算关（读盘/写盘同一口径） */
+  normalizeAffinity(cfg.affinity);
   writeFileSync(FILE(), JSON.stringify(cfg, null, 2), 'utf8');
   /**
    * 权限收紧：这份文件里有 `roostHost.token`、`server.token`、几个 apiKey。

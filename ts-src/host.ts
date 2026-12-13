@@ -64,7 +64,7 @@ import {
   readRow, exportRows, toCsv, normalizeQuery, JOURNAL_COLUMNS,
   DB_FILES, DB_KEYS, columnsOf, dbFileOf as dbFileName,
 } from './db-readonly.js';
-import { createLedgerReader } from './ledger-read.js';
+import { createLedgerReader, historyRowOf } from './ledger-read.js';
 import { createGapMark } from './gap-mark.js';
 import { mergeRecentRows, inBody, normText } from './recent-rows.js';
 import { createChannelPost, normalizePostCfg, guide, humanError, pickErrorCode, shareUrlOf } from './channel-post.js';
@@ -165,6 +165,7 @@ import { priceTierOf } from './offpeak.js';
 import { createOwnership, createPersonaScope, unscopeKey, scopeKey, legacyKeysFor, inheritGuard, SCOPE_JOIN, LEGACY_POLICIES, LEGACY_LABELS } from './persona-scope.js';
 import { segmentsOf } from './timing.js';
 import { createMarkerApplier } from './apply-markers.js';
+import { createAffinity } from './affinity.js';
 import { createJournalBridge } from './journal-bridge.js';
 import { createRoostHostChannel, createChannelRegistry } from './channel.js';
 import { createActionRunner } from './outbound-actions.js';
@@ -3718,6 +3719,15 @@ export function apply(ctx) {
     }),
     ownerOf: ownerId,
     resolveRecentGroupOf: resolveRecentGroup,
+    /**
+     * 历史出口（045）：与 `chat_look` 共用同一份账本 reader 与会话映射。
+     *
+     * 传函数不传值：`ledgerRead` / `sessions` 在本函数更前面就建好了，但
+     * 「最近说话的会话」是运行期一直在变的，闭包抓死就永远是启动时那一个。
+     */
+    ledgerOf: () => ledgerRead,
+    sessionOf: (id) => sessions.entry(id),
+    lastChatOf: () => lastChat,
     log,
   });
 
@@ -4207,6 +4217,18 @@ export function apply(ctx) {
   let lastBucket = 'member';
 
   /**
+   * 最近一个**真实说过话**的会话（045）。
+   *
+   * 用途只有一个：`/v1/history` 不传 `chatId` 时的「当前会话」。扩展没有
+   * 自己的会话，不给一个默认值就只能逼它猜——而任务书明确「不做猜」。
+   * 取「最近一轮入站」与 `chat_look` 的 `me.chatId` 是同一个口径。
+   *
+   * 只放内存：重启后第一条消息就会重新填，落盘没有意义（而且面板改了
+   * 会话映射也不会同步这份值）。
+   */
+  let lastChat = '';
+
+  /**
    * 会话 → 备用键（号码 + 该号码名下的所有 openid）。
    *
    * 为什么要单独存一份而不是只从 `lastScene` 读：面板的 /memory 接口、
@@ -4457,6 +4479,20 @@ export function apply(ctx) {
     file: join(dataDir(), 'profiles.json'),
     /** noMemory 权威在 persons，profiles 里的同名标记只是老面板镜像 */
     isForgotten: (key) => !forgetFilter.remembers(key),
+    log: (m) => log.warn(m),
+  });
+  /**
+   * B1a 好感度：对**每个人**一个分，独立 `affinity.json`（200 人）。
+   *
+   * 不并进 `profiles`：那边上限 50 人，而且按天缓存渲染结果保 prompt cache，
+   * 数值天天变的东西混进去等于每天早上白丢一次缓存。
+   *
+   * 配置**现读**（`cfgOf`）：面板改了初始分 / 开关，下一轮就生效，不用重启。
+   * 导出给面板路由复用（044 才挂路由，这一版只建实例）。
+   */
+  const affinity = createAffinity({
+    file: join(dataDir(), 'affinity.json'),
+    cfgOf: () => cfg.affinity,
     log: (m) => log.warn(m),
   });
   /**
@@ -6293,7 +6329,20 @@ export function apply(ctx) {
         quotedImageUrls: payload.quotedImageUrls ?? [],
       });
       /** 多条批次里每条已经自带 `名字(openid)：`，上层不要再套统一标签 */
-      (payload as any).batch = { count: batch.count, multi: batch.multi, refs: batch.refs };
+      /**
+       * `speakers` 是给好感度标签用的（B1a / 043）：一批里可能几个人一起说，
+       * 模型写 `<<affinity: 小李 +3>>` 时宿主得在这一批里找人。
+       * 只带 id + 显示名——别名不在这里查，`profiles` 那边才是权威。
+       */
+      (payload as any).batch = {
+        count: batch.count,
+        multi: batch.multi,
+        refs: batch.refs,
+        speakers: (batch.items ?? []).map((it) => ({
+          id: String(it?.sender?.openid ?? it?.sender?.id ?? ''),
+          name: String(it?.sender?.name ?? ''),
+        })),
+      };
       /**
        * **合并批的出处必须补全**（2026-11-25 修）。
        *
@@ -6578,6 +6627,11 @@ export function apply(ctx) {
         const rawName = String(data?.name ?? '').trim();
         const gate = scriptActionOf(s, rawName);
         if (!gate.ok) return void await done(false, '', gate.reason);
+        /**
+         * 登记「这次是从哪个会话叫起来的」（045）：`api.history` 只认它。
+         * 命令一定来自某个会话，所以这里一定拿得到 chatId。
+         */
+        const clearChat = scriptChatFor(s.id, String(msg?.chat?.chatId ?? msg?.chat?.groupId ?? ''));
         try {
           const run = await runInProcessAction({
             id: s.id,
@@ -6600,6 +6654,8 @@ export function apply(ctx) {
           return void await done(true, reply ? String(reply) : '');
         } catch (e) {
           return void await done(false, '', e?.message ?? e);
+        } finally {
+          clearChat();
         }
       }
     }
@@ -6786,6 +6842,11 @@ export function apply(ctx) {
       if (s) {
         const gate = scriptActionOf(s, action);
         if (!gate.ok) return void await done(false, null, gate.reason);
+        /**
+         * 直连协议的 `ext.call` 没有 QQ 会话（045）：登记空串，
+         * `api.history` 只会回 `no_chat`，不去猜别的会话。
+         */
+        const clearChat = scriptChatFor(s.id, '');
         try {
           const run = await runInProcessAction({
             id: s.id,
@@ -6804,6 +6865,8 @@ export function apply(ctx) {
           return void await done(true, run.result ?? null, '');
         } catch (e) {
           return void await done(false, null, e?.message ?? e);
+        } finally {
+          clearChat();
         }
       }
     }
@@ -7968,13 +8031,55 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
   }
 
   /**
+   * 这一轮都有谁说过话（B1a / 043）。
+   *
+   * 好感度标签允许写名字（`<<affinity: 小李 +3>>`），宿主得知道「小李」指谁。
+   * 多条攒批时可能几个人一起说，所以优先用 `payload.batch.speakers`
+   * （`deliverBatch` 从 `batch.items` 里拍平的），没有就退回当前说话人。
+   *
+   * **只认这一轮**：拿全群成员表去匹配等于允许模型给任何人群里没见过的人打分，
+   * 那是猜。
+   */
+  function speakersOf(payload) {
+    const out = [];
+    const seen = new Set();
+    for (const s of (Array.isArray(payload?.batch?.speakers) ? payload.batch.speakers : [])) {
+      const id = String(s?.id ?? '').trim();
+      const name = String(s?.name ?? '').trim();
+      const key = id || name;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ id, name });
+    }
+    if (out.length) return out;
+    const id = String(payload?.sender?.id ?? '').trim();
+    const name = String(payload?.sender?.name ?? '').trim();
+    return id || name ? [{ id, name }] : [];
+  }
+
+  /**
+   * 交给 `applyMemoryMarkers` 的「这一轮是谁」。
+   *
+   * 以前只传档位字符串；好感度还要 senderId（省略名字时的目标）和本轮
+   * speakers（写名字时的匹配范围），所以改成对象。`apply-markers` 两种都收，
+   * 老调用（传字符串）行为不变。
+   */
+  function callerOf(payload) {
+    return {
+      bucket: bucketOf(payload),
+      senderId: String(payload?.sender?.id ?? '').trim(),
+      speakers: speakersOf(payload),
+    };
+  }
+
+  /**
    * 把回复里的记忆标记摘出来执行，返回干净文本。
    *
    * 标记是模型写在回复里的，所以只能等回复到手再处理。
    * 摘干净再发出去——群里不该看到 `<<remember: ...>>`。
    */
   /** 标记执行拆到 `apply-markers.js`（阶段 8）：依赖注入，能单测 */
-  const applyMemoryMarkers = createMarkerApplier({ memory, journal, self, closing, mood, aliasesOf, log });
+  const applyMemoryMarkers = createMarkerApplier({ memory, journal, self, closing, mood, affinity, aliasesOf, log });
 
   /** 裁到上限，超了加省略号 */
   function clip(text, max) {
@@ -9054,11 +9159,166 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
    *
    * `script-wire.test.js` 的 T12 钉住「不许拿整个 host 兜底」这一条。
    */
+  /**
+   * 脚本的「当前会话」（045）。
+   *
+   * 脚本没有自己的会话——它是被**某条消息**（聊天命令）或**某次点击**
+   * （面板按钮）叫起来的。`api.history` 只能读「叫起它的那个会话」，
+   * 所以调用方在跑脚本之前把 chatId 记在这里，跑完清掉。
+   *
+   * 为什么不用参数传：`api` 是**建动作表那一刻**按权限拼好的，之后所有
+   * 调用复用同一个对象（`ext-inprocess.js` 的 `ensureActions`）。要按次
+   * 传会话，只能从这里现读。
+   *
+   * 并发说明：同一个脚本在两个会话里同时被调用时，这里只有一个槽位
+   * （后写的赢）。脚本动作是短任务、且命令入口本来就在单个会话的链路里，
+   * 这个窗口可以接受；真要严格隔离得把会话塞进 `api` 的每次调用，那要
+   * 改脚本契约，不在这一项的范围里。
+   */
+  const scriptChat = new Map();
+
+  /** 跑一个脚本动作前登记它的会话；面板按钮（没有会话）传空串。 */
+  function scriptChatFor(id, chatId) {
+    const key = String(id ?? '');
+    const prev = scriptChat.has(key) ? scriptChat.get(key) : null;
+    scriptChat.set(key, String(chatId ?? ''));
+    return () => {
+      if (prev === null) scriptChat.delete(key);
+      else scriptChat.set(key, prev);
+    };
+  }
+
+  /**
+   * `api.history` 的实现（045）：只读，**窄化到触发它的那个会话**。
+   *
+   * 与 `/v1/history` 的三处差别（都是任务书 3.6 明写的）：
+   *   · `op` 只有 `recent` / `search` / `around` —— 会话清单属跨会话能力，不给；
+   *   · `chatId` 只能是触发它的那个会话（传别的 → `cross_chat_denied`），
+   *     而且**永远不跨会话**，不看 `crossChat`；
+   *   · 没有会话上下文（面板按钮触发）时直接 `no_chat`，不去猜「最近那个」。
+   *
+   * 返回形状与 `/v1/history` 同形（`{ ok, op, rows, next, hasMore, reason? }`），
+   * 脚本拿 `rows` 直接遍历。任何异常都转成 `{ok:false}`，不往脚本里抛。
+   */
+  function scriptHistory(id) {
+    const fail = (reason, message) => ({
+      ok: false, reason, message, rows: [], next: '', hasMore: false,
+    });
+    const confOf = () => cfg?.extensions?.history ?? {};
+    const ownChat = () => String(scriptChat.get(String(id)) ?? '').trim();
+
+    const run = (op, opts) => {
+      try {
+        const conf = confOf();
+        if (conf.enabled === false) {
+          return fail('history_disabled', '宿主关掉了历史出口（config.extensions.history.enabled = false）');
+        }
+        if (conf.allowScript === false) {
+          return fail('history_disabled', '宿主关掉了脚本读历史（config.extensions.history.allowScript = false）');
+        }
+        const own = ownChat();
+        const want = String(opts?.chatId ?? '').trim();
+        /**
+         * 顺序要紧：**先判外跳，再判「没有会话」**。
+         *
+         * 反过来写的话，面板按钮（没有会话）里传任何 `chatId` 都会得到
+         * `no_chat`，而真正的原因是「你指了别的会话」——脚本作者照着
+         * `no_chat` 去改，改不出结果。
+         */
+        if (want && want !== own) {
+          return fail('cross_chat_denied', '脚本只能读触发它的那个会话，不能翻别的会话');
+        }
+        if (!own) {
+          return fail('no_chat', '脚本没有会话上下文（面板按钮触发时没有会话），只能在聊天命令里读历史');
+        }
+        if (!ledgerRead?.available?.()) {
+          return fail('history_disabled', '这个机器人没开账本（找不到 events.db），历史读不到');
+        }
+        const maxLimit = Math.min(Math.max(Math.round(Number(conf.maxLimit) || 500), 1), 2000);
+        const asked = Math.max(Math.round(Number(opts?.limit) || 100), 1);
+        const limit = Math.min(asked, maxLimit);
+        const clampedTo = asked > maxLimit ? maxLimit : 0;
+        const include = Array.isArray(conf.defaultInclude) && conf.defaultInclude.length
+          ? conf.defaultInclude.map((x) => String(x))
+          : ['text', 'sender', 'time'];
+        const owner = String(ownerId() ?? '');
+        const from = Math.max(Number(opts?.from) || 0, 0);
+        const to = Math.max(Number(opts?.to) || 0, 0);
+        const retentionDays = Math.max(Number(conf.retentionDays) || 0, 0);
+        if (retentionDays > 0 && from > 0 && from < Date.now() - retentionDays * 24 * 3600 * 1000) {
+          return fail('retention_expired', `from 早于保留期（${retentionDays} 天）`);
+        }
+        const cursor = Math.max(Number(String(opts?.cursor ?? '').replace(/[^\d]/g, '')) || 0, 0);
+        const uid = String(opts?.uid ?? '').trim();
+        const q = String(opts?.q ?? '').trim();
+
+        if (op === 'around') {
+          const messageId = String(opts?.messageId ?? '').trim();
+          if (!messageId) return fail('bad_request', 'around 需要 messageId');
+          /** `before: 0` 是合法请求（只要中心），NaN 才回默认值 */
+          const num = (v, d) => {
+            const n = Number(v);
+            return Number.isFinite(n) ? n : d;
+          };
+          const before = Math.min(Math.max(num(opts?.before, 20), 0), 200);
+          const after = Math.min(Math.max(num(opts?.after, 20), 0), 200);
+          const got = ledgerRead.historyAround({ chatId: own, messageId, before, after, from, to });
+          if (got.error) return fail('query_failed', '账本查询失败（宿主已记日志）');
+          if (!got.found) return fail('not_found', `这个会话里没有 id / msgId 为「${messageId.slice(0, 60)}」的消息`);
+          return {
+            ok: true,
+            op,
+            chatId: own,
+            rows: got.rows.map((r) => historyRowOf(r, { include, ownerId: owner })),
+            next: got.next,
+            hasMore: got.hasMore,
+            ...(clampedTo ? { clampedTo } : {}),
+          };
+        }
+        if (op === 'search' && !q) return fail('bad_request', 'search 需要 q（关键词）');
+        const got = op === 'search'
+          ? ledgerRead.historySearch({
+            chatId: own, q, limit, beforeSeq: cursor, from, to, uid, searchAttachments: conf.searchAttachments === true,
+          })
+          : ledgerRead.historyRecent({ chatId: own, limit, beforeSeq: cursor, from, to, uid });
+        if (got.error) return fail('query_failed', '账本查询失败（宿主已记日志）');
+        return {
+          ok: true,
+          op,
+          chatId: own,
+          rows: got.rows.map((r) => historyRowOf(r, { include, ownerId: owner })),
+          next: got.next,
+          hasMore: got.hasMore,
+          ...(clampedTo ? { clampedTo } : {}),
+        };
+      } catch (e) {
+        return fail('exception', `脚本 ${id} 读历史失败：${String((e as any)?.message ?? e)}`);
+      }
+    };
+
+    return {
+      recent: (opts: any = {}) => run('recent', opts),
+      search: (opts: any = {}) => run('search', opts),
+      around: (opts: any = {}) => run('around', opts),
+    };
+  }
+
   function scriptHostOf(id) {
     return {
       llm: (prompt, opts) => scriptLlm(id, prompt, opts),
       action: (name, payload) => scriptAction(id, name, payload),
       memory: scriptMemory(id),
+      /**
+       * `allowScript:false` 时**不挂这个键** —— 脚本里 `api.history` 就是
+       * `undefined`，而不是「挂一个永远返回 history_disabled 的对象」。
+       * 与 032 的「没声明就是 undefined」是同一条口径。
+       *
+       * 代价：这一层只按**建动作表那一刻**的配置决定，面板改了要等脚本
+       * 重新加载（改文件 / 重启）才生效。所以 `scriptHistory` 的每个方法
+       * 还会现读配置再判一次——关掉之后即使对象还在，也会如实回
+       * `history_disabled`，不会继续把历史交出去。
+       */
+      ...(cfg?.extensions?.history?.allowScript === false ? {} : { history: scriptHistory(id) }),
     };
   }
 
@@ -9793,9 +10053,10 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
            * 复用同一个函数而不是另写一份清理：标记的语义不该因为
            * 它出现在正文还是工具参数里而不同。
            */
-          const { text, touched, rejected } = applyMemoryMarkers(raw, c.chatId, c.said, c.kind, srcOf(c.payload), bucketOf(c.payload));
+          const { text, touched, rejected, affinity: aff } = applyMemoryMarkers(raw, c.chatId, c.said, c.kind, srcOf(c.payload), callerOf(c.payload));
           if (touched) log.info(`工具发言里的标记已执行：${touched}`);
           if (rejected?.length) log.warn(`工具发言里的标记被拒：${rejected.join('、')}`);
+          if (aff?.changed || aff?.skipped) log.debug(`好感度：记了 ${aff.changed} 条，忽略 ${aff.skipped} 条`);
           if (!text) {
             /**
              * 整段都是标记，没有可发的内容。
@@ -10742,7 +11003,29 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           text: () => {
             const cur = sid ? speaker.get(sid) : null;
             if (!cur) return '';
-            return `${describeSpeaker(cur.payload, cur.bucket)}\n${rulesFor(cur.bucket)}`;
+            /**
+             * 好感度（B1a / 043）：**只注入当前说话人那一行**，不注入全表。
+             *
+             * 全表既吃 token，又会让她把「对 A 的印象」串到 B 身上；而且这段
+             * 每轮重发，塞进 200 人等于每轮白烧几千字。一行 `好感 62（友善）`
+             * 就够模型判断「该用什么态度说话」。
+             *
+             * 开关 `affinity.inject`（默认开）；拿不到 openid 就不注入——
+             * 用显示名当键会和 `affinity.json` 的主 openid 对不上，宁可不给。
+             */
+            const affinityLine = (() => {
+              if (cfg.affinity?.inject === false) return '';
+              const who = String(cur.payload?.sender?.id ?? '').trim();
+              if (!who) return '';
+              try {
+                return affinity.injectText(who, cur.bucket);
+              } catch {
+                return '';
+              }
+            })();
+            return [describeSpeaker(cur.payload, cur.bucket), affinityLine, rulesFor(cur.bucket)]
+              .filter(Boolean)
+              .join('\n');
           },
         }),
       );
@@ -10971,6 +11254,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
     /** 这一句是谁说的、他能让 AI 干到什么程度 */
     const bucket = bucketOf(payload);
     lastBucket = bucket;
+    /** `/v1/history` 的「当前会话」：最近一个真实入站的会话（045） */
+    if (chat.chatId) lastChat = String(chat.chatId);
     /** 给「按档位配额」用：出站那一层只拿得到原始事件，没有 bucket 字段 */
     turnBucket.set(chat.chatId, bucket);
     if (turnBucket.size > PERSONA_MAP_MAX) {
@@ -11457,16 +11742,18 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        * 所以「模型说记住了什么」也该由这边落盘，然后把标记从回复里摘掉，
        * 发到群里的就是干净的一句话。
        */
-      const { text: reply, touched, rejected } = applyMemoryMarkers(
+      const { text: reply, touched, rejected, affinity: aff } = applyMemoryMarkers(
         rawReply,
         chat.chatId,
         String(payload?.text ?? ''),
         chat.kind,
         srcOf(payload),
-        bucketOf(payload),
+        callerOf(payload),
       );
       if (touched) log.info(`记忆：${touched}`);
       if (rejected?.length) log.warn(`记忆标记被拒：${rejected.join('、')}`);
+      /** 好感度只打 debug：它是内部量，用户不需要每轮看到「记了 1 条」 */
+      if (aff?.changed || aff?.skipped) log.debug(`好感度：记了 ${aff.changed} 条，忽略 ${aff.skipped} 条`);
 
       /** 这一轮模型自己发了几段（用 `qq_send` 的话） */
       const used = sidTurn ? qqTurn.get(sidTurn) : null;
@@ -13671,6 +13958,11 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                 if (s) {
                   const gate = scriptActionOf(s, action);
                   if (!gate.ok) return send(res, 400, { ok: false, message: gate.reason });
+                  /**
+                   * 面板按钮**没有会话**（045）：登记空串，`api.history` 因此
+                   * 只会回 `no_chat`，不会去猜「最近那个会话」。
+                   */
+                  const clearChat = scriptChatFor(s.id, '');
                   try {
                     const run = await runInProcessAction({
                       id: s.id,
@@ -13703,6 +13995,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                       ok: false, mode: 'inprocess',
                       message: String(e?.message ?? e).slice(0, 300),
                     });
+                  } finally {
+                    clearChat();
                   }
                 }
               }

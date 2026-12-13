@@ -32,6 +32,18 @@ export const V1_SCOPES = [
     'state:write',
     'memory:read', 'memory:write', 'proactive:write', 'session:write', 'prompt:write',
     /**
+     * 读历史消息（`POST /v1/history`，045）。
+     *
+     * 为什么不复用 `memory:read`：记忆是**她记住的东西**（事实、日记、图谱，
+     * 经过归纳与过滤），历史是**账本原文**（谁在哪天说了什么，含没叫过她的
+     * 群聊）。两者的隐私面完全不同——「能读她的记忆」不该自动等于「能翻所有
+     * 群聊记录」，所以单独一条，想给的给、想收的能收。
+     *
+     * 定 level 0（只读）但要单独确认：它不写、不发、不改任何东西，越界风险
+     * 只在「看到了什么」，靠 `crossChat` 默认关 + 私聊永不开放收口。
+     */
+    'history:read',
+    /**
      * 改程序配置（`POST /v1/config`）。
      *
      * 为什么新开一个而不是复用 `prompt:write`：那个的语义是「改人格与模型选择」，
@@ -157,6 +169,22 @@ export const V1_ROUTES = {
      * 的一种形态。表情库同理（它本来就会进提示词）。
      */
     'GET /v1/journal': { scope: 'memory:read', hook: 'journal.read' },
+    /**
+     * 历史消息只读出口（045）：`recent` / `chats` / `search` / `around`。
+     *
+     * **`scope: null` 是刻意的**：`config.extensions.history.scopeRequired`
+     * 为 false 时 `memory:read` 也放行，这是配置相关的判定，路由层的静态
+     * scope 表达不了。所以 scope 判定搬进 hook（`ext-api-hooks.js` 的
+     * `history`），失败时回 `403 + reason:'scope_denied'` —— 比路由层那句
+     * 通用 403 多一个机器可读的码。文档的 scope 列因此显示「任意有效令牌」，
+     * `ROUTE_NOTES` 里把 `history:read` 写明。
+     */
+    'POST /v1/history': {
+        scope: null,
+        hook: 'history',
+        /** 文档的 scope 列照这个显示（真实判定在 hook 里，见上） */
+        scopeLabel: 'history:read（scopeRequired:false 时 memory:read 也可）',
+    },
     'GET /v1/usage': { scope: 'state:read', hook: 'usage.read' },
     'GET /v1/self': { scope: 'state:read', hook: 'self.read' },
     'GET /v1/stickers': { scope: 'state:read', hook: 'stickers.list' },
@@ -318,6 +346,7 @@ export const V1_IMPLEMENTED_HOOKS = Object.freeze([
     'prompt.context',
     'prompt.rule',
     'memory.facts', 'memory.edit', 'journal.read', 'usage.read', 'self.read', 'stickers.list',
+    'history',
     'stickers.file', 'self.propose', 'group.info', 'group.mute', 'group.kick', 'tts.speak',
     'personas.list', 'personas.read', 'personas.save', 'personas.create', 'personas.remove',
     'config.read', 'config.patch',

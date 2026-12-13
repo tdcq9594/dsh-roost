@@ -112,6 +112,164 @@ function hhmm(at) {
     return `${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 /**
+ * 历史出口（`/v1/history`、脚本 `api.history`）能裁剪的四段。
+ *
+ * `id` / `at` / `chatId` **不在这里**：它们是游标与定位用的骨架，任何一份
+ * 返回都必须有，裁掉就没法翻页、也没法 `around`。所以「省 token」只能省
+ * 正文 / 发送人 / 时间 / 附件这四样。
+ */
+export const HISTORY_INCLUDE = Object.freeze(['time', 'sender', 'text', 'attachments']);
+/** 只有这两种协议才算「能给出地址」；`file://`、盘符、UNC 一律不出现（见 `attachmentsOfRow`）。 */
+const HTTP_URL = /^https?:\/\//i;
+/**
+ * 附件 → **只含类型与描述**的清单。
+ *
+ * 这是本模块唯一一处「把账本原始载荷交出去」的地方，所以规则写死在这里：
+ *
+ *   · **不给二进制**。`payload.attachments[].data` / `base64` 这类字段一律不读，
+ *     也不做「顺手转一下」——历史是「知道发生过什么」，不是「拿到原始文件」；
+ *   · **不给本地绝对路径**。账本的 `media` 列存的是 `ledger-media/` 下的相对
+ *     路径（那是给面板取图用的），拼出来就是用户机器上的真实目录；
+ *     `payload` 里也可能带 `path` / `localPath`。两者都只用来生成一句描述；
+ *   · `url` 只保留 http(s)。QQ 的下载地址带 rkey、会过期，但它是**远端**地址，
+ *     给出去不泄漏本机文件系统；其余形式（含 `C:\…`、`\\server\…`、`file://`）
+ *     一律丢掉，宁可少一个字段。
+ *
+ * @param {any} row 账本原始行（要 `payload` / `media` 两列，缺了当没有）
+ * @returns {Array<{kind:string, desc:string, url?:string}>}
+ */
+export function attachmentsOfRow(row) {
+    const out = [];
+    const push = (kind, desc, url) => {
+        const one = { kind, desc };
+        const u = String(url ?? '').trim();
+        if (HTTP_URL.test(u))
+            one.url = u;
+        out.push(one);
+    };
+    /**
+     * 先看 `payload.attachments`：它是**入站时**的原始结构，带 `asrText` /
+     * `filename` / `size`，描述最准。`media` 只是图片留档（`ledger.saveImages`
+     * 默认还关着），两者同时存在时以 payload 为准，免得同一张图出现两条。
+     */
+    let payload = null;
+    try {
+        payload = JSON.parse(String(row?.payload ?? '{}'));
+    }
+    catch {
+        payload = null;
+    }
+    const list = Array.isArray(payload?.attachments) ? payload.attachments : [];
+    for (const a of list) {
+        if (!a || typeof a !== 'object')
+            continue;
+        const type = String(a.type ?? '').trim() || 'unknown';
+        if (type === 'image') {
+            const w = Number(a.width) || 0;
+            const h = Number(a.height) || 0;
+            const size = Number(a.size) || 0;
+            push('image', `图片${w && h ? ` ${w}×${h}` : ''}${size ? ` ${Math.round(size / 1024)}KB` : ''}`, a.url);
+            continue;
+        }
+        if (type === 'voice') {
+            /** 转写成功时正文就是它说的话，描述里只补一句「语音」 */
+            const asr = String(a.asrText ?? '').trim();
+            push('voice', asr ? `语音（转写：${asr.slice(0, 80)}）` : '语音（未转写）', a.url);
+            continue;
+        }
+        if (type === 'video') {
+            push('video', '视频', a.url);
+            continue;
+        }
+        if (type === 'file') {
+            const name = String(a.filename ?? '').trim() || '未命名';
+            const size = Number(a.size) || 0;
+            push('file', `文件：${name.slice(0, 60)}${size ? `（${Math.round(size / 1024)}KB）` : ''}`, a.url);
+            continue;
+        }
+        /** 认不出的类型照实说类型名，不臆测成图片 */
+        push(type, `附件：${type}`, a.url);
+    }
+    /** 合并转发 / 卡片在 `elements` 里，和 `attachments` 是两处 */
+    for (const el of Array.isArray(payload?.elements) ? payload.elements : []) {
+        if (!el || typeof el !== 'object')
+            continue;
+        if (el.type === 'chatRecord') {
+            push('record', '合并转发');
+        }
+        else if (el.type === 'ark') {
+            const title = String(el?.ark?.title ?? '').trim();
+            push('card', `卡片：${title.slice(0, 60) || '无标题'}`);
+        }
+    }
+    /**
+     * 没有 payload 附件时才看 `media`：它只有图片留档，且**只有相对路径**——
+     * 描述里一个字都不带路径，只报尺寸。
+     */
+    if (!out.length && String(row?.media ?? '').trim()) {
+        try {
+            const media = JSON.parse(String(row.media));
+            for (const m of Array.isArray(media) ? media : []) {
+                const w = Number(m?.w) || 0;
+                const h = Number(m?.h) || 0;
+                const size = Number(m?.size) || 0;
+                push('image', `图片${w && h ? ` ${w}×${h}` : ''}${size ? ` ${Math.round(size / 1024)}KB` : ''}`);
+            }
+        }
+        catch { /* 坏 JSON 当没有留档 */ }
+    }
+    return out;
+}
+/**
+ * 一条账本行 → 历史出口的行。
+ *
+ * 三个字段（`id` / `at` / `chatId`）**恒定出现**，其余按 `include` 裁：
+ * 扩展想省 token 时可以只要「谁、什么时候」，把正文与附件都关掉。
+ *
+ * `sender.isOwner` 的判据是「**主人这一侧**」，不是「人类主人」：
+ * 账本里她自己发的行 `user_id` 是空串、`plugin='host'`，不给一个标记的话
+ * 调用方会把它当成「某个没有昵称的群友」。所以两条都算 `isOwner`：
+ *   · `plugin='host'`（她自己的话，与 `chat_look` 的 `self` 同判据）；
+ *   · `user_id` 等于宿主解析出的主人 openid。
+ * 群友一律 `false`。真值来源由调用方传进来（`ownerId`），本模块不读配置。
+ */
+export function historyRowOf(row, { include = null, ownerId = '' } = {}) {
+    const inc = Array.isArray(include) && include.length ? include : ['text', 'sender', 'time'];
+    const has = (k) => inc.includes(k);
+    const owner = String(ownerId ?? '').trim();
+    const uid = String(row?.user_id ?? '').trim();
+    const self = String(row?.plugin ?? '') === 'host';
+    const out = {
+        id: String(row?.id ?? ''),
+        at: Number(row?.at) || 0,
+        chatId: String(row?.chat_id ?? ''),
+    };
+    if (has('time'))
+        out.time = hhmm(row?.at);
+    if (has('sender')) {
+        out.sender = {
+            id: uid,
+            name: String(row?.user_name ?? '').trim(),
+            isOwner: self || Boolean(owner && uid === owner),
+        };
+    }
+    if (has('text'))
+        out.text = textOf(row);
+    if (has('attachments'))
+        out.attachments = attachmentsOfRow(row);
+    return out;
+}
+/**
+ * 把关键词里的 `LIKE` 通配符转义掉。
+ *
+ * `%` / `_` 是 LIKE 的通配符，用户搜「100%」不转义就是「100 + 任意后缀」，
+ * 结果多出一堆不相关的行，而且看起来像「检索坏了」。`\` 自己也要先转，
+ * 否则 `\%` 会被拼成 `\\%`。
+ */
+function likeEscape(q) {
+    return String(q ?? '').replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+/**
  * 一条命令发出去、插件多久之内回话算「被它触发的」。
  *
  * 取 20 秒：菜单、骰子这类都是秒回；`ai-chat` 那种慢的走 host 协议，
@@ -326,6 +484,8 @@ export function createLedgerReader({ roostDirOf = () => '', log = () => { } } = 
      * 什么都查不到。`null` = 还没判。
      */
     let msgIdCol = null;
+    /** `media`（v6）判一次缓存住，见 `hasMediaCol()` */
+    let mediaCol = null;
     /** 命令前缀，`open()` 时从框架配置读一次（默认 `/`） */
     let prefix = '/';
     /**
@@ -391,6 +551,28 @@ export function createLedgerReader({ roostDirOf = () => '', log = () => { } } = 
             outCols = { plugin: false, source: false };
         }
         return outCols;
+    }
+    /**
+     * `media`（账本 v6 的图片留档）在不在。
+     *
+     * 和历史出口的其它列一样**必须按列判**：老库没有这一列，直接拼进 SELECT
+     * 会抛 `no such column`，被 catch 吞成空数组——表现成「历史永远是空的」，
+     * 而调用方会把它当成「这段真的没消息」。
+     */
+    function hasMediaCol() {
+        const d = open();
+        if (!d)
+            return false;
+        if (mediaCol !== null)
+            return mediaCol;
+        try {
+            const cols = new Set(d.prepare('PRAGMA table_info(events)').all().map((c) => c.name));
+            mediaCol = cols.has('media');
+        }
+        catch {
+            mediaCol = false;
+        }
+        return mediaCol;
     }
     /**
      * `msg_id` / `reply_to` 都在，才能把「别家插件的出站」精确对到它回复的那条。
@@ -531,6 +713,90 @@ export function createLedgerReader({ roostDirOf = () => '', log = () => { } } = 
             return { rows: [], withRefs, out, withLink, withMsgId };
         }
     }
+    /**
+     * 历史出口的取数内核（`/v1/history` 与脚本 `api.history` 共用）。
+     *
+     * 与 `readContext()` **刻意不同**的三处：
+     *   · 不做来源白名单 / 命令剔除 —— 那是「给模型当上下文」的口径；历史是
+     *     「发生过什么」，把别的插件的回复剔掉等于篡改档案；
+     *   · 不按 `bot_id` 过滤 —— 账本文件本身就是一个 bot 的（目录名即 botId）；
+     *   · 允许 `time_basis='unknown'` 以外的全部行，但**游标一律是 `seq`**，
+     *     与 `recent()` 同语义（空串 = 到底）。
+     *
+     * @param {object} o
+     * @param {'page'|'older'|'newer'} [o.mode] page=倒序翻页；older/newer=around 的两侧
+     * @param {number} [o.seq] around 的中心 seq（`older` 含它，`newer` 不含）
+     * @returns {any[]|null} `null` = 查询失败（调用方据此给 reason，不冒充空）
+     */
+    function historyFetch({ mode = 'page', chatId, limit = 100, beforeSeq = 0, seq = 0, from = 0, to = 0, uid = '', q = '', searchAttachments = false, } = {}) {
+        const d = open();
+        if (!d || !chatId)
+            return [];
+        const lim = Math.min(Math.max(Number(limit) || 100, 1), 2000);
+        const withMedia = hasMediaCol();
+        const out = hasOutCols();
+        const cols = 'seq, id, chat_id, msg_id, user_id, user_name, content, payload, at, kind'
+            + (withMedia ? ', media' : '')
+            + (out.plugin ? ', plugin' : '')
+            + (out.source ? ', source' : '');
+        const where = ['chat_id = ?', "time_basis != 'unknown'"];
+        const args = [String(chatId)];
+        if (Number(from) > 0) {
+            where.push('at >= ?');
+            args.push(Number(from));
+        }
+        if (Number(to) > 0) {
+            where.push('at <= ?');
+            args.push(Number(to));
+        }
+        const u = String(uid ?? '').trim();
+        if (u) {
+            where.push('user_id = ?');
+            args.push(u);
+        }
+        const kw = String(q ?? '').trim();
+        if (kw) {
+            const like = `%${likeEscape(kw)}%`;
+            /**
+             * 默认**只搜正文**：附件描述（`payload` 里的文件名 / 卡片标题）不是
+             * 「说过的话」，混进来会让关键词命中的是一张图的名字。要搜就显式开
+             * `searchAttachments`（配置项），并且两种范围都如实标在文档里。
+             */
+            if (searchAttachments) {
+                where.push("(content LIKE ? ESCAPE '\\' OR payload LIKE ? ESCAPE '\\')");
+                args.push(like, like);
+            }
+            else {
+                where.push("content LIKE ? ESCAPE '\\'");
+                args.push(like);
+            }
+        }
+        let order = 'seq DESC';
+        if (mode === 'page') {
+            if (Number(beforeSeq) > 0) {
+                where.push('seq < ?');
+                args.push(Number(beforeSeq));
+            }
+        }
+        else if (mode === 'older') {
+            where.push('seq <= ?');
+            args.push(Number(seq));
+        }
+        else {
+            where.push('seq > ?');
+            args.push(Number(seq));
+            order = 'seq ASC';
+        }
+        try {
+            return d
+                .prepare(`SELECT ${cols} FROM events WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ?`)
+                .all(...args, lim);
+        }
+        catch (e) {
+            log(`账本历史查询失败：${e.message}`);
+            return null;
+        }
+    }
     return {
         available: () => Boolean(open()),
         file: () => file || resolveLedgerFile({ roostDir: roostDirOf() }),
@@ -667,12 +933,20 @@ export function createLedgerReader({ roostDirOf = () => '', log = () => { } } = 
          *
          * 群名不从这里出——`sessions.json` 里有（`QQ · roost交流群`），
          * 由调用方补，账本只负责「有哪些 chatId、各多少条、最后什么时候」。
+         *
+         * `cap` 是**调用方可调的上限**（历史出口按 `extensions.history.maxLimit`
+         * 传，默认仍是 30）。`chat_look` 不传，行为与改动前逐字一致。
+         *
+         * 同一个 `chatId` 可能因为 `kind` 变过而出现两行（框架 v3 起
+         * `group` / `guild` 分开记），这里按 `chatId` 合并取最近那条：
+         * 历史出口要的是「有哪些会话」，不是「有哪些 kind」。
          */
-        chats({ limit = 10, onlyChatId = '' } = {}) {
+        chats({ limit = 10, onlyChatId = '', cap = 30 } = {}) {
             const d = open();
             if (!d)
                 return [];
-            const lim = Math.min(Math.max(Number(limit) || 10, 1), 30);
+            const top = Math.min(Math.max(Number(cap) || 30, 1), 2000);
+            const lim = Math.min(Math.max(Number(limit) || 10, 1), top);
             /**
              * `onlyChatId`（3.3 两开关合并）：群里且 `crossChatInGroup=false` 时，
              * `chat_look` 只列当前会话。必须在 SQL 里过滤——调用方拿到的是
@@ -680,25 +954,148 @@ export function createLedgerReader({ roostDirOf = () => '', log = () => { } } = 
              */
             const only = String(onlyChatId || '').trim();
             try {
-                return d
+                const rows = d
                     .prepare(`SELECT chat_id, kind, COUNT(*) n, MAX(at) last_at
                FROM events
               WHERE time_basis != 'unknown'${only ? ' AND chat_id = ?' : ''}
               GROUP BY chat_id, kind
               ORDER BY last_at DESC
               LIMIT ?`)
-                    .all(...(only ? [only, lim] : [lim]))
+                    /**
+                     * 多取一倍再合并：同一个 chatId 的两行若都在前 `lim` 条里，
+                     * 合并后条数会少于 `lim`，调用方看到的是「少了几个会话」。
+                     */
+                    .all(...(only ? [only, lim * 2] : [lim * 2]))
                     .map((r) => ({
                     chatId: String(r.chat_id ?? ''),
                     kind: String(r.kind ?? ''),
                     count: Number(r.n ?? 0),
                     lastAt: Number(r.last_at ?? 0),
                 }));
+                const merged = new Map();
+                for (const r of rows) {
+                    const prev = merged.get(r.chatId);
+                    if (!prev) {
+                        merged.set(r.chatId, { ...r });
+                        continue;
+                    }
+                    prev.count += r.count;
+                    if (r.lastAt > prev.lastAt) {
+                        prev.lastAt = r.lastAt;
+                        prev.kind = r.kind;
+                    }
+                }
+                return [...merged.values()]
+                    .sort((a, b) => b.lastAt - a.lastAt)
+                    .slice(0, lim);
             }
             catch (e) {
                 log(`账本会话列表失败：${e.message}`);
                 return [];
             }
+        },
+        /**
+         * 历史出口：某会话最近 N 条（**正序**，老的在前）+ 游标。
+         *
+         * 返回 `{ rows, hasMore, next, error? }`：
+         *   · `rows` 是**账本原始行**，整形交给 `historyRowOf()` —— 调用方要能按
+         *     `include` 裁字段，不能在这里就定死形状；
+         *   · `next` = 这一页最老那条的 `seq`（`hasMore=false` 时是空串）；
+         *   · `error` 有值表示**查库失败**，不是「没有消息」。调用方必须把
+         *     `{ ok:false, reason }` 交出去，不许拿空数组冒充（008 的教训）。
+         */
+        historyRecent({ chatId, limit = 100, beforeSeq = 0, from = 0, to = 0, uid = '' } = {}) {
+            const lim = Math.max(1, Math.round(Number(limit) || 100));
+            const rows = historyFetch({ mode: 'page', chatId, limit: lim + 1, beforeSeq, from, to, uid });
+            if (rows === null)
+                return { rows: [], hasMore: false, next: '', error: 'query_failed' };
+            const hasMore = rows.length > lim;
+            const page = (hasMore ? rows.slice(0, lim) : rows).reverse();
+            return { rows: page, hasMore, next: hasMore && page.length ? String(page[0].seq) : '' };
+        },
+        /**
+         * 历史出口：关键词检索（分页语义与 `historyRecent` 完全一致）。
+         *
+         * `searchAttachments` 决定要不要把附件描述（`payload`）也算进命中范围，
+         * 默认关 —— 见 `historyFetch` 里的理由。
+         */
+        historySearch({ chatId, q = '', limit = 100, beforeSeq = 0, from = 0, to = 0, uid = '', searchAttachments = false } = {}) {
+            const lim = Math.max(1, Math.round(Number(limit) || 100));
+            const rows = historyFetch({
+                mode: 'page', chatId, limit: lim + 1, beforeSeq, from, to, uid, q, searchAttachments,
+            });
+            if (rows === null)
+                return { rows: [], hasMore: false, next: '', error: 'query_failed' };
+            const hasMore = rows.length > lim;
+            const page = (hasMore ? rows.slice(0, lim) : rows).reverse();
+            return { rows: page, hasMore, next: hasMore && page.length ? String(page[0].seq) : '' };
+        },
+        /**
+         * 历史出口：以某条为中心取前后文（时间正序）。
+         *
+         * `messageId` 三种都认，按「越具体越优先」：
+         *   ① QQ 官方 `msg_id`（`ROBOT1.0_…`）—— 调用方手上最可能有的；
+         *   ② 账本主键 `id`（`events.id`，DSR 里当 `eventId` 用）；
+         *   ③ 纯数字 = `seq`（游标里拿到的就是它）。
+         *
+         * 找不到就 `found:false`，**不返回空数组冒充**「这段没有消息」。
+         * `hasMore` 只表示**更老的那一侧**被截断了（更新的那侧由调用方按
+         * 「再 around 一次最后一条」继续翻）。
+         */
+        historyAround({ chatId, messageId, before = 20, after = 20, from = 0, to = 0 } = {}) {
+            const d = open();
+            const key = String(messageId ?? '').trim();
+            if (!d || !chatId || !key)
+                return { rows: [], found: false, hasMore: false, next: '' };
+            const nBefore = Math.min(Math.max(Number(before) || 0, 0), 500);
+            const nAfter = Math.min(Math.max(Number(after) || 0, 0), 500);
+            let center = null;
+            try {
+                const hit = d
+                    .prepare('SELECT seq FROM events WHERE chat_id = ? AND msg_id = ? ORDER BY seq DESC LIMIT 1')
+                    .get(String(chatId), key);
+                center = hit?.seq ?? null;
+                if (center == null) {
+                    const byId = d.prepare('SELECT seq FROM events WHERE chat_id = ? AND id = ? LIMIT 1').get(String(chatId), key);
+                    center = byId?.seq ?? null;
+                }
+                if (center == null && /^\d+$/.test(key)) {
+                    const bySeq = d.prepare('SELECT seq FROM events WHERE chat_id = ? AND seq = ? LIMIT 1').get(String(chatId), Number(key));
+                    center = bySeq?.seq ?? null;
+                }
+            }
+            catch (e) {
+                log(`账本定位消息失败：${e.message}`);
+                return { rows: [], found: false, hasMore: false, next: '', error: 'query_failed' };
+            }
+            if (center == null)
+                return { rows: [], found: false, hasMore: false, next: '' };
+            /**
+             * 老的这侧多取**两条**：一条是中心自己，另一条用来判「还有没有更早的」。
+             * 只多取一条的话，`before=0` 时中心会被当成「多出来的那条」切掉。
+             */
+            const older = historyFetch({
+                mode: 'older', chatId, limit: nBefore + 2, seq: center, from, to,
+            });
+            const newer = historyFetch({
+                mode: 'newer', chatId, limit: nAfter, seq: center, from, to,
+            });
+            if (older === null || newer === null) {
+                return { rows: [], found: false, hasMore: false, next: '', error: 'query_failed' };
+            }
+            const hasMore = older.length > nBefore + 1;
+            const kept = hasMore ? older.slice(0, nBefore + 1) : older;
+            /**
+             * `kept` 是 `seq <= center` 的倒序（含中心），翻过来就是「更早的 + 中心」；
+             * `newer` 是 `seq > center` 正序。拼起来正好是时间正序的一段。
+             */
+            const page = kept.reverse().concat(newer);
+            return {
+                rows: page,
+                found: true,
+                hasMore,
+                next: hasMore && page.length ? String(page[0].seq) : '',
+            };
         },
         close() {
             try {

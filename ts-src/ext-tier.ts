@@ -38,6 +38,12 @@ export const SCOPE_INFO = Object.freeze({
   'state:read': { level: 0, text: '读取机器人的状态、心情与当前设定' },
   'context:read': { level: 0, text: '读取当前会话的上下文' },
   'memory:read': { level: 0, text: '读取她的记忆' },
+  /**
+   * 读历史原文（045）。level 0 是「只读」这件事本身，但它在安装确认里
+   * **必须单独出现**（见 `EXT_SENSITIVE_SCOPES`）：记忆是她归纳过的，
+   * 历史是账本原文——谁在哪天说过什么，原样给出去。
+   */
+  'history:read': { level: 0, text: '翻聊天记录原文（谁在哪个群说过什么；跨会话默认关，私聊永不开放）' },
 
   /**
    * 写扩展**自己那一格**数据目录。定 level 1 而不是 0：

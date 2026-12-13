@@ -69,6 +69,11 @@ export const EXT_ALLOWED_SCOPES = Object.freeze([
   'memory:read', 'memory:write', 'proactive:write', 'session:write',
   'prompt:write', 'config:write', 'group:write', 'agent:write', 'core:write', 'rule:write',
   /**
+   * `history:read`（045）：读账本原文（`POST /v1/history`）。
+   * 与 `memory:read` 分开授予——记忆是归纳过的，历史是原文，隐私面不同。
+   */
+  'history:read',
+  /**
    * 下面五个覆盖**面板 API（`/quick`）里的管理面**（2026-11-21）。
    *
    * 以前那 40 个 op 没有 scope 概念，扩展页面只要同源就能调——等于
@@ -89,6 +94,11 @@ export const EXT_SENSITIVE_SCOPES = Object.freeze([
   'state:write',
   /** 新增的五个都是敏感项：安装时逐条列出、二次确认 */
   'groups:read', 'model:write', 'host:maintenance', 'memory:purge', 'ext:manage',
+  /**
+   * 读历史原文要单独点头：它不像 `memory:read` 那样只给归纳过的东西，
+   * 而是把「谁在哪天说过什么」原样交出去（含没叫过她的群聊）。
+   */
+  'history:read',
 ]);
 
 /** 去重 + 过滤未知项；结果为空时退回默认（绝不返回「无 scope 但令牌有效」这种半吊子态）。 */

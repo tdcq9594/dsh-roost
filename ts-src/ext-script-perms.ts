@@ -46,6 +46,14 @@ export const SCRIPT_PERMS = new Set([
   'panel:action',
   'context:inject',
   'memory:read',
+  /**
+   * 只读历史消息（045）。名字与扩展侧的 scope `history:read` **刻意一致**：
+   * 同一件事在两层叫同一个名字，作者不必记「脚本里叫 history、清单里叫
+   * history:read」。
+   *
+   * 与 `memory:read` 分开的理由同 scope：日记是归纳过的，历史是账本原文。
+   */
+  'history:read',
 ]);
 
 /** 单文件入口的字节上限。256 KB 够写几千行业务逻辑，再大说明塞了别的东西。 */
@@ -92,6 +100,10 @@ export const SCRIPT_PERM_INFO = Object.freeze({
   'memory:read': {
     label: '只读记忆',
     risk: '可以检索全部会话的日记（只读、不含向量）。',
+  },
+  'history:read': {
+    label: '只读聊天记录',
+    risk: '可以翻**触发它的那个会话**的账本原文（recent / search / around）。不能跨会话，也不能翻别人的私聊。',
   },
 });
 
@@ -276,6 +288,12 @@ export function buildScriptApi({ id, perms, dataDir = '', host = {} }: any = {})
   if (list.includes('llm') && typeof h.llm === 'function') api.llm = h.llm;
   if (list.includes('panel:action') && typeof h.action === 'function') api.action = h.action;
   if (list.includes('memory:read') && h.memory && typeof h.memory === 'object') api.memory = h.memory;
+  /**
+   * `history`（045）：宿主给的是**已经窄化过的**实现——它自己把 `chatId`
+   * 锁在「触发这个脚本的那个会话」上，所以这里只做「声明了才挂」，
+   * 不再在这一层做判定（判定需要当前会话，只有宿主知道）。
+   */
+  if (list.includes('history:read') && h.history && typeof h.history === 'object') api.history = h.history;
   return api;
 }
 

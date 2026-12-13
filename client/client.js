@@ -16030,6 +16030,7 @@ window.__ModuleLoader__.load({
             ['backup', '备份', 'schedule：每天到点自动导 zip（hour 时刻、keep 留几份）；remote：先 AES-GCM 加密再推 Gitee 私有仓（推前硬校验 private）或 WebDAV，passphrase 没配拒推不推明文；maxBytes 是推送体积上限（备份页 05 有控件）'],
             ['events', '经历', 'enabled：记不记她主动做过的事（找过人、发过文件）。24 小时自动过期，只给主人私聊当素材；关着也能在「记忆」页查看和清空已有的'],
             ['profiles', '人物档案', 'enabled：要不要把对熟人的印象攒成一小段，聊天时带上。每天凌晨巩固时提炼、跨群共用，同一天里提示词不变；关着也能在「记忆」页查看和清空已有的'],
+            ['affinity', '好感度', 'enabled：要不要记「她对每个人的好感度」（模型写 <<affinity: +3 原因>> 才动，独立 affinity.json，覆盖 200 人、超了按最久没互动淘汰）。inject：当前说话人那一轮提示词里带一行「好感 62（友善）」。initial/ownerInitial 是普通人/主人首次的起始分，min/max 是区间（越界在落盘前截断），upMin~downMax 是给模型的建议幅度，maxStep 是单条标签上限（解析层另有写死 ±15 的硬上限）。decay 是衰减，**044 才实现**，现在打开也不生效'],
             ['compact', '上下文压缩', '自动换会话（默认关，日常交给引擎摘要）、开场带几条原话'],
             ['awake', '主动说话', '清醒时段、机会分门槛、群白名单（开着时 speakUp.prompt 会当额外要求一起给）'],
             ['wakeup', '互动召回', 'enabled 默认关。官方口径：用户主动说过话之后 30 天内，当天 / 1–3 天 / 3–7 天 / 7–30 天四个窗口各 1 条（共 4 条），超 30 天没额度；idleHours 是「多久没说话才召回」的额外门槛，默认 72 小时所以实际只命中后两档。和 speakUp 是两本账'],
@@ -19634,6 +19635,56 @@ window.__ModuleLoader__.load({
             const [marketSrcInfo, setMarketSrcInfo] = useState(null);
             /** 042：严格模式开关正在保存（防连点；值本身只认后端回来的那份） */
             const [strictBusy, setStrictBusy] = useState(false);
+            /**
+             * 045：历史消息出口的配置（`config.extensions.history`）。
+             *
+             * 单独从 `/config` 拉，不走 `extensions.get`：那份是「已装扩展」的清单，
+             * 加一个与扩展无关的配置块进去会让两边的形状都变味。这里只读一次，
+             * 保存后回读，保证界面上显示的就是磁盘上的。
+             */
+            const [hist, setHist] = useState(null);
+            const [histBusy, setHistBusy] = useState(false);
+            const loadHist = async () => {
+                const r = await get('/config');
+                setHist(r.ok === false ? null : (r.config?.extensions?.history || null));
+            };
+            /**
+             * 写一项历史出口的配置。
+             *
+             * 走 `/config?mode=patch`（与设置页同一条保存路径，深合并不动兄弟键）。
+             * 数字项要挡 NaN：输入框清空时 `Number('')` 是 0，`maxLimit: 0` 会被
+             * 后端夹成 1 —— 用户看到的是「我什么都没输，上限变成 1 条了」。
+             */
+            const saveHist = async (patch) => {
+                const clean = { ...patch };
+                for (const k of ['maxLimit', 'retentionDays']) {
+                    if (k in clean && (!Number.isFinite(clean[k]) || clean[k] < 0))
+                        delete clean[k];
+                }
+                if (!Object.keys(clean).length)
+                    return;
+                setHistBusy(true);
+                try {
+                    const r = await post('/config?mode=patch', { extensions: { history: clean } });
+                    if (r?.ok === false) {
+                        toast(r.error || r.message || '保存失败');
+                        return;
+                    }
+                    await loadHist();
+                }
+                finally {
+                    setHistBusy(false);
+                }
+            };
+            const histCheck = (label, key, hint) => h('label', {
+                style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 },
+                title: hint,
+            }, h('input', {
+                type: 'checkbox',
+                checked: hist?.[key] === true,
+                disabled: histBusy || !hist,
+                onChange: (e) => saveHist({ [key]: e.target.checked }),
+            }), label);
             const progressTimer = useRef(null);
             const marketFilters = () => ({ q: marketQuery, category: marketCategory, tag: marketTag });
             const stopProgress = () => {
@@ -20049,7 +20100,7 @@ window.__ModuleLoader__.load({
                     setMarketBusy('');
                 }
             };
-            useEffect(() => { load(); loadSource(); }, []);
+            useEffect(() => { load(); loadSource(); loadHist(); }, []);
             /** 5.6：筛选条件变了重查（250ms 防抖），别每敲一个字都打一次索引 */
             useEffect(() => {
                 const t = setTimeout(() => loadMarket(false, {
@@ -20510,6 +20561,35 @@ window.__ModuleLoader__.load({
                     onChange: (e) => toggleStrict(e.target.checked),
                 }), data?.strictRequired ? '已开启' : '已关闭')),
                 h('div', { className: 'roost-note' }, '关 = 只提示（红点 + 「缺 N 项」）；开 = 缺必填不能启用 / 更新，拒绝时点名缺哪几项；不影响已启用的扩展。'),
+                /**
+                 * 历史消息出口（045）：`config.extensions.history`。
+                 *
+                 * 放这一页而不是设置页：它只决定「已装扩展 / 脚本能不能翻聊天记录」，
+                 * 和上面的清单是同一件事。值一律从 `/config` 读（`hist`），开关只负责
+                 * 把选择写进 `config.json` —— 前端不自己存一份，否则磁盘与界面漂移后
+                 * 显示的和真正生效的会是两件事。
+                 */
+                h('div', { className: 'roost-diag-h', style: { marginTop: 12 } }, '历史消息出口'),
+                h('div', {
+                    className: 'roost-item',
+                    style: { marginTop: 6, display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' },
+                }, histCheck('允许扩展读历史（history:read）', 'enabled', '关掉后 `/v1/history` 直接拒（reason: history_disabled）'), histCheck('必须单独授 history:read', 'scopeRequired', '关掉 = 只给了 memory:read 的扩展也能读'), histCheck('允许列会话清单 / 查别的群（跨会话）', 'crossChat', '打开后也只能查群，别人的私聊永远不开放'), histCheck('允许脚本 api.history', 'allowScript', '脚本还要在 permissions 里声明 history:read 才拿得到')),
+                h('div', {
+                    className: 'roost-item',
+                    style: { marginTop: 6, display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' },
+                }, h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } }, '单次上限', h('input', {
+                    className: 'roost-input', type: 'number', min: 1, max: 2000, style: { width: 90 },
+                    value: hist?.maxLimit ?? 500,
+                    disabled: histBusy || !hist,
+                    onChange: (e) => saveHist({ maxLimit: Number(e.target.value) }),
+                }), '条'), h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } }, '保留期', h('input', {
+                    className: 'roost-input', type: 'number', min: 0, max: 3650, style: { width: 90 },
+                    value: hist?.retentionDays ?? 0,
+                    disabled: histBusy || !hist,
+                    onChange: (e) => saveHist({ retentionDays: Number(e.target.value) }),
+                }), '天（0 = 不限）')),
+                h('div', { className: 'roost-note' }, '默认只给「正文 + 发送人 + 时间」，附件只给类型与描述（不含图片字节、不含本地路径）；'
+                    + '上限被夹时返回里带 clampedTo；from 早于保留期回 retention_expired。'),
                 /**
                  * 有目录、但清单不合格的扩展：`list()` 会静默跳过，面板就只剩一句
                  * 「还没有东西」，用户根本不知道自己的扩展怎么了。把原因直接摆出来。

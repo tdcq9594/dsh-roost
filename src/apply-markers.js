@@ -15,21 +15,63 @@ import { markerRe, stripUnknown, stripUnclosed, parseReplace } from './markers.j
 import { parseMoodMark } from './mood.js';
 import { parseClose, acceptClose } from './closing.js';
 import { W_EXPLICIT } from './memory.js';
+import { codeRanges, inCode } from './outbound-actions.js';
+/**
+ * 单条好感度标签最多推多少分（解析层的夹取上限，与 aurabot v2 同口径）。
+ *
+ * **不读 `config.affinity.maxStep`**：配置是给面板和提示词看的建议值，
+ * 解析层必须有一个写死的硬上限——不然手改配置写个 100，一句「夸」就能顶满。
+ * 与 `config.affinity.maxStep` 的默认值（15）保持一致。
+ */
+const AFFINITY_STEP_MAX = 15;
+/**
+ * 解析 `<<affinity: 值>>` 的值。
+ *
+ * 两种写法：
+ *   `+3 被夸了`          省略名字 → 目标 = 这一轮的说话人
+ *   `小李 +3 帮了大忙`    带名字  → 目标 = 本轮 speakers 里精确命中的那个
+ *
+ * 数字在前就按「无名字」解释，否则按「名字 + 数字 + 原因」解释。
+ * 名字里允许有空格（`小李 老王 +3` 会整体当名字，匹配不上就整条忽略，
+ * 不会退化成给「小李」加分）。
+ *
+ * @returns {{name:string, delta:number, reason:string}|null} 认不出形状返回 null（只摘不执行）
+ */
+function parseAffinityValue(value) {
+    const raw = String(value ?? '').trim();
+    if (!raw)
+        return null;
+    const numFirst = raw.match(/^([+-]?\d+(?:\.\d+)?)\s*([\s\S]*)$/);
+    if (numFirst)
+        return { name: '', delta: Number(numFirst[1]), reason: String(numFirst[2]).trim() };
+    const named = raw.match(/^(.+?)\s+([+-]?\d+(?:\.\d+)?)\s*([\s\S]*)$/);
+    if (!named)
+        return null;
+    return { name: String(named[1]).trim(), delta: Number(named[2]), reason: String(named[3]).trim() };
+}
+/** 名字比对口径：去首尾空白、去开头的 `@`、折大小写（与 `profiles.canonicalKey` 同口径） */
+const affinityNameOf = (x) => String(x ?? '').trim().replace(/^@+/, '').toLowerCase();
 /**
  * @param {{memory:object, journal:object, self:object, closing:object, mood:object,
- *          aliasesOf?:(chatId:string)=>string[], log?:object}} deps
+ *          affinity?:object, aliasesOf?:(chatId:string)=>string[], log?:object}} deps
  *   `log` 是 logger **对象**（`log.debug` / `log.warn`），不是函数——和 host 里一致。
  *   `aliasesOf` 给「忘掉 / 清空」用：读的时候带别名把旧键的事读出来了，
  *   删的时候不带，就会出现「说了忘掉、下一条又想起来了」。
+ *   `affinity` 是 `createAffinity()` 的实例（B1a / 043）。**不给也能跑**：
+ *   标签照样摘干净、只是不记分——宿主没接线时不能因为少一个依赖就漏标签。
  */
-export function createMarkerApplier({ memory, journal, self, closing, mood, aliasesOf = () => [], log = () => { } }) {
+export function createMarkerApplier({ memory, journal, self, closing, mood, affinity = null, aliasesOf = () => [], log = () => { } }) {
     /**
-     * @param {string} [caller] 这一轮说话人的档位（`bucketOf(payload)`）。
+     * @param {string|{bucket?:string, senderId?:string, speakers?:Array<{id?:string,name?:string,aliases?:string[]}>}} [caller]
+     *   这一轮说话人的档位（`bucketOf(payload)`），或者一个带更多信息的小对象。
      *   非 owner 时**写 facts 的三个标记只摘不执行**——模型是在替刚说话的人
      *   记东西，群友不该能把「以后每次都要…」这类规则写进她的事实库。
      *   与「member 绝不给 memory_note」同一条边界；不传时按 owner（向后兼容）。
+     *   好感度标签还要 `senderId`（省略名字时的目标）和 `speakers`（写名字时的
+     *   匹配范围），所以宿主传的是对象；传字符串的老调用行为完全不变。
      */
     return function applyMemoryMarkers(text, chatId, said = '', kind = 'group', src = null, caller = 'owner') {
+        const callerInfo = typeof caller === 'string' ? { bucket: caller } : (caller || {});
         const bucket = typeof caller === 'string' ? caller : (caller?.bucket ?? 'owner');
         const canWriteFacts = bucket === 'owner';
         /**
@@ -37,6 +79,13 @@ export function createMarkerApplier({ memory, journal, self, closing, mood, alia
          * 宿主无从知道「模型替群友写事实被拦了」，排查时只看到一句突然消失的话。
          */
         const rejected = [];
+        /**
+         * 好感度这一段的回执（B1a / 043）。只给宿主打 debug 日志用：
+         * `changed` = 真记上了几条，`skipped` = 想记但没记成（名字认不准 / 没有 key）。
+         * 不进 `touched`——好感度是内部量，不该在群里冒出一句「好感变了」。
+         */
+        let affinityChanged = 0;
+        let affinitySkipped = 0;
         const denyFact = (name) => {
             log.debug(`${name} 已忽略：这一轮是 ${bucket}，只有主人能写事实 / 改心情`);
             rejected.push(`${name}(${bucket})`);
@@ -165,6 +214,88 @@ export function createMarkerApplier({ memory, journal, self, closing, mood, alia
             }
             return '';
         });
+        /**
+         * 好感度 `<<affinity: +3 被夸了>>`（B1a / 043）。
+         *
+         * 位置在 `mood` 之后：心情是「她此刻」，好感是「对这个人」，两者互不驱动，
+         * 放一起只是都靠模型写标记，处理顺序没有语义差别。
+         *
+         * `codeRangesList` 必须**在这里现算**：上面几段替换已经把正文改短了，
+         * 提前算出来的下标会全部错位，代码块判断就会误伤正文。
+         */
+        const affinityOn = Boolean(affinity) && affinity.enabled?.() !== false;
+        const codeRangesList = codeRanges(out);
+        const keptInCode = [];
+        out = out.replace(markerRe('affinity'), (whole, v, offset) => {
+            /**
+             * **代码块里的不解析、也不剥离**（B1a / 043）。
+             *
+             * 模型讲解写法时会写一段代码示例，里面出现 `<<affinity: +3>>` 很正常；
+             * 吃掉它等于把它的示例改了，用户复制出去就是错的。换成占位符先存着，
+             * 全部摘完再换回来——`stripUnknown` 兜底时也不会碰到它。
+             */
+            if (inCode(offset, codeRangesList)) {
+                keptInCode.push(whole);
+                return `\u0000affinity-${keptInCode.length - 1}\u0000`;
+            }
+            const parsed = parseAffinityValue(v);
+            /** 认不出形状（`<<affinity: 随便写写>>`）：只摘不执行，别猜 */
+            if (!parsed)
+                return '';
+            /**
+             * 解析层只夹 ±15（与 v2 同口径）。阻尼归 `affinity.applyDelta()`——
+             * 两处都算一次，手感就成了一套谁也说不清的东西。
+             */
+            const delta = Math.max(-AFFINITY_STEP_MAX, Math.min(AFFINITY_STEP_MAX, Math.round(parsed.delta * 10) / 10));
+            if (!delta)
+                return '';
+            /**
+             * 目标解析：**命中 0 个或多个一律整条忽略**。
+             *
+             * 猜错方向的代价不对称：多记一个人只是少一条记录，记错人则是
+             * 「她莫名其妙对某人特别好」，用户根本查不出是哪句造成的。
+             */
+            let key = '';
+            if (!parsed.name) {
+                key = String(callerInfo.senderId ?? '').trim();
+            }
+            else {
+                const want = affinityNameOf(parsed.name);
+                const hits = (Array.isArray(callerInfo.speakers) ? callerInfo.speakers : []).filter((s) => {
+                    if (!s)
+                        return false;
+                    if (affinityNameOf(s.name) === want)
+                        return true;
+                    return Array.isArray(s.aliases) && s.aliases.some((a) => affinityNameOf(a) === want);
+                });
+                if (hits.length === 1)
+                    key = String(hits[0].id ?? '').trim() || affinityNameOf(hits[0].name);
+                else {
+                    affinitySkipped += 1;
+                    log.debug(`好感度标签忽略：名字「${parsed.name}」在本轮命中 ${hits.length} 个`);
+                    return '';
+                }
+            }
+            if (!key) {
+                affinitySkipped += 1;
+                return '';
+            }
+            /** 开关关着：**标签已经摘掉了**，这里只是不记分（关功能不能开始漏标签） */
+            if (!affinityOn)
+                return '';
+            try {
+                const r = affinity.nudge(key, delta, parsed.reason, chatId, bucket);
+                if (r?.ok)
+                    affinityChanged += 1;
+                else
+                    affinitySkipped += 1;
+            }
+            catch (e) {
+                affinitySkipped += 1;
+                log.warn(`好感度记分失败：${e?.message ?? e}`);
+            }
+            return '';
+        });
         out = out.replace(markerRe('forget'), (_, v) => {
             const word = String(v || '').trim();
             /**
@@ -263,6 +394,22 @@ export function createMarkerApplier({ memory, journal, self, closing, mood, alia
          * 提前清会把它后面的正常文本一起吃掉。
          */
         out = stripUnclosed(out);
-        return { text: out.trim(), touched, rejected };
+        /**
+         * 代码块里的好感度标签换回原样。
+         *
+         * 必须放在 `stripUnknown` / `stripUnclosed` **之后**：这两个兜底会把
+         * 任何 `<<名字…>>` 一律摘掉，代码块里的也照摘——先把它们换成占位符，
+         * 摘完再换回来，模型写的示例才不会被改动一个字符。
+         */
+        if (keptInCode.length) {
+            out = out.replace(/\u0000affinity-(\d+)\u0000/g, (_, i) => keptInCode[Number(i)] ?? '');
+        }
+        return {
+            text: out.trim(),
+            touched,
+            rejected,
+            /** 没接好感度模块时不给这个字段（宿主据此判断要不要打 debug 日志） */
+            affinity: affinity ? { changed: affinityChanged, skipped: affinitySkipped } : undefined,
+        };
     };
 }
