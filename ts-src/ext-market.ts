@@ -233,6 +233,22 @@ export const MARKET_SOURCES = ['github', 'gitee', 'custom'];
  */
 export const BACKUP_KEEP_DEFAULT_DAYS = 7;
 
+/**
+ * 包缓存（`<tmpRoot>/.pkg/`）的保留上限。
+ *
+ * 为什么要上限：缓存命中是「确认权限后不再重下整包」的前提，但没人确认就关
+ * 面板的那些包会一直留在盘上；`install()` 开头顺手清一次最省事——**不起定时器**
+ * （`test/timers.test.js` 钉着 host.js 的定时器创建点数量，后台清理也不该凭空
+ * 多一个常驻任务）。
+ *
+ * 天数走 `config.extensions.pkgCacheDays`，读不到 / 不合法就按 7 天。
+ */
+export const PKG_CACHE_DAYS_DEFAULT = 7;
+/** 缓存条数上限：超过就按 `at` 从旧到新删到限额内。 */
+export const PKG_CACHE_MAX_ENTRIES = 20;
+/** 缓存总体积上限（512 MB）：整仓归档动辄几十 MB，20 份也能吃掉不少盘。 */
+export const PKG_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+
 /** 仓库 slug（`owner/repo`）与分支 → 索引地址 */
 export function indexUrlFor({ source = 'github', indexUrl = '', repo = '', branch = 'main' }: any = {}) {
   const src = MARKET_SOURCES.includes(source) ? source : 'github';
@@ -712,6 +728,136 @@ export function createExtMarket({
   const downloadScriptPkg = downloadScript
     ?? ((entry, opts) => defaultDownloadScript(entry, { ...opts, guard: guardNow() }));
   const tmpRoot = join(dir, '.market-tmp');
+  /** 内容寻址的包缓存根：`<tmpRoot>/.pkg/<id>@<sha 前 12 位>/` */
+  const pkgRoot = join(tmpRoot, '.pkg');
+  /**
+   * 一条缓存条目的目录（**不含** `<id>/` 那一层）。
+   *
+   * 条目结构：`<root>/<id>/`（已校验的包树）+ `<root>/pkg.json`（元信息）。
+   *
+   * `pkg.json` 为什么不写进包树里：`hashDir` 的 algo2 只跳过纯文档与运行时
+   * 状态，`.json` 一律计入指纹——元信息进了树，命中时重算的哈希永远对不上，
+   * 缓存等于永久不命中；而且 `registry.install()` 会把整棵树 `cpSync` 到用户
+   * 扩展目录，等于往人家目录里塞一个我们自己的文件。
+   *
+   * `<id>/` 这一层的目录名**必须是 id**：`registry.install()` 拿
+   * `basename(from)` 当 `expectedId` 校验清单，`<id>@<sha12>` 会被判
+   * 「id 与目录名不一致」。所以落位源是 `join(root, id)`，不是 `root`。
+   */
+  const pkgRootOf = (id, sha) => join(pkgRoot, `${id}@${String(sha ?? '').slice(0, 12)}`);
+  const readPkgMeta = (root) => readJson(join(root, 'pkg.json'));
+
+  /**
+   * 缓存命中的**三个条件**（缺一不可）：
+   *
+   *   1. `root/<id>` 目录存在（调用方另外判，见 `installInner`）；
+   *   2. `pkg.json.sha256` 与索引这次声明的哈希逐字节相等；
+   *   3. `pkg.json.repo` / `branch` 与当前源一致。
+   *
+   * 第 3 条防的是「换源或换分支之后同名同哈希」：跨源同内容概率极低，但一旦
+   * 串了，装上去的代码与索引说的就不是一回事，而哈希校验会一路放行（因为内容
+   * 确实是那棵树）。宁可多下一次。
+   */
+  function pkgMetaOk(root, { want, repo, branch }: any = {}) {
+    const meta = readPkgMeta(root);
+    if (!meta || typeof meta !== 'object') return false;
+    if (String(meta.sha256 ?? '') !== String(want ?? '')) return false;
+    if (String(meta.repo ?? '') !== String(repo ?? '')) return false;
+    if (String(meta.branch ?? '') !== String(branch ?? '')) return false;
+    return true;
+  }
+
+  function writePkgMeta(root, meta) {
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(join(root, 'pkg.json'), `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+  }
+
+  /**
+   * 校验一棵包树是否与索引声明相符。algo2 优先、索引只给 algo1 字段时再按
+   * algo1 算一遍 —— 与下载路径同口径（双写过渡期见 `entryHashes` 的注释）。
+   *
+   * 返回 `{ ok, hash, gotNew }`：`hash` 是真正命中的那个值（写进 `.source.json`），
+   * `gotNew` 只用于不一致时的错误文案。
+   */
+  async function verifyTree(p, { want, legacy }: any = {}) {
+    const gotNew = await hashDir(p);
+    if (gotNew === want || (legacy && gotNew === legacy)) return { ok: true, hash: gotNew, gotNew };
+    if (legacy) {
+      const gotOld = await hashDir(p, { algo: 1 });
+      if (gotOld === legacy) return { ok: true, hash: gotOld, gotNew };
+    }
+    return { ok: false, hash: '', gotNew };
+  }
+
+  /** 目录体积（du 式递归，只用内置模块）。读不到按 0 算：清理不该因为一个坏目录失败。 */
+  function dirBytes(p) {
+    let items = [];
+    try { items = fs.readdirSync(p, { withFileTypes: true }); } catch { return 0; }
+    let total = 0;
+    for (const it of items) {
+      const q = join(p, it.name);
+      if (it.isDirectory()) total += dirBytes(q);
+      else if (it.isFile()) {
+        try { total += fs.statSync(q).size; } catch { /* 竞态：刚被删 */ }
+      }
+    }
+    return total;
+  }
+
+  const pkgCacheDays = () => {
+    const raw = Number(marketCfgNow().pkgCacheDays);
+    return Number.isFinite(raw) && raw >= 0 ? raw : PKG_CACHE_DAYS_DEFAULT;
+  };
+
+  /**
+   * 清包缓存：先按天数删过期，再按条数 / 体积从旧到新删到限额内。
+   *
+   * 为什么是「安装时顺手清」而不是定时器：见 `PKG_CACHE_DAYS_DEFAULT` 的注释。
+   * 用户不确认就关面板属于**取消**，面板没有可靠的取消事件，所以缓存会留着，
+   * 由下一次安装回收——这是唯一能兜住「关面板就再没人来清」的做法。
+   *
+   * 只碰 `.pkg/` 下我们自己写的东西：`pkg.json` 读不到 / `at` 不合法一律当过期
+   * 删掉（宁可重下一次，也不留一个来路不明的目录被当成命中）。
+   * `.part` 残留下载只在超过保留期时回收（正常结束 `finally` 就清了）。
+   */
+  function sweepPkg() {
+    let names = [];
+    try { names = fs.readdirSync(pkgRoot); } catch { return { ok: true, removed: 0, kept: 0 }; }
+    const cutoff = now() - pkgCacheDays() * 24 * 3600 * 1000;
+    const keep = [];
+    let removed = 0;
+    for (const name of names) {
+      const root = join(pkgRoot, name);
+      if (name.endsWith('.part')) {
+        let st = null;
+        try { st = fs.statSync(root); } catch { continue; }
+        if (st.mtimeMs < cutoff) { rmrfSync(root); removed += 1; }
+        continue;
+      }
+      if (name.startsWith('.')) continue;
+      const at = Number(readPkgMeta(root)?.at);
+      if (!Number.isFinite(at) || at < cutoff) { rmrfSync(root); removed += 1; continue; }
+      keep.push({ root, at });
+    }
+    keep.sort((a, b) => b.at - a.at);   // 新 → 旧，超限从尾部删
+    let kept = 0;
+    let bytes = 0;
+    for (const e of keep) {
+      const size = dirBytes(e.root);
+      if (kept >= PKG_CACHE_MAX_ENTRIES || bytes + size > PKG_CACHE_MAX_BYTES) {
+        rmrfSync(e.root);
+        removed += 1;
+        continue;
+      }
+      kept += 1;
+      bytes += size;
+    }
+    if (removed) {
+      log.info?.(`[ext-market] 已清理 ${removed} 份包缓存（保留 ${pkgCacheDays()} 天 / ${PKG_CACHE_MAX_ENTRIES} 份 / ${Math.round(PKG_CACHE_MAX_BYTES / 1024 / 1024)} MB）`);
+    }
+    return { ok: true, removed, kept };
+  }
+
   /** `<dataDir>/scripts/<id>/`：脚本落位目录（与扩展目录完全分开） */
   const scriptDirOf = (id) => scriptRootOf(dir, id);
   /** 已装脚本的来源记录；读不到返回 null（= 没装过） */
@@ -966,6 +1112,12 @@ export function createExtMarket({
     }
     running.add(key);
     try {
+      /**
+       * 清一次包缓存（成本只是一次 `readdir`），**只在安装入口做、不起定时器**。
+       * 清理失败绝不能挡住这次安装：缓存是优化，不是前置条件。
+       */
+      try { sweepPkg(); }
+      catch (e) { log.warn?.(`[ext-market] 包缓存清理失败（不影响本次安装）：${e?.message ?? e}`); }
       setPhase('index', '正在准备安装', key);
       /**
        * 先取一次索引，用它判断这个 id 是**扩展**还是**脚本**。
@@ -1126,9 +1278,6 @@ export function createExtMarket({
       };
     }
 
-    setPhase('download', '正在下载扩展包', key);
-    const staging = join(tmpRoot, key);
-    rmrfSync(staging);
     const warnings = [];
     /** 只要摘过受管块，任何出口（含抛错）都必须写回，绝不能把扩展留在离线状态 */
     let needsResume = false;
@@ -1139,35 +1288,101 @@ export function createExtMarket({
       try { syncBlock(); }
       catch (e) { warnings.push(`扩展连接未能自动恢复（${e?.message ?? e}）：请重载 DSH 或手动同步受管块`); }
     };
+    /**
+     * 下载中的残留目录（`<cacheRoot>.part`）。`finally` **只清它** ——
+     * 已校验上位的缓存目录一个字节都不删，这正是本项的全部意义。
+     * 上位成功后置空，避免把刚 rename 过去的目录再删一遍。
+     */
+    let partRoot = '';
     try {
       /**
        * **必须有一个合法 sha256。** 缺了就无法校验内容，等于「索引说什么就装什么」；
        * `build-index.mjs` 对扩展一定会算哈希，所以拒掉不会误伤合法条目。
+       *
+       * 这一步提到下载之前：缓存判据要用它算目录名，缺哈希的条目也不该先落盘。
        */
       const { legacy, current } = entryHashes(entry);
       const want = current || legacy;
       if (!want) throw new Error('索引条目缺 sha256，拒绝安装（无法校验内容）');
-      await downloadPkg(entry, staging, {
-        repo: idx.repo,
-        branch: idx.branch ?? 'main',
-        /** 换源：Gitee 镜像的归档地址与 codeload 不同，但结构一样（单层顶层目录） */
-        source: sourceNow(),
-        /** 按字节回报，进度条不再几十秒一动不动像卡死 */
-        onProgress: (got, total) => setPhase('download',
-          `已下载 ${formatBytes(got)}${total ? ` / ${formatBytes(total)}` : ''}`, key),
-      });
-      setPhase('verify', '正在校验目录哈希', key);
-      /** 先按新算法算；索引只有老字段时再按 algo1 算一遍，兼容旧镜像与 1.4.0 的索引。 */
-      const gotNew = await hashDir(staging);
+      const repoNow = String(idx.repo ?? '');
+      const branchNow = String(idx.branch ?? 'main');
+
+      /**
+       * 内容寻址的包缓存（任务 047）。
+       *
+       * 原来的问题：确认权限要跑两遍完整流程。第一遍下完整个包、校验通过，在
+       * `scopes` 处返回 `needs_scope_confirm`，`finally` 把暂存目录删掉；用户点
+       * 「确认」后面板带 `confirmScopes:true` 再发一次，**整包又下一次**。条目
+       * 不单独给 `tarball` 时下的是整仓归档，慢网用户白等两遍。
+       *
+       * 现在的做法：校验通过的目录按 `<id>@<sha 前 12 位>` 留在 `.pkg/` 里，
+       * 第二遍直接复用。名字带哈希是**内容寻址**——换版本自然落到另一个目录，
+       * 同名替换不会出现「删一半再写」的中间态（`.part` 校验完 `rename` 过去，
+       * 同一分区内是原子的）。
+       *
+       * 命中的三个条件见 `pkgMetaOk`：目录在、`sha256` 相符、`repo`/`branch`
+       * 相符。**命中也要重算一次目录哈希**：`pkg.json` 只证明「上次校验过」，
+       * 磁盘上的内容可能被杀毒 / 手改 / 半截拷贝弄坏，错一个字节就得重下。
+       *
+       * 复用的前提是 `registry.install()` 用 `cpSync` **拷出来**而不是搬走
+       * （`ext-registry.ts` 的 `install()`）。那里改成 rename 就等于把缓存吃掉。
+       */
+      const cacheRoot = pkgRootOf(key, want);
+      /** 落位源必须是「目录名 = id」的那一层（`registry.install` 的 `expectedId`） */
+      const pkgDir = join(cacheRoot, key);
+      partRoot = `${cacheRoot}.part`;
+
       let verifiedHash = '';
-      if (gotNew === current || gotNew === legacy) {
-        verifiedHash = gotNew;
-      } else if (legacy) {
-        const gotOld = await hashDir(staging, { algo: 1 });
-        if (gotOld === legacy) verifiedHash = gotOld;
+      if (fs.existsSync(pkgDir) && pkgMetaOk(cacheRoot, { want, repo: repoNow, branch: branchNow })) {
+        setPhase('verify', '正在校验缓存的扩展包', key);
+        let v;
+        try { v = await verifyTree(pkgDir, { want, legacy }); }
+        catch (e) {
+          /** 读不动（权限 / 文件消失）：当未命中处理，重下比报错好 */
+          v = { ok: false, hash: '', gotNew: '' };
+          log.warn?.(`[ext-market] 包缓存 ${key} 读取失败（${e?.message ?? e}），重新下载`);
+        }
+        if (v.ok) {
+          verifiedHash = v.hash;
+        } else {
+          /**
+           * 缓存内容与 `pkg.json` 不符：**视为未命中**并删掉重下。
+           * 不直接信任 meta —— 它只说明「上次」校验过，不是现在。
+           */
+          log.warn?.(`[ext-market] 包缓存 ${key}@${want.slice(0, 12)} 校验不符，重新下载`);
+          rmrfSync(cacheRoot);
+        }
       }
+
       if (!verifiedHash) {
-        throw new Error(`目录哈希与索引不一致（索引 ${want.slice(0, 12)}…，实际 ${gotNew.slice(0, 12)}…）`);
+        setPhase('download', '正在下载扩展包', key);
+        rmrfSync(partRoot);
+        await downloadPkg(entry, join(partRoot, key), {
+          repo: idx.repo,
+          branch: idx.branch ?? 'main',
+          /** 换源：Gitee 镜像的归档地址与 codeload 不同，但结构一样（单层顶层目录） */
+          source: sourceNow(),
+          /** 按字节回报，进度条不再几十秒一动不动像卡死 */
+          onProgress: (got, total) => setPhase('download',
+            `已下载 ${formatBytes(got)}${total ? ` / ${formatBytes(total)}` : ''}`, key),
+        });
+        setPhase('verify', '正在校验目录哈希', key);
+        const v = await verifyTree(join(partRoot, key), { want, legacy });
+        if (!v.ok) {
+          throw new Error(`目录哈希与索引不一致（索引 ${want.slice(0, 12)}…，实际 ${v.gotNew.slice(0, 12)}…）`);
+        }
+        verifiedHash = v.hash;
+        /**
+         * **先写元信息、再 rename**：rename 过去的那一刻，条目就是「已校验 +
+         * 元信息完整」的——中途断电只会留下 `.part`，下次安装当残留清掉。
+         * 反过来（先 rename 后写 meta）会留下一个没有 meta 的目录，虽然也会
+         * 被判未命中，但白占一次重下。
+         */
+        writePkgMeta(partRoot, { repo: repoNow, branch: branchNow, sha256: want, at: now() });
+        /** 同名旧目录（哈希不符 / meta 坏了）先清掉，rename 才是干净的原子替换 */
+        rmrfSync(cacheRoot);
+        fs.renameSync(partRoot, cacheRoot);
+        partRoot = '';
       }
       /**
        * 分级确认（2026-11-14 全放开配套）。
@@ -1180,7 +1395,7 @@ export function createExtMarket({
        * 前端若传 `confirmTier`，L3 会再要求明确确认到该等级。
        */
       setPhase('scopes', '正在检查权限声明', key);
-      const staged = readJson(join(staging, MANIFEST_FILE));
+      const staged = readJson(join(pkgDir, MANIFEST_FILE));
       const sens = sensitiveScopesOf(staged);
       /** 审核状态只从索引条目取（清单自填不认），和市场卡片算同一个等级 */
       const derived = deriveTier(staged, { verified: entry.verified });
@@ -1231,7 +1446,12 @@ export function createExtMarket({
         verified: entry.verified ?? '',
         installedAt: now(),
       };
-      const r = await installWithBusyRetry(staging, source, key, { takeOver });
+      /**
+       * 落位源直接用缓存目录的 `<id>/` 那层：`registry.install()` 是 `cpSync`
+       * 拷出来，缓存本身不动 —— 所以同一条目可以被「确认」这一步、乃至下一次
+       * 重装反复复用，直到被 `sweepPkg()` 回收。
+       */
+      const r = await installWithBusyRetry(pkgDir, source, key, { takeOver });
       if (!r.ok) {
         if (r.reason === 'ext_busy') return { ok: false, reason: r.reason, message: r.message, warnings };
         throw new Error(r.reason || '落位失败');
@@ -1261,7 +1481,12 @@ export function createExtMarket({
       return { ok: false, reason: 'install_failed', message: `安装失败：${e?.message ?? e}`, warnings };
     } finally {
       resume();                    // 幂等：正常路径已写回就不再动
-      rmrfSync(staging);
+      /**
+       * **只清 `.part`**。以前这里是 `rmrfSync(staging)`，把刚下好的整包删掉，
+       * 于是「等待权限确认」那一次返回后什么都没留下，用户一确认就得再下一次。
+       * 已校验上位的缓存目录刻意保留（上位后 `partRoot` 已置空，这里不会碰它）。
+       */
+      if (partRoot) rmrfSync(partRoot);
     }
   }
 
@@ -1648,5 +1873,12 @@ export function createExtMarket({
     scriptsEnabled: scriptsOn,
     scriptDirOf,
     listScripts,
+    /**
+     * 包缓存（047）。`pkgRootOf(id, sha256)` 给测试与「查缓存占了多少盘」用，
+     * `sweepPkg()` 是 `install()` 开头那一次清理的同一份实现——单独暴露只为
+     * 让它能被直接调用验证（面板暂不接）。
+     */
+    pkgRootOf,
+    sweepPkg,
   };
 }

@@ -4496,6 +4496,19 @@ export function apply(ctx) {
     log: (m) => log.warn(m),
   });
   /**
+   * 好感度衰减（044）：**固定 6 小时一次，不按开关动态建/删**。
+   *
+   * 三条理由：
+   *   · 回调里现读 `decay.enabled`，关着直接 return（纯 no-op：不写盘、不动
+   *     `decayedAt`）——开关改了下一轮就生效，不用重启，也不会出现「开一次
+   *     多一个定时器」；
+   *   · 必须走 `timers.every`：它内部的 `setInterval` 在 `timers.js` 里，
+   *     不进 `host.js` 的裸定时器扫描（在 host 里新写 `setInterval` 会同时
+   *     打红 `timers.test.js` 的两条门禁）；
+   *   · teardown 由 `timers.clearAll()` 统一清，不用再手写清单。
+   */
+  timers.every(() => affinity.decayTick(), 6 * 3600_000, '好感度衰减');
+  /**
    * 群印象档案：按 chatId 存气氛/常聊什么/印象，独立 chat-profiles.json。
    * 和 profiles 一样不进人格隔离（数据本身是"这个群什么样"），默认不注入。
    */
@@ -10057,6 +10070,12 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           if (touched) log.info(`工具发言里的标记已执行：${touched}`);
           if (rejected?.length) log.warn(`工具发言里的标记被拒：${rejected.join('、')}`);
           if (aff?.changed || aff?.skipped) log.debug(`好感度：记了 ${aff.changed} 条，忽略 ${aff.skipped} 条`);
+          /**
+           * 044 观测：两处 `applyMemoryMarkers` 调用点各喂一次。
+           * 面板上「最近 20 轮几轮带标签」全靠它——模型不写标签是这类功能
+           * 最高频的故障，没有这份窗口就只能看到「一直没变」。
+           */
+          affinity.noteTurn({ changed: aff?.changed || 0, skipped: aff?.skipped || 0, text: String(raw ?? '') });
           if (!text) {
             /**
              * 整段都是标记，没有可发的内容。
@@ -10865,7 +10884,18 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                 tools: usableToolNames(registeredToolNames(agent), qqToolRegistry.deniedOf(agent)),
                 connected: roostRef?.connected === true,
                 canWriteFacts: cur?.bucket === 'owner',
+                /**
+                 * 044：好感度功能关着就别教这个标签（记不了分 = 教了做不到）。
+                 * 判据是 `enabled`，**不是 `inject`**——关了注入也该能记分，
+                 * 主人只是不想让她在提示词里看到分数。
+                 */
+                affinityOn: affinity.enabled(),
               }),
+              /**
+               * 044：好感度那一行的**幅度与判定口径**现读配置（面板改完下一轮生效）。
+               * 其余行不吃 `vars`，所以契约里 `MARKER_CONTRACT` 的默认值仍然可用。
+               */
+              vars: { affinity: cfg.affinity },
               legacy: cfg.chat?.marker?.legacyContract === true,
             });
             if (!contractLogged) {
@@ -11754,6 +11784,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       if (rejected?.length) log.warn(`记忆标记被拒：${rejected.join('、')}`);
       /** 好感度只打 debug：它是内部量，用户不需要每轮看到「记了 1 条」 */
       if (aff?.changed || aff?.skipped) log.debug(`好感度：记了 ${aff.changed} 条，忽略 ${aff.skipped} 条`);
+      /** 044 观测：正文这一路同样喂一次（与 `qq_send` 那条路各算一轮） */
+      affinity.noteTurn({ changed: aff?.changed || 0, skipped: aff?.skipped || 0, text: String(rawReply ?? '') });
 
       /** 这一轮模型自己发了几段（用 `qq_send` 的话） */
       const used = sidTurn ? qqTurn.get(sidTurn) : null;
@@ -21970,6 +22002,59 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           return send(res, 500, { ok: false, message: e?.message ?? String(e), ms: Date.now() - started });
         }
       }),
+
+      /**
+       * 好感度面板接口（B1b / 044）。
+       *
+       * 六条，**只给面板**：没有 `/v1` 版本、不进 scope 表、扩展与脚本都调不到。
+       * 理由很简单——「她对每个人的好感」是主人侧的主观判断，不是扩展该读的数据。
+       *
+       * 数据取法照 `/person/forgotten` 的先例：**不塞进 `/memory`**。
+       * 好感度是低频变更的状态（一轮最多动一两个人），跟记忆快照一起重拉
+       * 等于每轮都白读 200 行。
+       */
+      route('/affinity', (req, res) => send(res, 200, {
+        ok: true,
+        /** 列表**不带 events**：200 人 × 100 条太大；因果链走 `/affinity/one` */
+        rows: affinity.list(),
+        /** 观测（最近 20 轮 / 预算拒了几次），与列表同一次请求带走，面板不用再打一次 */
+        diag: affinity.diag(),
+      })),
+
+      route('/affinity/one', (req, res) => {
+        const u = new URL(req.url || '/', 'http://x');
+        const key = String(u.searchParams.get('key') ?? '').trim();
+        if (!key) return send(res, 400, { ok: false, message: '缺 key' });
+        return send(res, 200, { ok: true, row: affinity.detail(key) });
+      }),
+
+      route('/affinity/set', async (req, res) => {
+        const b = await readBody(req);
+        const key = String(b?.key ?? '').trim();
+        if (!key) return send(res, 400, { ok: false, message: '缺 key' });
+        /**
+         * 手改不走阻尼：人写多少就是多少（越界仍由 `save()` 夹到 -100~100）。
+         * 回显的是**夹取后**的值，面板据此刷新，别把用户填的 500 显示回去。
+         */
+        const r = affinity.set(key, b?.score, String(b?.reason ?? '面板手改'));
+        return send(res, r?.ok ? 200 : 400, { ok: Boolean(r?.ok), to: r?.to, label: r?.label });
+      }),
+
+      route('/affinity/clear', async (req, res) => {
+        const b = await readBody(req);
+        /** 不带 key = 清全部（面板侧已有二次确认，这里不再拦） */
+        const r = affinity.clear(String(b?.key ?? '').trim());
+        return send(res, 200, { ok: true, removed: r?.removed ?? 0 });
+      }),
+
+      route('/affinity/decay', async (req, res) => {
+        const b = await readBody(req);
+        /** `force` 是「立即衰减」那个按钮：忽略「今天已经跑过」，按 `lastAt` 重算一次 */
+        const r = affinity.decayTick({ force: b?.force === true });
+        return send(res, 200, { ok: true, changed: r?.changed ?? 0, mode: r?.mode ?? '' });
+      }),
+
+      route('/affinity/diag', (req, res) => send(res, 200, { ok: true, ...affinity.diag() })),
     ];
 
     return () => {

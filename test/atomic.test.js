@@ -194,3 +194,27 @@ test('原子写：多进程同时写同一文件，落盘的永远是某一次�
   assert.match(got, /^p[1-4]#\d+#x{262144}$/, '落盘内容不是一次完整写入（被截断或拼接了）');
   assert.deepEqual(readdirSync(dir), ['race.json'], '并发写完也不许留 tmp');
 });
+
+test('原子写：Windows 上不调 chmodSync（那边 chmod 只是切只读位，纯空转）',
+  { skip: process.platform !== 'win32' }, async () => {
+    /**
+     * 2026-12 实测：win32 上一次 `chmodSync` 0.66 ms，比小文件整体写入
+     * （0.86 ms）还贵；原子写是热路径（`usage.record()` 每轮一次），白付没有意义。
+     * `mode` 在 Windows 上本来就生效不了，跳过不改变任何可观察行为——
+     * 唯一的风险是有人日后在 Windows 上依赖 chmod 切只读位，那也不该走原子写这条路。
+     */
+    const fs = await import('node:fs');
+    const dir = tmpDir();
+    const f = join(dir, 'mode.json');
+    writeFileSync(f, '{}');
+    const orig = fs.default.chmodSync;
+    let calls = 0;
+    fs.default.chmodSync = (...a) => { calls += 1; return orig.apply(fs.default, a); };
+    try {
+      writeFileAtomic(f, '{"a":1}', { mode: 0o600 });
+    } finally {
+      fs.default.chmodSync = orig;
+    }
+    assert.equal(calls, 0, 'win32 上不该再调 chmodSync');
+    assert.equal(readFileSync(f, 'utf8'), '{"a":1}', '跳过 chmod 不影响落盘内容');
+  });

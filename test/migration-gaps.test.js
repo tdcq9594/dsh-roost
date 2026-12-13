@@ -1,7 +1,7 @@
 // 账号迁移缺口（审计 §3 的 P1/P2/P3）+ 4.5 流水层 + 深链。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -125,16 +125,25 @@ test('4.5 流水层：用量按人格分桶，原 total/chats 结构不变', asy
   const u = createUsage({ file: join(dir, 'usage.json'), log: () => {} });
   const at = Date.UTC(2026, 10, 13, 4);
   u.record({ chatId: 'CHAT_A', at, model: 'm', personaId: 'lazycat', usage: { uncached: 100, output: 50 } });
-  const raw = JSON.parse(readFileSync(join(dir, 'usage.json'), 'utf8'));
-  const day = Object.values(raw.days)[0];
+  /**
+   * 048：账本已按天拆文件，`days[天]` 就是 `<data>/usage/days/<天>.json` 的全部内容。
+   * 这条盯的东西没变（total / chats / personas 三层结构照旧、不传 personaId 不产生空桶），
+   * 只是读取位置从整本 `usage.json` 换成当日文件。
+   */
+  const dayFileOf = () => {
+    const daysDir = join(dir, 'usage', 'days');
+    const name = readdirSync(daysDir).filter((n) => /^\d{4}-\d{2}-\d{2}\.json$/.test(n));
+    assert.equal(name.length, 1, '当天只有一份日文件');
+    return JSON.parse(readFileSync(join(daysDir, name[0]), 'utf8'));
+  };
+  const day = dayFileOf();
   assert.ok(day.total.uncached >= 100, 'total 照旧');
   assert.ok(day.chats.CHAT_A, 'chats 照旧按逻辑 chatId');
   assert.ok(day.personas?.lazycat, '人格桶要存在');
   assert.equal(day.personas.lazycat.uncached, 100);
   /** 不传 personaId 时不产生空桶 */
   u.record({ chatId: 'CHAT_B', at, model: 'm', usage: { uncached: 10 } });
-  const raw2 = JSON.parse(readFileSync(join(dir, 'usage.json'), 'utf8'));
-  const day2 = Object.values(raw2.days)[0];
+  const day2 = dayFileOf();
   assert.deepEqual(Object.keys(day2.personas), ['lazycat']);
 });
 

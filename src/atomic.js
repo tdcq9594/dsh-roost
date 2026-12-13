@@ -66,8 +66,14 @@ export function writeFileAtomic(file, data, { mode, mkdir = true } = {}) {
         /**
          * Windows 会忽略 `mode`，POSIX 上 `writeFileSync` 又受 umask 影响，
          * 所以显式再 chmod 一次；失败不算错误（FAT / 网络盘不支持）。
+         *
+         * **Windows 上直接跳过**（2026-12 实测）：那边 `chmod` 只能切只读位，
+         * 对 `0600` 这类权限位是纯粹的空操作，却仍要走一次系统调用——本机实测
+         * 0.66 ms/次，比整次小文件写（0.86 ms）还贵。原子写是热路径
+         * （`usage.record()` 每轮一次、记忆落盘也在上面），白付这笔钱没有意义。
+         * 需要保权限的调用点全在 POSIX（`secrets/`、`api-clients.json` 的 0600）。
          */
-        if (useMode) {
+        if (useMode && process.platform !== 'win32') {
             try {
                 fs.chmodSync(tmp, useMode);
             }
