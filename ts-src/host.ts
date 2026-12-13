@@ -13886,6 +13886,31 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         return send(res, 200, { ok: true, ...usage.summary({ days, pricing: cfg.usage?.pricing }) });
       }),
 
+      /**
+       * 发送前审核的观测出口（B2a 数据层，052 面板直接消费）。
+       *
+       * 两条都在 `route()` 里注册 → 自动过 `fence()` 那道令牌栅栏，
+       * 与其余面板接口同一套鉴权，不新造。
+       *
+       * 第一条只读：不写盘、不改状态，`limit` 默认 50、夹在 1–200。
+       */
+      route('/review/log', (req, res) => {
+        const u = new URL(req.url ?? '/', 'http://x');
+        return send(res, 200, reviewRoutes.list({ limit: u.searchParams.get('limit') }));
+      }),
+
+      /**
+       * 一键放行：**把被拦下的原文真发出去**。
+       *
+       * 只认 `blocked` 的记录，且幂等（`released` 过的再点返回 `ok:false`）——
+       * 否则同一条会被群发两遍。
+       */
+      route('/review/release', async (req, res) => {
+        const body = await bodyOf(req);
+        const r = await reviewRoutes.release({ id: body?.id });
+        return send(res, r.status || 200, r);
+      }),
+
       /** A3：面板「听语音」卡的只读数据来源；不落盘、不进记忆 */
       route('/asr/recent', (req, res) =>
         send(res, 200, { ok: true, items: asrRecent.list() })),
