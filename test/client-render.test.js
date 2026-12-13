@@ -4165,7 +4165,21 @@ test('设置页：配置全文收进弹窗，页面上不再铺 textarea', () =>
     if (typeof n.type === 'string') tags.push(n.type)
     walk(n.props?.children)
   })(tree)
-  assert.equal(tags.filter((t) => t === 'textarea').length, 0, '页面上不该再有 textarea')
+  /**
+   * 044：设置页 05 高级配置里新增了两个**与整份 JSON 无关**的多行编辑框
+   * （好感度的「自定义判定」与「档位表」——档位是整份编辑 + 保存前校验，
+   * 单行 input 放不下 9 个 `{min,max,name}`）。所以这里不再断言「页面上
+   * 一共有 0 个 textarea」，改成断言原来那条：**没有一个 textarea 装着整份配置**。
+   */
+  const whole = JSON.stringify({ enabled: true, tts: {}, memory: {} }, null, 2)
+  const offenders = []
+  ;(function walkTa(n) {
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) return n.forEach(walkTa)
+    if (n.type === 'textarea' && String(n.props?.value ?? '').includes('"tts"')) offenders.push(n.props?.value)
+    walkTa(n.props?.children)
+  })(tree)
+  assert.deepEqual(offenders, [], `整份配置 JSON 不该再铺在页面上（len=${whole.length}）`)
 
   const txt = textOf(tree)
   assert.ok(txt.includes('编辑配置全文'), '要有打开弹窗的入口')

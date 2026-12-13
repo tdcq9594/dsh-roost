@@ -7814,6 +7814,42 @@ window.__ModuleLoader__.load({
                 catch { /* 读不到就空着，别把整页带崩 */ }
             };
             useEffect(() => { loadForgetState(); }, []);
+            /**
+             * 好感度（044）：**与 `/memory` 分开取**，照 `/person/forgotten` 的先例。
+             *
+             * 好感度是低频变更的状态（一轮最多动一两个人），跟着记忆快照重拉等于
+             * 每轮白读 200 行；而且列表故意不带 `events`，点开某个人才去拿因果链。
+             */
+            const [aff, setAff] = useState(null);
+            const [affPick, setAffPick] = useState(null);
+            const [affBusy, setAffBusy] = useState('');
+            /** 手改分数的草稿：按 key 存，切人就清（免得 A 的数字串到 B） */
+            const [affDraft, setAffDraft] = useState(null);
+            const loadAffinity = async () => {
+                try {
+                    const r = await get('/affinity');
+                    if (r?.ok)
+                        setAff(r);
+                }
+                catch { /* 读不到就空着：这一节整块降级，不拖垮人物页 */ }
+            };
+            useEffect(() => { loadAffinity(); }, []);
+            const openAff = async (key) => {
+                setAffPick(null);
+                setAffDraft(null);
+                setAffBusy('one');
+                try {
+                    const r = await get('/affinity/one?key=' + encodeURIComponent(key));
+                    setAffPick(r?.ok === false ? { err: r.message || '读不到详情' } : (r?.row || null));
+                    setAffDraft(String(r?.row?.score ?? ''));
+                }
+                catch (e) {
+                    setAffPick({ err: e.message });
+                }
+                finally {
+                    setAffBusy('');
+                }
+            };
             const saveChatProfile = async (chatId) => {
                 if (!chatEditForm)
                     return;
@@ -7967,6 +8003,22 @@ window.__ModuleLoader__.load({
                 return wallState === 'idle' ? d > 30 : d <= Number(wallState);
             });
             /**
+             * 好感度列（044）：按 openid 归户，与人物墙同一个键。
+             *
+             * 只放**分数 + 等级 + 趋势 + 最近原因**：因果链（哪天因为什么从几分到几分）
+             * 是点开某个人才需要的信息，铺在列表里 200 行读不下去。
+             */
+            const affRows = aff?.rows || [];
+            const affMap = (() => {
+                const m = new Map();
+                for (const r of affRows)
+                    m.set(String(r.key || ''), r);
+                return m;
+            })();
+            const affOf = (p) => affMap.get(String(p?.key || p?.name || '')) || null;
+            /** 趋势只用一个箭头：+0（含推不动、手改）一律当持平，不画第二条曲线 */
+            const trendOf = (row) => (Number(row?.lastDelta) > 0 ? '↑' : Number(row?.lastDelta) < 0 ? '↓' : '→');
+            /**
              * 备注（notes）：主人手写的一段话，**只在这个面板里看得见，不进提示词**。
              *
              * 草稿单独放一个 state、失焦才写盘：边打字边发请求会打断中文输入法，
@@ -8069,7 +8121,15 @@ window.__ModuleLoader__.load({
                     style: { cursor: 'pointer', flexDirection: 'column', alignItems: 'stretch', gap: 2,
                         borderColor: picked && picked.name === p.name ? 'var(--accent)' : undefined },
                     onClick: () => openPerson(p),
-                }, h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8 } }, h('b', null, p.name || p.key || '(未命名)'), h('span', { className: 'd' }, stateWordOf(p.at))), h('span', { className: 't', style: { fontSize: 12 } }, p.impression || p.tips || '还没有印象'))))
+                }, h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8 } }, h('b', null, p.name || p.key || '(未命名)'), h('span', { className: 'd' }, stateWordOf(p.at))), h('span', { className: 't', style: { fontSize: 12 } }, p.impression || p.tips || '还没有印象'), 
+                /**
+                 * 好感列（044）：没记过分的人不编一行「好感 60」——
+                 * 那会让人以为「她被这个人打动了」，实际只是初始值。
+                 */
+                affOf(p)
+                    ? h('span', { className: 'd', style: { fontSize: 11.5 } }, `好感 ${affOf(p).score}（${affOf(p).label}）${trendOf(affOf(p))}`
+                        + (affOf(p).lastReason ? ` · ${affOf(p).lastReason}` : ''))
+                    : null)))
                 : h('div', { className: 'roost-empty' }, profiles.length ? '没有符合条件的人' : '还没写过人物档案。'), h('div', { className: 'roost-note', style: { marginTop: 8 } }, '档案是跨群按 openid 归户的，没有群维度；搜索匹配名字 / 称呼 / 备注，标签筛选可多选（命中任一即算），'
                 + '标签池只来自档案里手填过的那些，不造假维度。'), 
             /**
@@ -8254,6 +8314,129 @@ window.__ModuleLoader__.load({
                     reload();
                 },
             })), 
+            /**
+             * 好感度（044）：放在 03/04/05 之后、遗忘之前，但**不编号**——
+             * 人物页 01–06 的编号被 `client-render.test.js` 钉死，插一节会把它改红；
+             * 群印象那张总览卡也是同一个理由走无编号（见上一条注释）。
+             */
+            h(Sec, {
+                title: `好感度（${affRows.length} 人）`,
+                right: h('button', {
+                    type: 'button', className: 'roost-btn', disabled: affBusy === 'decay',
+                    onClick: async () => {
+                        setAffBusy('decay');
+                        try {
+                            const r = await post('/affinity/decay', { force: true });
+                            toast(r?.ok === false ? (r.message || '没跑成') : `衰减完成：动了 ${r?.changed ?? 0} 人`, r?.ok === false ? 'err' : 'ok');
+                            await loadAffinity();
+                        }
+                        finally {
+                            setAffBusy('');
+                        }
+                    },
+                }, affBusy === 'decay' ? '衰减中…' : '立即衰减'),
+            }, h('div', { className: 'roost-note', style: { marginTop: 0 } }, '她是**分别**记得每个人的：模型写 `<<affinity: +2 原因>>` 才动分，下一轮把分数注进提示词。'
+                + '分数只是内部量，模型读的是「等级」。'), 
+            /**
+             * 观测（044 §3.7）：治「模型不写标签」。没有这一句，
+             * 「一直没变」到底是模型没写、还是写了没认出来，谁也说不清。
+             */
+            aff?.diag
+                ? h('div', { className: 'roost-note', style: { margin: 0 } }, `最近 ${aff.diag.turns ?? 0} 轮：${aff.diag.withTag ?? 0} 轮带标签 / ${aff.diag.noTag ?? 0} 轮没有`
+                    + (aff.diag.budgetRejected ? ` · 预算拒了 ${aff.diag.budgetRejected} 次` : '')
+                    + (aff.diag.lastRaw ? ` · 最近一次没认出来：「${aff.diag.lastRaw}」` : ''), h('button', {
+                    type: 'button', className: 'roost-btn', style: { marginLeft: 8 },
+                    onClick: async () => {
+                        /** 观测是**进程内**的计数，跟列表不是同一份数据，所以单独刷 */
+                        try {
+                            const d = await get('/affinity/diag');
+                            if (d?.ok)
+                                setAff({ ...(aff || {}), diag: d });
+                        }
+                        catch { /* 刷不动就保留上一次的读数 */ }
+                    },
+                }, '刷新观测'))
+                : null, affRows.length
+                ? h('div', { className: 'roost-list', style: { marginTop: 8 } }, h('div', { className: 'roost-item', style: { fontSize: 11.5, opacity: 0.75 } }, h('span', { className: 't' }, '人'), h('span', { className: 'd' }, '分数 / 等级'), h('span', { className: 'd' }, '最近原因')), affRows.map((r) => h('div', {
+                    key: r.key, className: 'roost-item',
+                    style: { alignItems: 'center', justifyContent: 'space-between' },
+                }, h('span', { className: 't', style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, r.key), h('span', { className: 'd' }, `${r.score} · ${r.label}${trendOf(r)}`), h('span', { className: 'd', style: { flex: '1 1 auto', textAlign: 'right' } }, r.lastReason || '（没写原因）'), h('button', {
+                    type: 'button', className: 'roost-btn', style: { marginLeft: 6 },
+                    disabled: affBusy === 'one',
+                    onClick: () => openAff(r.key),
+                }, '详情'))))
+                : h('div', { className: 'roost-empty', style: { marginTop: 8 } }, '还没有好感记录。模型在回复里写 `<<affinity: +2 被夸了>>` 才会记分。'), 
+            /**
+             * 因果链 + 手改 + 清零（点「详情」才展开）。
+             * 因果链是「哪天 · 从几分到几分（变了多少）· 为什么 · 在哪个会话」——
+             * 这是「她为什么对这个人这样」唯一的证据链。
+             */
+            affPick
+                ? affPick.err
+                    ? h('div', { className: 'roost-empty', style: { color: 'var(--bad)' } }, affPick.err)
+                    : h('div', { style: { marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--line-soft)' } }, h('div', { className: 'roost-diag-h' }, `因果链：${affPick.key}（${affPick.score} · ${affPick.label}，共 ${affPick.hits || 0} 次）`), (affPick.events || []).length
+                        ? h('div', { style: { display: 'grid', gap: 3 } }, affPick.events.slice(-30).reverse().map((e, i) => h('div', {
+                            key: i, className: 'roost-note', style: { margin: 0, fontSize: 12 },
+                        }, `${shortTime(e.at)} · ${e.from}→${e.to}（${e.delta > 0 ? '+' : ''}${e.delta}）`
+                            + ` · ${e.reason || '没写原因'}${e.chatId ? ` · 会话 ${e.chatId}` : ''}`)))
+                        : h('div', { className: 'roost-empty' }, '还没有变动记录。'), h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' } }, h('span', { style: { fontSize: 12 } }, '手改分数'), h('input', {
+                        className: 'roost-input', type: 'number', min: -100, max: 100,
+                        style: { width: 90 }, value: affDraft ?? '',
+                        onChange: (e) => setAffDraft(e.target.value),
+                    }), h('button', {
+                        type: 'button', className: 'roost-btn roost-primary', disabled: affBusy === 'set',
+                        onClick: async () => {
+                            setAffBusy('set');
+                            try {
+                                const r = await post('/affinity/set', {
+                                    key: affPick.key, score: Number(affDraft), reason: '面板手改',
+                                });
+                                /** 回显的是**夹取后**的值（填 500 → 100），别把 500 显示回去 */
+                                toast(r?.ok === false ? (r.message || '没改上') : `已改成 ${r?.to}（${r?.label}）`, r?.ok === false ? 'err' : 'ok');
+                                await loadAffinity();
+                                await openAff(affPick.key);
+                            }
+                            finally {
+                                setAffBusy('');
+                            }
+                        },
+                    }, '保存'), h('button', {
+                        type: 'button', className: 'roost-btn', style: { color: 'var(--bad)' },
+                        disabled: affBusy === 'clear',
+                        onClick: async () => {
+                            setAffBusy('clear');
+                            try {
+                                const r = await post('/affinity/clear', { key: affPick.key });
+                                toast(r?.ok === false ? '没清掉' : `已清零 ${affPick.key}`, r?.ok === false ? 'err' : 'ok');
+                                setAffPick(null);
+                                setAffDraft(null);
+                                await loadAffinity();
+                            }
+                            finally {
+                                setAffBusy('');
+                            }
+                        },
+                    }, '清零此人')))
+                : null, 
+            /** 清空全部：二次确认（不可恢复，而且一次动 200 人） */
+            affRows.length
+                ? h('div', { style: { marginTop: 8 } }, h(ConfirmLink, {
+                    label: '清空全部好感度', confirmLabel: '确认清空全部', disabled: affBusy === 'clearall',
+                    onConfirm: async () => {
+                        setAffBusy('clearall');
+                        try {
+                            const r = await post('/affinity/clear', {});
+                            toast(r?.ok === false ? '没清掉' : '已清空', r?.ok === false ? 'err' : 'ok');
+                            setAffPick(null);
+                            setAffDraft(null);
+                            await loadAffinity();
+                        }
+                        finally {
+                            setAffBusy('');
+                        }
+                    },
+                }))
+                : null), 
             /** 阶段6：群印象用无编号总览卡（人物页 01–05 编号被测试钉死，不插节） */
             h(Sec, { title: `群印象（${chatProfiles.length}）` }, h('div', { className: 'roost-note', style: { marginTop: 0 } }, '她对每个群的印象：气氛、常聊什么、整体印象。默认不进提示词，只是面板里可查可改的资料。'), chatProfiles.length
                 ? h('div', { style: { display: 'grid', gap: 8 } }, chatProfiles.map((c) => h('div', { key: c.chatId, className: 'roost-item' }, h('div', { style: { flex: '1 1 auto', minWidth: 0 } }, h('b', null, c.name || c.chatId), h('div', { className: 'roost-note', style: { margin: 0 } }, (c.vibe ? `气氛：${c.vibe}` : '（还没写下气氛）')
@@ -16030,7 +16213,7 @@ window.__ModuleLoader__.load({
             ['backup', '备份', 'schedule：每天到点自动导 zip（hour 时刻、keep 留几份）；remote：先 AES-GCM 加密再推 Gitee 私有仓（推前硬校验 private）或 WebDAV，passphrase 没配拒推不推明文；maxBytes 是推送体积上限（备份页 05 有控件）'],
             ['events', '经历', 'enabled：记不记她主动做过的事（找过人、发过文件）。24 小时自动过期，只给主人私聊当素材；关着也能在「记忆」页查看和清空已有的'],
             ['profiles', '人物档案', 'enabled：要不要把对熟人的印象攒成一小段，聊天时带上。每天凌晨巩固时提炼、跨群共用，同一天里提示词不变；关着也能在「记忆」页查看和清空已有的'],
-            ['affinity', '好感度', 'enabled：要不要记「她对每个人的好感度」（模型写 <<affinity: +3 原因>> 才动，独立 affinity.json，覆盖 200 人、超了按最久没互动淘汰）。inject：当前说话人那一轮提示词里带一行「好感 62（友善）」。initial/ownerInitial 是普通人/主人首次的起始分，min/max 是区间（越界在落盘前截断），upMin~downMax 是给模型的建议幅度，maxStep 是单条标签上限（解析层另有写死 ±15 的硬上限）。decay 是衰减，**044 才实现**，现在打开也不生效'],
+            ['affinity', '好感度', 'enabled：要不要记「她对每个人的好感度」（模型写 <<affinity: +3 原因>> 才动，独立 affinity.json，覆盖 200 人、超了按最久没互动淘汰）。inject：当前说话人那一轮提示词里带一行「好感 62（友善）」，关掉也照样记分。mode：判定口径（galgame 偏包容 / realistic 有边界 / custom 用 customPrompt 原文，空则回退 galgame）。decay：太久没互动慢慢掉分（mode linear 统一 / tiers 用 rules 分层；idleDays 多少天开始、step 每天掉多少、floor 掉到哪停住；只按整日走，重启不双扣，也不改 lastAt）。budget：全库总分上限，到顶后正向拒、负向照常（maxTotal 至少有「人数×10」的下限）。levels：九档可改，非法整份回退内置。initial/ownerInitial 是普通人/主人首次的起始分，min/max 是区间（越界在落盘前截断），upMin~downMax 是给模型的建议幅度，maxStep 是单条标签上限（解析层另有写死 ±15 的硬上限）。面板在「人物」页；衰减与档位的细项在设置页 05 高级配置'],
             ['compact', '上下文压缩', '自动换会话（默认关，日常交给引擎摘要）、开场带几条原话'],
             ['awake', '主动说话', '清醒时段、机会分门槛、群白名单（开着时 speakUp.prompt 会当额外要求一起给）'],
             ['wakeup', '互动召回', 'enabled 默认关。官方口径：用户主动说过话之后 30 天内，当天 / 1–3 天 / 3–7 天 / 7–30 天四个窗口各 1 条（共 4 条），超 30 天没额度；idleHours 是「多久没说话才召回」的额外门槛，默认 72 小时所以实际只命中后两档。和 speakUp 是两本账'],
@@ -19219,6 +19402,13 @@ window.__ModuleLoader__.load({
             /** 点段名时弹窗还没开：先记下要看哪段，等 textarea 挂上再定位 */
             const pendingJump = useRef('');
             /**
+             * 好感度档位（044）：**整份编辑 + 保存前校验**，不做逐档即时写盘。
+             *
+             * 为什么整份：档位是一个整体（首尾相接、无重叠），单改一档必然短暂非法，
+             * 逐档写盘等于把「非法状态」落在盘上；整份提交才能一次校验一次落。
+             */
+            const [levelsDraft, setLevelsDraft] = useState(null);
+            /**
              * 外部配置变了（比如上面刚保存了工作区）：没动过草稿就跟上，动过就保留。
              * 只在 !dirty 时同步，所以不会和 dirty 打转。
              */
@@ -19378,6 +19568,74 @@ window.__ModuleLoader__.load({
                     });
                 },
             }), suffix || '');
+            /**
+             * 好感度那组控件（044）。放进「高级配置」：改一次就长期不动的判断，
+             * 与错峰 / 扩展市场同一个使用频率。
+             */
+            const aff = config?.affinity || {};
+            /** 整段替换着存（`pruneTo` 会按 DEFAULTS 裁键，整段更直观也好回读） */
+            const saveAff = (patch) => saveCfg({ affinity: { ...aff, ...patch } });
+            /** 两级数值（`decay.idleDays` 这种）：`advNum` 只认一层 */
+            const advNest = (section, key, label, min, max, suffix) => h('label', {
+                style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 },
+            }, label, h('input', {
+                className: 'roost-input', type: 'number', min, max, style: { width: 70 },
+                value: aff?.[section]?.[key] ?? '',
+                onChange: (e) => {
+                    const n = Number(e.target.value);
+                    if (!Number.isFinite(n))
+                        return toast(label + '要填数字');
+                    saveAff({
+                        [section]: { ...(aff?.[section] || {}), [key]: Math.min(max, Math.max(min, n)) },
+                    });
+                },
+            }), suffix || '');
+            /**
+             * 档位草稿的校验：与 `affinity.validateLevels()` **同一条规则**。
+             *
+             * 前端必须自己判一次——保存前就拦下来，比等后端拒绝、再让用户猜
+             * 「哪一档重叠了」好得多（后端那份注释里写了具体哪一档）。
+             */
+            const checkLevels = (txt) => {
+                let rows;
+                try {
+                    rows = JSON.parse(txt);
+                }
+                catch (e) {
+                    return { ok: false, issue: '不是合法 JSON：' + e.message };
+                }
+                if (!Array.isArray(rows))
+                    return { ok: false, issue: '要是一个数组' };
+                if (rows.length < 3)
+                    return { ok: false, issue: `只有 ${rows.length} 档，至少要 3 档` };
+                const list = [];
+                for (const r of rows) {
+                    const min = Number(r?.min);
+                    const max = Number(r?.max);
+                    const name = String(r?.name ?? '').trim();
+                    if (!Number.isFinite(min) || !Number.isFinite(max))
+                        return { ok: false, issue: '有一档的 min/max 不是数字' };
+                    if (!name)
+                        return { ok: false, issue: '有一档没有名字' };
+                    if (!(min < max))
+                        return { ok: false, issue: `「${name}」的区间写反了` };
+                    list.push({ min, max, name });
+                }
+                list.sort((a, b) => a.min - b.min);
+                if (list[0].min !== -100)
+                    return { ok: false, issue: '最低档要从 -100 起' };
+                if (list[list.length - 1].max !== 100)
+                    return { ok: false, issue: '最高档要止于 100' };
+                for (let i = 1; i < list.length; i++) {
+                    if (list[i].min !== list[i - 1].max) {
+                        return {
+                            ok: false,
+                            issue: `「${list[i - 1].name}」与「${list[i].name}」${list[i].min < list[i - 1].max ? '重叠' : '留了空档'}`,
+                        };
+                    }
+                }
+                return { ok: true, levels: list };
+            };
             return h('div', null, 
             /**
              * 配置全文弹窗（2026-11-26 从页面正文搬进来）。
@@ -19470,7 +19728,59 @@ window.__ModuleLoader__.load({
                 onChange: (e) => saveCfg({
                     extensions: { ...(config?.extensions || {}), indexUrl: e.target.value },
                 }),
-            })), advNum('extensions', 'backupKeepDays', '覆盖备份保留', 0, 365, '天')), h('div', { className: 'roost-muted', style: { fontSize: 11, marginTop: 6 } }, '国内访问 GitHub 源常被重置可切 Gitee；0 天 = 永久保留备份。'))));
+            })), advNum('extensions', 'backupKeepDays', '覆盖备份保留', 0, 365, '天')), h('div', { className: 'roost-muted', style: { fontSize: 11, marginTop: 6 } }, '国内访问 GitHub 源常被重置可切 Gitee；0 天 = 永久保留备份。')), 
+            /**
+             * 好感度（044）：六组控件——inject / 判定口径 / 自定义 / 衰减 / 预算 / 档位。
+             *
+             * 每改一项都**整段替换**着存（`saveAff`）：分段存会让「面板改 A、文件里 B 丢了」
+             * 这种事有一半概率发生。档位是例外——它必须整份编辑后一次校验（见 `checkLevels`）。
+             */
+            h('div', { className: 'roost-at-block' }, h('div', { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 5 } }, '好感度'), h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' } }, h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } }, h('input', {
+                type: 'checkbox', checked: aff?.inject !== false, disabled: !saveCfg,
+                onChange: (e) => saveAff({ inject: Boolean(e.target.checked) }),
+            }), '提示词里带一行「好感 62（友善）」（关掉也照样记分）'), h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } }, '判定口径', h(Dropdown, {
+                className: 'roost-input', style: { width: 150 },
+                value: aff?.mode ?? 'galgame',
+                onChange: (e) => saveAff({ mode: e.target.value }),
+            }, h('option', { value: 'galgame' }, 'galgame（偏包容）'), h('option', { value: 'realistic' }, 'realistic（有边界）'), h('option', { value: 'custom' }, 'custom（自己写）')))), h('label', { style: { display: 'block', marginTop: 6, fontSize: 12 } }, '自定义判定（仅 custom 生效；单段，最多 800 字；空则回退 galgame）', h('textarea', {
+                className: 'roost-input', rows: 2,
+                style: { display: 'block', width: '100%', marginTop: 2, resize: 'vertical', fontSize: 12 },
+                placeholder: '例：只认事实，不认撒娇；越界一次扣到底',
+                value: aff?.customPrompt ?? '',
+                onBlur: (e) => {
+                    const v = String(e.target.value ?? '').trim();
+                    if (v !== String(aff?.customPrompt ?? ''))
+                        saveAff({ customPrompt: v });
+                },
+            })), h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 } }, h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } }, h('input', {
+                type: 'checkbox', checked: aff?.decay?.enabled === true,
+                onChange: (e) => saveAff({ decay: { ...(aff?.decay || {}), enabled: Boolean(e.target.checked) } }),
+            }), '衰减（太久没互动慢慢掉分）'), h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } }, '口径', h(Dropdown, {
+                className: 'roost-input', style: { width: 130 },
+                value: aff?.decay?.mode === 'tiers' ? 'tiers' : 'linear',
+                onChange: (e) => saveAff({ decay: { ...(aff?.decay || {}), mode: e.target.value } }),
+            }, h('option', { value: 'linear' }, 'linear（统一）'), h('option', { value: 'tiers' }, 'tiers（分层）'))), advNest('decay', 'idleDays', '多少天没互动开始掉', 1, 3650, '天'), advNest('decay', 'step', '每天掉', 1, 20, '分'), advNest('decay', 'floor', '掉到', -100, 100, '停住')), h('div', { className: 'roost-muted', style: { fontSize: 11, marginTop: 4 } }, 'tiers 的规则（每档各自的 idleDays / step / floor）在「编辑配置全文」里改；'
+                + '「立即衰减」在人物页。'), h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 } }, h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } }, h('input', {
+                type: 'checkbox', checked: aff?.budget?.enabled === true,
+                onChange: (e) => saveAff({ budget: { ...(aff?.budget || {}), enabled: Boolean(e.target.checked) } }),
+            }), '总预算（全库分数到顶后不再加，扣分照常）'), advNest('budget', 'maxTotal', '上限合计', 10, 1_000_000, '分')), h('label', { style: { display: 'block', marginTop: 8, fontSize: 12 } }, '档位（JSON，整份编辑；保存前校验：含 -100 与 100、首尾相接、至少 3 档）', h('textarea', {
+                className: 'roost-input', rows: 5,
+                style: { display: 'block', width: '100%', marginTop: 2, resize: 'vertical', fontSize: 11.5, fontFamily: 'ui-monospace,Menlo,Consolas,monospace' },
+                value: levelsDraft ?? JSON.stringify(aff?.levels?.length ? aff.levels : [{ min: -100, max: 0, name: '疏远' }, { min: 0, max: 60, name: '普通' }, { min: 60, max: 100, name: '亲近' }], null, 1),
+                onChange: (e) => setLevelsDraft(e.target.value),
+            }), h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 4 } }, h('button', {
+                type: 'button', className: 'roost-btn roost-primary', disabled: !saveCfg,
+                onClick: () => {
+                    const r = checkLevels(levelsDraft ?? '');
+                    if (!r.ok)
+                        return toast('档位不合法：' + r.issue);
+                    saveAff({ levels: r.levels });
+                    setLevelsDraft(null);
+                },
+            }, '保存档位'), h('button', {
+                type: 'button', className: 'roost-btn',
+                onClick: () => setLevelsDraft(null),
+            }, '还原为已保存的'), h('span', { className: 'roost-muted', style: { fontSize: 11 } }, '默认九档下 62 分是「友善」；改档不迁移已有分数。'))))));
         }
         /* ---------------- 扩展面板（2026-11-12 独立成一级分组「扩展」，下辖三页） ---------------- */
         /** 三段都走 /quick 的扩展 op；这些是全局设置，chatId 留空。 */
