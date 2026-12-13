@@ -71,7 +71,7 @@ export const SCENE_LABELS = Object.freeze({
     [UNKNOWN_SOURCE]: '未知',
 });
 /**
- * 从 chatId 前缀判场景。判不出（空串 / 无前缀 / `dm:` 等其它会话键）→ unknown。
+ * 从 chatId 前缀判场景。判不出（空串 / 无前缀 / `system:` 等）→ unknown。
  *
  * @param {string} chatId
  * @returns {'group'|'c2c'|'guild'|'unknown'}
@@ -81,6 +81,9 @@ export function sceneOf(chatId) {
     /** 顺序不能换：`guild:` 若排在 `group:` 之后，虽然 startsWith 不会误吞，
      *  但有人把它改成 includes 时就会——先把最容易误吞的那条钉在最前 */
     if (s.startsWith('guild:'))
+        return 'guild';
+    /** `dm:` 是**频道私信**（`account.ts:70`），`account.ts:250` 也把它与 `guild:` 同归频道会话整类 */
+    if (s.startsWith('dm:'))
         return 'guild';
     if (s.startsWith('group:'))
         return 'group';

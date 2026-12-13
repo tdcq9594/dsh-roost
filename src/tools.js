@@ -22,6 +22,14 @@
  */
 /** 记住解析结果，避免每次 mount 都 import 一次 */
 let defineToolCache;
+/**
+ * 试着拿 DSH 的 defineTool。
+ *
+ * 导出给 `qq-tools.js` 用——两个文件都要这套「有就用真的、没有就交普通对象」
+ * 的降级，复制一份必然漂。
+ *
+ * @returns {Promise<Function|null>}
+ */
 export async function loadDefineTool() {
     if (defineToolCache !== undefined)
         return defineToolCache;
@@ -719,6 +727,17 @@ export function buildToolDefs({ journal, graphOf, callerOf, cfgOf, contextOf = n
                 const t = String(sessionOf?.(id)?.title ?? '').replace(/^QQ · /, '').trim();
                 return t || `${String(id).slice(0, 8)}…`;
             };
+            /**
+             * 失败要**退回**这一次：账本没开、查库抛错属于「她压根没翻到东西」，
+             * 白跑一趟还吃掉一格额度，几次就把一轮的额度耗光了。
+             * 成功（含「翻到底了，返回空」）才真的算一次——那确实调了一次工具。
+             *
+             * 049：声明必须落在 `try` **之前**。原来它在 `try` 体内，下面的 `catch`
+             * 根本看不到这个绑定——原 JS 就是悬空的，靠顶层一条环境声明（`declare`）
+             * 骗过了类型检查；运行时 `catch` 里那声 `refund?.()` 只会抛 ReferenceError，
+             * 把真正的错盖掉。提到这里，失败才真的会退回额度。
+             */
+            let refund = null;
             try {
                 if (what === 'chats') {
                     /** 会话清单只有账本源提供；日记源不是「账本没开」，别用那句把模型带偏 */
@@ -780,12 +799,6 @@ export function buildToolDefs({ journal, graphOf, callerOf, cfgOf, contextOf = n
                  * 只管 `recent`：`chats` 只是列会话、不取正文，不该占额度。
                  */
                 const maxCalls = Math.max(0, Math.min(Number(conf.chat?.lookMaxCalls) || 0, 20));
-                /**
-                 * 失败要**退回**这一次：账本没开、查库抛错属于「她压根没翻到东西」，
-                 * 白跑一趟还吃掉一格额度，几次就把一轮的额度耗光了。
-                 * 成功（含「翻到底了，返回空」）才真的算一次——那确实调了一次工具。
-                 */
-                let refund = null;
                 if (maxCalls) {
                     const t = me.turnRef;
                     if (t) {
