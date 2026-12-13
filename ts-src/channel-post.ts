@@ -759,6 +759,13 @@ export function createChannelPost({
    */
   pausedOf = () => false,
   dryRunOf = () => false,
+  /**
+   * 发送前审核（B2a）。为 null（老宿主 / 单测）时跳过。
+   *
+   * 频道帖子是**公开发表**，比群里说一句更要过一道——错别字、说串的事实
+   * 在频道里是留档的，删不干净。
+   */
+  reviewer = null,
 }: any) {
   const store = createPostStore({ dirOf, now, log });
   const cfgOfPost = () => normalizePostCfg(cfgOf()?.channelPost);
@@ -1178,6 +1185,39 @@ export function createChannelPost({
         }
       }
       if (wantPreview) return { ok: true, preview: true, ...draft };
+
+      /**
+       * **发送前审核（B2a）**：`parseDraft` 成功之后、`sendDraft` 之前审正文。
+       *
+       * 两处**不审**，都是同一个道理（不发出去的东西不花钱审）：
+       *   · `preview()` —— 上面那行已经 return 了，只看草稿不发布；
+       *   · 试运行 —— `dryRunOf()` 或短记自己的 `channelPost.dryRun`（`force`
+       *     能把后者关掉，所以判定要与 `publish()` 里那一行同口径，否则
+       *     「试运行却花了审核钱」或「真发了却没审」都会出现）。
+       */
+      const willDry = (force ? false : cfg.dryRun) || dryRunOf() === true;
+      if (!willDry && reviewer?.review) {
+        const reviewed = await reviewer.review({
+          text: draft.text,
+          scene: 'guild',
+          /** 记 `guildId`：放行时要按频道发，`channelId` 是版块不是会话 */
+          chatId: cfg.guildId || cfg.channelId,
+        });
+        if (reviewed.decision === 'blocked') {
+          const message = `这篇没过发送前审核（${reviewed.reason}），没有发出去`;
+          /**
+           * 记账：定时的这一篇失败时没人在场，不记账面板上就什么都看不到。
+           * `state:'blocked'` 不算「今天发过」（`POSTED_STATES` 里没有它），
+           * 所以不会白占当天额度。
+           */
+          remember({
+            title: draft.title, text: draft.text, state: 'blocked', error: message,
+            channelId: cfg.channelId, source: 'auto',
+          });
+          return { ok: false, message, ...draft };
+        }
+        draft = { ...draft, text: reviewed.after };
+      }
 
       const r = await sendDraft({ title: draft.title, text: draft.text, force, source: 'auto' });
       return { ...r, ...draft, text: r.text || draft.text };

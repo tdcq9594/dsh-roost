@@ -143,6 +143,11 @@ export function createExtApiHooks({
   outActionsOf = null,
   /** 扩展数据根目录（`<dataDir>/extensions/<id>/` 的上一层）。发文件要校验越界 */
   dataDirOf = () => '',
+  /**
+   * 发送前审核（B2a）。传**函数**：审核器在 `host.js` 里比本模块晚创建。
+   * 为 null（老宿主 / 单测）时跳过审核——但那时也不会有外发通道。
+   */
+  reviewerOf = null,
   agentFor = null,
   mount = null,
   onInbound = null,
@@ -923,6 +928,28 @@ export function createExtApiHooks({
           send: async (replyText, meta) => {
             const ch = channel().get?.();
             if (!ch?.send) return { ok: false, message: '发送通道不可用' };
+            /**
+             * **发送前审核（B2a）**：脚本 / 扩展自己写的回复也要过。
+             *
+             * `__fromApi`（`/v1/message` 注入的会话）走的是同一条 `send`，
+             * 所以**不给它开绿灯**——扩展不是可信来源，它的正文同样可能
+             * 带错别字、说串事实、或把不该说的说出去。
+             *
+             * 拦下时一个字节都不发，只回 `ok:false` 给调用方（扩展自己看得到
+             * 原因，群友看不到任何东西）。
+             */
+            const reviewer = reviewerOf?.();
+            if (reviewer?.review) {
+              const reviewed = await reviewer.review({
+                text: String(replyText ?? ''),
+                scene: scene === 'group' ? 'group' : 'c2c',
+                chatId: target,
+              });
+              if (reviewed.decision === 'blocked') {
+                return { ok: false, reason: 'review_blocked', message: `这条被发送前审核拦下了（${reviewed.reason}）` };
+              }
+              replyText = reviewed.after;
+            }
             let authz = true;
             if (scene === 'group') {
               try { authz = Boolean(memory().hasAuthz(target, 'group_push', aliasesOf(target))); }

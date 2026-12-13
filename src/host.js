@@ -94,6 +94,7 @@ import { createExtPersona } from './ext-persona.js';
 import { createExtConfigHooks } from './ext-config-hooks.js';
 import { createExtMemoryEdit } from './ext-memory-edit.js';
 import { createExtObserve } from './ext-observe.js';
+import { createReviewer, createReviewLog, createReviewRoutes } from './review.js';
 import { createExtAct } from './ext-act.js';
 import { createExtPatch } from './ext-patch.js';
 import { createExtMarket, marketGuardOpts } from './ext-market.js';
@@ -1376,6 +1377,96 @@ export function apply(ctx) {
                 ? quotaRaw.charge(p)
                 : { ok: true, dryRun: true, message: '试运行，不扣额度' }),
         };
+        /* ---------------- 发送前审核（B2a） ---------------- */
+        /**
+         * 会话类型 → 审核场景。
+         *
+         * **不能复用 `sceneOfKind()`**：那个只有 group / c2c 两态（选人设、@ 标签用），
+         * 而审核的开关粒度是四档（`scopes.{group,c2c,guild,proactive}`）——
+         * 频道帖子和群聊在配置上是两件事（频道发出去的是公开文章，口径更严）。
+         */
+        const sceneOfChat = (chat) => {
+            const k = String(chat?.kind ?? '');
+            if (k === 'guild')
+                return 'guild';
+            if (k === 'group')
+                return 'group';
+            return 'c2c';
+        };
+        /**
+         * 审核轮：**只准说话，一个工具都不给**。
+         *
+         * 这不是「顺手收一下工具」，是安全边界：审核轮里模型只要能调 `qq_send`，
+         * 它一调就是**真发出去**，审核层反而成了第二条外发通道。
+         *
+         * 与 `systemTurn()` 的区别只有一处——中间多套了一层 `restrictTurnTools`。
+         * 不复用 `systemTurn` 是因为它不暴露 agent，而 `noTools` 必须在
+         * `turns.run` 之前落到 agent 上（参照 `host.ts` 追问轮那处用法）。
+         *
+         * 会话固定为 `system:review`：`agentFor` 按 chatId 复用，所以侧栏只会建
+         * 一个窗口；**不要按调用点换 name**，否则侧栏会攒一堆「发出去之前」。
+         */
+        async function reviewTurn(prompt, { timeoutMs = 4000 } = {}) {
+            const chat = {
+                chatId: 'system:review', sessionKey: 'system:review',
+                kind: 'system', name: '发出去之前',
+            };
+            const { agent } = await agentFor(chat);
+            const cut = restrictTurnTools(agent, {
+                mode: 'all', bucket: 'owner', chatId: chat.chatId, noTools: true,
+            });
+            /** 限制没落地就**不跑**：带着全量工具硬跑等于这条限制从未存在 */
+            if (!cut?.ok)
+                throw new Error(`审核轮工具限制没落地：${cut?.reason || 'unknown'}`);
+            /**
+             * `noTools` 的保留名单是 `NO_TOOLS_KEEP`（`qq_send` / `qq_close` /
+             * `qq_send_file`，追问轮要发言所以留着）。审核轮一个都不许留——
+             * 这里再核一次：真还挂着就放弃这一轮（fail-closed，按 model_error 走分档）。
+             */
+            try {
+                const left = (agent?.ctx?.tools?.schemas?.() || [])
+                    .map((s) => String(s?.name ?? s?.tool?.name ?? ''));
+                const danger = left.filter((n) => n === 'qq_send' || n === 'qq_close' || n === 'qq_send_file');
+                if (danger.length)
+                    throw new Error(`审核轮还留着 ${danger.join('、')}`);
+            }
+            catch (e) {
+                if (String(e?.message || '').startsWith('审核轮还留着'))
+                    throw e;
+                /** `schemas()` 本身读不出来不算致命：`restrict` 已经把工具收走了 */
+            }
+            return turns.run(agent, String(prompt ?? ''), {
+                source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
+                timeoutMs,
+            });
+        }
+        /** 观测数据层：`<dataDir>/review-log.json`（环形 200 条，052 面板直接消费） */
+        const reviewLog = createReviewLog({ dirOf: dataDir, log });
+        const reviewer = createReviewer({
+            runTurn: (prompt, opts) => reviewTurn(prompt, opts),
+            /** 现读：面板改完配置下一轮就生效，不用重启 */
+            cfg: () => cfg.review || {},
+            quota: { charge: (o) => quota.charge(o) },
+            log,
+            store: reviewLog,
+        });
+        /** 两条只读/放行路由的纯逻辑（抽出去是为了能单测，见 `test/review.test.js` T17） */
+        const reviewRoutes = createReviewRoutes({
+            store: reviewLog,
+            send: async ({ scene, target, text }) => {
+                /** `get('')` 与 `get()` 同义：空名会走 `pick()`，跟其余调用点一致 */
+                const ch = channels.get?.('');
+                if (!ch?.send)
+                    return { ok: false, message: '发送通道不可用' };
+                return await ch.send({
+                    scene,
+                    /** 频道必须带 `kind:'guild'`，否则会被当成群消息打到错的官方接口 */
+                    kind: scene === 'guild' ? 'guild' : '',
+                    target,
+                    text,
+                });
+            },
+        });
         /**
          * DSH 的模型清单（面板「模型」页下拉的数据源）。
          *
@@ -3768,6 +3859,11 @@ export function apply(ctx) {
              */
             outActionsOf: () => outActions,
             dataDirOf: () => dataDir(),
+            /**
+             * 发送前审核（B2a）：脚本/扩展的 `send(replyText)` 也要过。
+             * 传函数不传值，与这个文件其余注入同一口径（都可能在 `createHost` 里更晚才就绪）。
+             */
+            reviewerOf: () => reviewer,
             speakUpOf: () => speakUp,
             agentFor: (chat) => agentFor(chat),
             mount: (agent, chat) => mount(agent, chat),
@@ -5605,6 +5701,8 @@ export function apply(ctx) {
                 }
             },
             systemTurn,
+            /** 发送前审核（B2a）：频道帖子是公开发表，比群里的话更要过一道 */
+            reviewer,
             ledgerRecent: (q) => ledgerRead.recent(q),
             journalAdd: (row) => journal.add(row),
             log: (m) => log.warn(m),
@@ -10046,8 +10144,21 @@ export function apply(ctx) {
                                 return { ok: true, message: '现在是安静时段，这句先攒着' };
                             }
                         }
+                        /**
+                         * **发送前审核（B2a）在入队之前**，不碰 `outbound-policy.js`。
+                         *
+                         * 主动消息走独立队列（`proactiveQueue`），队列里的账本状态机
+                         * （`pending→sending→sent/failed/uncertain`）是 045/046 的幂等基础，
+                         * 碰一下就要重跑那一整套测试。而**被拦下的消息根本不该进账本**——
+                         * 它在入队前就死了，账本里留一条 `failed` 只会让回查逻辑白跑。
+                         */
+                        const reviewed = await reviewer.review({ text: body, scene: 'proactive', chatId: ownerId() });
+                        if (reviewed.decision === 'blocked') {
+                            /** 不发送、不回群里任何东西；原因只在日志与 `/review/log` 里 */
+                            return { ok: false, message: `发送前审核拦下了：${reviewed.reason}` };
+                        }
                         const r = proactiveQueue.submit({
-                            extId: 'autotelic', text: body, target: 'owner', cause: 'autotelic-say',
+                            extId: 'autotelic', text: reviewed.after, target: 'owner', cause: 'autotelic-say',
                         });
                         if (!r?.ok)
                             return { ok: false, message: `治理没放行：${r?.why || 'unknown'}` };
@@ -10301,7 +10412,25 @@ export function apply(ctx) {
                         });
                         if (at.note)
                             log.info(`@ 没挂上：${at.note}`);
-                        const sent = await postReply(c.payload, at.prefix ? at.prefix + text : text, false, {
+                        /**
+                         * **发送前审核（B2a）**：只审 `text`，**不审 `at.prefix`**。
+                         *
+                         * `@某某 ` 是结构不是措辞——把它交给模型，等于让它有机会改掉「@ 谁」，
+                         * 那正是审核要防的那类越界。所以 `at.prefix` 在审核之后才拼。
+                         */
+                        const reviewed = await reviewer.review({
+                            text,
+                            scene: sceneOfChat({ kind: c.kind }),
+                            chatId: c.chatId,
+                        });
+                        if (reviewed.decision === 'blocked') {
+                            /**
+                             * 不发送、不回群友任何东西。给模型的回执只说「没过」，
+                             * 并明确**别原样重发**——原样重发会再被拦一次，白烧一轮。
+                             */
+                            return { ok: false, message: `这条没过发送前审核（${reviewed.reason}），别原样重发，换个说法。` };
+                        }
+                        const sent = await postReply(c.payload, at.prefix ? at.prefix + reviewed.after : reviewed.after, false, {
                             requestId: opts.requestId,
                         });
                         /**
@@ -12035,7 +12164,24 @@ export function apply(ctx) {
                      * 不看的话，断线时日记里照样留下「我说过这句话」，下一轮拼
                      * 【刚才说到】就把它捞出来当既定事实——正是上面注释要避免的形态。
                      */
-                    const sent = await postReply(payload, guardOutbound(reply, chat), true, { requestId: `${payload.id}:main` });
+                    /**
+                     * **发送前审核（B2a）**，顺序不能反：`guardOutbound` 先、审核后。
+                     * leak-guard 要删的句子不该先被审核模型润色一遍——润色之后可能
+                     * 变得「不像复读」而留下来，或者被判成「语气没问题」后原样发出。
+                     *
+                     * 拦下时的处置：**不发送**。这里把它映射成一次发送失败（`ok:false`），
+                     * 于是下面既有的「没发出去」分支自然接管——不写日记正文、只留文件那条，
+                     * 也不会把待跟进标成问过。**不在 QQ 里补一句「被拦下了」**：
+                     * 那等于把内部错误泄露给群友，还会打断对话。主人从 `/review/log` 看。
+                     */
+                    const reviewed = await reviewer.review({
+                        text: guardOutbound(reply, chat),
+                        scene: sceneOfChat(chat),
+                        chatId: chat?.chatId,
+                    });
+                    const sent = reviewed.decision === 'blocked'
+                        ? { ok: false, code: 'review_blocked', message: `发送前审核拦下（${reviewed.reason}）` }
+                        : await postReply(payload, reviewed.after, true, { requestId: `${payload.id}:main` });
                     if (sent?.ok === false) {
                         log.warn(`主回复没发出去（${sent.message || sent.code || '未知原因'}），这一轮不写日记`);
                         /**
@@ -12676,6 +12822,12 @@ export function apply(ctx) {
             }
         };
         ctx.effect(() => {
+            /**
+             * 安静时段转交现在要**逐条过审核**（异步），而这里一分钟跳一次。
+             * 不加这道闸，上一批还没转完下一跳又进来，同一条话会被提交两次
+             * （队列侧不会去重——它是两条独立的 submit）。
+             */
+            let forwarding = false;
             const t = setInterval(() => {
                 if (paused())
                     return;
@@ -12708,30 +12860,46 @@ export function apply(ctx) {
                 /**
                  * 安静时段攒下的话（P1）：安静结束就转交主动消息治理，别让它们烂在文件里。
                  * 只在「有攒货 + 不在安静时段」时做一次，转交成功的从文件里摘掉。
+                 *
+                 * **转交前逐条过发送前审核（B2a）**：这批话是几小时前攒的，那会儿没审。
+                 * 拦下的**不转交、也不写回 `say-pending.json`**——写回去等于每分钟
+                 * 重审同一句，白烧钱；记一条 warn 就够了（原文在 `/review/log` 里）。
                  */
-                if (!autotelicQuietNow()) {
-                    try {
-                        const f = join(dataDir(), 'say-pending.json');
-                        if (existsSync(f)) {
+                if (!autotelicQuietNow() && !forwarding) {
+                    forwarding = true;
+                    (async () => {
+                        try {
+                            const f = join(dataDir(), 'say-pending.json');
+                            if (!existsSync(f))
+                                return;
                             const arr = JSON.parse(readFileSync(f, 'utf8'));
-                            if (Array.isArray(arr) && arr.length) {
-                                const left = [];
-                                for (const item of arr) {
-                                    const r = proactiveQueue.submit({
-                                        extId: 'autotelic', text: String(item?.text || ''), target: 'owner', cause: 'autotelic-say',
-                                    });
-                                    if (!r?.ok)
-                                        left.push(item);
+                            if (!Array.isArray(arr) || !arr.length)
+                                return;
+                            const left = [];
+                            for (const item of arr) {
+                                const text = String(item?.text || '');
+                                const reviewed = await reviewer.review({ text, scene: 'proactive', chatId: ownerId() });
+                                if (reviewed.decision === 'blocked') {
+                                    log.warn(`安静结束：一条攒下的话没过审核（${reviewed.reason}），不转交`);
+                                    continue;
                                 }
-                                writeFileSync(f, JSON.stringify(left.slice(-20), null, 2), 'utf8');
-                                if (left.length < arr.length)
-                                    log.info(`安静结束：转交 ${arr.length - left.length} 条攒下的话`);
+                                const r = proactiveQueue.submit({
+                                    extId: 'autotelic', text: reviewed.after, target: 'owner', cause: 'autotelic-say',
+                                });
+                                if (!r?.ok)
+                                    left.push(item);
                             }
+                            writeFileSync(f, JSON.stringify(left.slice(-20), null, 2), 'utf8');
+                            if (left.length < arr.length)
+                                log.info(`安静结束：转交 ${arr.length - left.length} 条攒下的话`);
                         }
-                    }
-                    catch (e) {
-                        log.warn(`转交攒下的话失败：${e?.message || e}`);
-                    }
+                        catch (e) {
+                            log.warn(`转交攒下的话失败：${e?.message || e}`);
+                        }
+                        finally {
+                            forwarding = false;
+                        }
+                    })().catch(() => { forwarding = false; });
                 }
                 try {
                     const c = cfg.autotelic || {};
