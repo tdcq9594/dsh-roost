@@ -16,6 +16,14 @@ import { homedir } from 'node:os';
  */
 import { POST_DEFAULTS } from './channel-post.js';
 import { isOff, isOn, isExplicitOn } from './toggle.js';
+/**
+ * 档位表的唯一来源在 `affinity.js`（`levelsOf` / `validateLevels`）。
+ *
+ * 这里只 import 那两个纯函数：`affinity.js` 不 import 本文件，不会成环；
+ * 配置归一化与运行时读档因此共用**同一份**校验，不会「面板能存、运行时认不出」。
+ */
+import { levelsOf, validateLevels } from './affinity.js';
+
 
 /** 数据目录：默认 ~/.dsh/dsh-roost，可用 DSH_ROOST_DATA 覆盖 */
 export function dataDir() {
@@ -853,7 +861,12 @@ export const DEFAULTS = {
    *
    * `upMin/upMax/downMin/downMax` 是给模型看的**建议幅度**（写进判定段），
    * 不是硬限制；硬上限是 `maxStep`（解析层另有写死的 15，与它保持一致）。
-   * `decay` 先留位置，**044 实现**——这一版不做衰减，也不做自定义判定模式。
+   *
+   * 044 补齐的四组：
+   *   · `mode` / `customPrompt` —— 判定口径（galgame 偏包容 / realistic 有边界 / custom 用户自己写）；
+   *   · `decay` —— 太久没互动慢慢掉分，默认关（打开才有行为变化）；
+   *   · `budget` —— 全库总分上限，默认关（防「夸一句涨一分」刷满 200 人）；
+   *   · `levels` —— 九档可改；空数组 = 用内置九档。
    */
   affinity: {
     enabled: true,
@@ -873,14 +886,37 @@ export const DEFAULTS = {
     downMax: 5,
     /** 单条标签最多推多少分。解析层另有写死的 ±15 硬上限，改这里不会突破它 */
     maxStep: 15,
-    /** 衰减：**044 实现**，这一版只占位（打开也不生效，免得用户以为已经在了） */
+    /** 判定口径：galgame（偏包容）/ realistic（有边界）/ custom（自己写一段） */
+    mode: 'galgame',
+    /** `mode: 'custom'` 时用这段话替换判定段（单段、≤800 字；空则回退 galgame） */
+    customPrompt: '',
+    /**
+     * 衰减：太久没互动慢慢掉分，**默认关**。
+     * `mode: 'linear'` 是「所有过线的人每天掉 step，到 floor 停」；
+     * `mode: 'tiers'` 用 `rules` 给不同分数段各自的宽限与步长（越亲近越宽容）。
+     */
     decay: {
       enabled: false,
+      mode: 'linear',
       /** 多少天没互动开始衰减 */
       idleDays: 30,
-      /** 每次衰减掉多少分 */
+      /** 每过一天掉多少分 */
       step: 1,
+      /** 掉到这里停住，永不穿底 */
+      floor: 30,
+      /** tiers 模式：`[{ min, max, idleDays, step, floor }]`，按 min 从高到低匹配 */
+      rules: [],
     },
+    /**
+     * 全库总预算（默认关）。开启后「所有人分数之和 ≥ maxTotal」时**正向一律拒**，
+     * 负向照常。`maxTotal` 有下限（≥ 人数 × 10），免得填小了把所有人锁死在起始分。
+     */
+    budget: {
+      enabled: false,
+      maxTotal: 200 * 60,
+    },
+    /** 档位表：空 = 内置九档；非法（重叠/缺端点/<3 档）整份回退内置 */
+    levels: [],
   },
   /** 经历层（D8）：数据落在 events.json，随 memory.clear 清 */
   events: {
@@ -2151,8 +2187,27 @@ export function normalizeMoodEmotions(mood) {
   mood.emotions = out;
 }
 
+/** 判定口径的白名单。未知值一律回 galgame：手改配置不该把功能弄哑 */
+const AFFINITY_MODES = new Set(['galgame', 'realistic', 'custom']);
+
 /**
- * 归一化 `config.affinity`（B1a / 043）。
+ * 自定义判定段的清洗：**单段 + 去控制字符 + 上限 800 字**。
+ *
+ * 为什么要洗：这段原文会被拼进标记契约的一行里，换行会把一行撑成两行、
+ * 控制字符会让面板显示成方框，长度不封顶则一段粘贴稿能把 system 顶掉半屏。
+ * **不做内容过滤**——那是用户自己的空间，我们只管形状。
+ */
+function scrubPrompt(v) {
+  return String(v ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/[\u200b-\u200f\u2028\u2029\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 800);
+}
+
+/**
+ * 归一化 `config.affinity`（B1a / 043；044 补 mode / decay / budget / levels）。
  *
  * `pruneTo` 只裁键不裁值：手改 `"enabled": "false"` 时字符串不等于 `false`，
  * 功能会被当成开着——「面板关、实际开」正是这一批要消灭的那种分裂。
@@ -2182,12 +2237,62 @@ export function normalizeAffinity(a) {
   a.downMin = num(a.downMin, 1, 1, 15);
   a.downMax = num(a.downMax, 5, 1, 15);
   a.maxStep = num(a.maxStep, 15, 1, 15);
+
+  /** 判定口径：三档白名单，未知值回 galgame（不能把群聊弄哑） */
+  a.mode = AFFINITY_MODES.has(String(a.mode ?? '').trim()) ? String(a.mode).trim() : 'galgame';
+  /**
+   * 自定义口径：**单段 + 去控制字符 + ≤800 字**，不做内容过滤
+   * （这是用户自己的空间，我们只保证它不会把契约撑破、也不会打乱行结构）。
+   */
+  a.customPrompt = scrubPrompt(a.customPrompt);
+
   if (!a.decay || typeof a.decay !== 'object' || Array.isArray(a.decay)) {
-    a.decay = { enabled: false, idleDays: 30, step: 1 };
+    a.decay = { enabled: false, mode: 'linear', idleDays: 30, step: 1, floor: 30, rules: [] };
   } else {
     a.decay.enabled = a.decay.enabled === undefined ? false : isOn(a.decay.enabled);
-    a.decay.idleDays = num(a.decay.idleDays, 30, 1, 3650);
+    a.decay.mode = a.decay.mode === 'tiers' ? 'tiers' : 'linear';
+    a.decay.idleDays = Math.round(num(a.decay.idleDays, 30, 1, 3650));
     a.decay.step = num(a.decay.step, 1, 1, 20);
+    a.decay.floor = Math.round(num(a.decay.floor, 30, -100, 100));
+    /**
+     * `rules` 只做**结构**修剪（最多 20 条、字段转数值），不判断语义——
+     * 「空/全非法 → 回退 linear」由运行时 `decayTick` 判定并打日志，
+     * 那里才拿得到 logger，也才不会在配置读盘时静默改用户的表。
+     */
+    const rules = Array.isArray(a.decay.rules) ? a.decay.rules : [];
+    a.decay.rules = rules.slice(0, 20).map((r) => {
+      if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
+      return {
+        min: Math.round(num(r.min, -100, -100, 100)),
+        max: Math.round(num(r.max, 100, -100, 100)),
+        idleDays: Math.round(num(r.idleDays, 30, 1, 3650)),
+        step: num(r.step, 1, 1, 20),
+        floor: Math.round(num(r.floor, 30, -100, 100)),
+      };
+    }).filter(Boolean);
+  }
+
+  if (!a.budget || typeof a.budget !== 'object' || Array.isArray(a.budget)) {
+    a.budget = { enabled: false, maxTotal: 200 * 60 };
+  } else {
+    a.budget.enabled = a.budget.enabled === undefined ? false : isOn(a.budget.enabled);
+    /** 下限「人数 × 10」由 `affinity.budgetMaxTotal()` 在运行时按实际人数算，这里只夹个粗范围 */
+    a.budget.maxTotal = Math.round(num(a.budget.maxTotal, 200 * 60, 10, 1_000_000));
+  }
+
+  /**
+   * 档位：空 = 内置九档；非法**整份**回退内置，并把「哪一档重叠」打进日志
+   * 让用户知道自己的表被换掉了（静默截断比回退更坏——他以为只丢了一档）。
+   */
+  if (a.levels === undefined || a.levels === null) {
+    a.levels = levelsOf();
+  } else {
+    const v = validateLevels(a.levels);
+    if (v.ok) a.levels = v.levels;
+    else {
+      console.warn(`[roost] 好感度档位非法（${v.issue}），已整份回退内置九档`);
+      a.levels = levelsOf();
+    }
   }
 }
 

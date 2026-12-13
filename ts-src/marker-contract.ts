@@ -49,7 +49,61 @@ export type MarkerLine = {
   cont?: string;
   /** `cont` 要接在哪个标签的行后面 */
   after?: string;
+  /**
+   * 按**配置现算**的文案（只有好感度这一行用）。
+   *
+   * `text` 是默认值版本：`MARKER_CONTRACT` 在模块加载时用它拼死；
+   * `pickMarkerContract` 拿到 `vars` 时改用这个函数——幅度、判定口径都是
+   * 用户可改的，写死在常量里等于「面板改了、模型看到的还是旧值」。
+   */
+  render?: (vars: any) => string;
 };
+
+/**
+ * 好感度那一段的文案拼装。
+ *
+ * 为什么要费这个劲（044 第一件必须修的事）：043 只做了注入（`好感 62（友善）`），
+ * **没有一句教过模型可以写 `<<affinity: …>>`**。链路全通、模型不写，等于功能
+ * 不存在——这和 `<<mood:>>` 曾经「能解析但没人教写法」是同一个病。
+ *
+ * 三段结构（写法 / 正例反例 / 判定口径）：
+ *   · 写法必须连**幅度**一起给，否则模型一定往 +10 上写；
+ *   · 正例给**完整标签**，治「记得有这功能、忘了怎么写」；
+ *   · 反例点明两种最常见的写歪（超幅度 / 乱点名）；
+ *   · 判定口径按 `mode` 换，三档共用前两段。
+ */
+const AFFINITY_GALGAME = '判定偏包容：把善意往好里解释，玩笑、调侃不扣分，除非明显冒犯。';
+const AFFINITY_REALISTIC = '判定有边界：刷屏、反复求夸不涨分；辱骂、探隐私、反复质问这类越界立刻扣。';
+
+function affinityLine(vars: any): string {
+  const a = vars?.affinity && typeof vars.affinity === 'object' ? vars.affinity : {};
+  const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+  const upMin = num(a.upMin, 1);
+  const upMax = num(a.upMax, 3);
+  const downMin = num(a.downMin, 1);
+  const downMax = num(a.downMax, 5);
+  const custom = String(a.customPrompt ?? '').trim();
+  const mode = String(a.mode ?? '').trim();
+  /**
+   * `custom` 为空必须回退 galgame：留一段空判定，模型就只能自己编口径，
+   * 而「自己编」在好感度这件事上等于随机扣分。
+   */
+  const judge = mode === 'realistic'
+    ? AFFINITY_REALISTIC
+    : (mode === 'custom' && custom ? custom : AFFINITY_GALGAME);
+  return '· 想改某个人的好感（只有态度真的变了才写，不是每句都写）：`<<affinity: +2 被夸了>>`；'
+    + '也可以点名，但名字必须是本轮说话人或被 @ 的人：`<<affinity: 小李 +3 帮了大忙>>`。'
+    + `幅度：往上 +${upMin}～+${upMax}，往下 -${downMin}～-${downMax}`
+    + '（往下比往上大，明显冒犯才大扣；超幅度会被夹到上限）。'
+    + '正例：`<<affinity: +2 被夸了>>`、`<<affinity: 小李 +3 帮了大忙>>`、`<<affinity: -2 说话有点冲>>`。'
+    + '反例：`<<affinity: +10 超喜欢>>`（超建议幅度）、'
+    + '`<<affinity: 群里那位 +2>>`（名字必须是本轮说话人或被 @ 的人，认不准整条忽略）。'
+    + `${judge}`;
+}
+
+/** 默认值版本（`MARKER_CONTRACT` 用）；与 `render({})` 逐字节相同 */
+const AFFINITY_LINE_DEFAULT = affinityLine({});
+
 
 /** 正文各行。结尾那句**单独留**：`<<pick:>>` 要插在它前面 */
 export const MARKER_LINES: MarkerLine[] = [
@@ -109,6 +163,14 @@ export const MARKER_LINES: MarkerLine[] = [
     text: '· 想让对方点一下就替他说一句话：`<<button: 按钮上显示的字|点下去会发出的那句话>>`'
       + '（一条消息最多 4 个）。点下去那句话算他说，所以右侧要写成他会说的话。',
   },
+  /**
+   * 好感度（B1b / 044）：**这一行是 043 漏掉的那一半**。
+   *
+   * 043 只做了「注入当前好感」，契约里 0 处提及 `affinity`——模型不知道能写，
+   * 于是 `affinity.json` 永远是空的。文案见 `affinityLine()`：写法 / 幅度 /
+   * 3 条正例 / 2 条反例 / 判定口径，其中幅度与口径**现读配置**。
+   */
+  { cap: 'affinity', text: AFFINITY_LINE_DEFAULT, render: affinityLine },
 ];
 
 /**
@@ -130,16 +192,20 @@ const ALL_CAPS = new Set(MARKER_LINES.map((l) => l.cap));
  *
  * 纯函数：不读配置、不碰运行态，标签为 `null` 时才由调用方走全量分支。
  * `cont` 只在「上一行是它的 `after`」时使用——见 `MarkerLine` 的说明。
+ *
+ * `vars` 只影响带 `render` 的行：不给就用 `text`（默认值），
+ * 于是 `MARKER_CONTRACT` 与「运行时没传配置」两条路都保持旧输出。
  */
-function buildBody(caps: Set<string>): string {
+function buildBody(caps: Set<string>, vars?: any): string {
   const out: string[] = [];
   let prev = '';
   for (const l of MARKER_LINES) {
     if (!caps.has(l.cap)) continue;
+    const line = l.render && vars ? l.render(vars) : l.text;
     if (l.cont && l.after && prev === l.after && out.length) {
       out[out.length - 1] += l.cont;
     } else {
-      out.push(l.text);
+      out.push(line);
     }
     prev = l.cap;
   }
@@ -173,6 +239,16 @@ export type MarkerCapInput = {
   connected?: boolean;
   /** 这一轮是不是主人档（`bucket === 'owner'`，与 `apply-markers` 的闸门同一判据） */
   canWriteFacts?: boolean;
+  /**
+   * 好感度功能是否开着（`config.affinity.enabled !== false`）。
+   *
+   * 判据**不用 `inject`**：`inject` 只管提示词里那行「好感 62（友善）」，
+   * 关了注入照样能记分（主人只是不想让她把分数看到）。功能整体关掉才不教。
+   *
+   * 缺省按**开**处理：与 `tools: null`（读不到就当都有）同一套保守口径——
+   * 传漏了这个字段的调用方不该突然少教一条。
+   */
+  affinityOn?: boolean;
 };
 
 /**
@@ -216,13 +292,14 @@ export function usableToolNames(
  * | `close` | 私聊 | 群里的「告一段落」没有承接方 |
  * | `quote` / `button` | 非频道 | 频道通道没有引用与按钮回传 |
  * | `retract` | 非频道且工具在 | `qq_retract` 没挂上就点不动 |
+ * | `affinity` | `affinityOn`（`config.affinity.enabled !== false`） | 功能关着记不了分 |
  *
  * `pick` 不在这里：它由 `picks` 参数单独控制（同一份 `connected` 判据）。
  *
  * @returns {Set<string>} 标签集合，直接喂 `pickMarkerContract({ caps })`
  */
 export function markerCaps({
-  kind = '', tools = null, connected = false, canWriteFacts = false,
+  kind = '', tools = null, connected = false, canWriteFacts = false, affinityOn = true,
 }: MarkerCapInput = {}) {
   const has = (n: string) => !tools || (tools instanceof Set ? tools.has(n) : tools.includes(n));
   const k = String(kind || '').trim().toLowerCase();
@@ -230,6 +307,11 @@ export function markerCaps({
   /** `guild` 与 `channel` 都算频道（`normalizeKind` 实际只产 `guild`，宁严不松） */
   const isGuild = k === 'guild' || k === 'channel';
   const caps = new Set(['core', 'persona']);
+  /**
+   * 好感度（044）在**任何会话**都能写：群里记分与私聊记分是同一套数据，
+   * 而「关掉功能仍要剥离标签」由 `apply-markers` 保证，与教不教无关。
+   */
+  if (affinityOn) caps.add('affinity');
   /**
    * `remember-here` 与 `remember` / `replace` / `forget` 在解析侧是**同一道闸门**
    * （`apply-markers.ts:60` 的 `if (!canWriteFacts) return denyFact('remember-here')`），
@@ -266,6 +348,13 @@ export type PickContractOpts = {
   caps?: Set<string> | null;
   /** 配置 `marker.legacyContract`：强制回到全量，忽略 `caps` */
   legacy?: boolean;
+  /**
+   * 现算文案要用的配置（目前只有 `{ affinity: config.affinity }`）。
+   *
+   * 只影响带 `render` 的行；不给就是默认值版本。`legacy` 优先——
+   * 那条路的意义就是「回到旧输出」，不允许再掺动态值。
+   */
+  vars?: any;
 };
 
 /**
@@ -282,11 +371,11 @@ export type PickContractOpts = {
  */
 export function pickMarkerContract(
   callerSystem: any,
-  { picks = false, caps = null, legacy = false }: PickContractOpts = {},
+  { picks = false, caps = null, legacy = false, vars = null }: PickContractOpts = {},
 ): { text: string; source: 'caller' | 'builtin' } {
   const base = String(callerSystem ?? '').trim();
   if (base) return { text: base, source: 'caller' };
-  const body = !caps || legacy ? buildBody(ALL_CAPS) : buildBody(caps);
+  const body = !caps || legacy ? buildBody(ALL_CAPS) : buildBody(caps, vars);
   return {
     text: picks
       ? `${CONTRACT_HEAD}\n\n${body}\n${PICK_CONTRACT_LINE}\n\n${CONTRACT_TAIL}`
