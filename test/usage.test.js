@@ -117,6 +117,14 @@ function withRaw(raw) {
   return { u, warns, file };
 }
 
+/**
+ * 048：日文件路径。内容就是原来的 `days[那天]`，所以读出来的对象少一层
+ * `.days[day]` —— 换的是读取位置，不是判断条件。
+ */
+function dayFile(file, day = localDay()) {
+  return path.join(path.dirname(file), 'usage', 'days', `${day}.json`);
+}
+
 test('天桶是记录数组（别的插件的格式）：跳过该天，summary 不抛', () => {
   // 2026-11-29 真机：aurabot 把 days[日期] 写成 [{at, module, in, out}]，
   // summary() 取 b.total['uncached'] 直接 TypeError，/status 整页 500。
@@ -149,23 +157,24 @@ test('桶里是字符串数字：归一成 number，不能变字符串拼接', (
   assert.equal(s.total.output, 5);
 });
 
-test('坏数据被清洗后重新落盘，文件里不再有数组天桶', () => {
+test('坏数据被清洗后重新落盘，日文件里不再有数组天桶', () => {
   const day = localDay();
   const { u, file } = withRaw({ days: { [day]: [{ at: Date.now() }] } });
   u.record({ chatId: 'g1', usage: u1(10) });
-  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.equal(Array.isArray(saved.days[day]), false, '数组会被写回成干净对象');
-  assert.equal(saved.days[day].total.uncached, 10);
+  /** 048：读当日文件（内容 = 原来的 days[day]），"数组必须被写回成干净对象"这条不变 */
+  const saved = JSON.parse(fs.readFileSync(dayFile(file, day), 'utf8'));
+  assert.equal(Array.isArray(saved), false, '数组会被写回成干净对象');
+  assert.equal(saved.total.uncached, 10);
 });
 
-test('丢弃畸形天桶之前，先把原文件备份一份', () => {
+test('丢弃畸形天桶之前，先把原文件备份一份（048：迁移改名留档，原件内容一字不改）', () => {
   // 硬转口径不同的数据会把金额算错，所以不读；但直接扔掉就找不回来了。
-  // 留个 `.corrupt-<时间>` 副本，出事时能翻。
+  // 048 之后这条纪律更保守：整个旧账本**无条件**改名留档，畸形那几天原样躺在里面。
   const day = localDay();
   const { u, file } = withRaw({ days: { [day]: [{ at: Date.now(), module: '别的插件', in: 100 }] } });
   const dir = path.dirname(file);
-  u.summary({ days: 1 }); // 触发 load
-  const backups = fs.readdirSync(dir).filter((n) => n.startsWith('usage.json.corrupt-'));
+  u.summary({ days: 1 }); // 触发 load → 迁移
+  const backups = fs.readdirSync(dir).filter((n) => n.startsWith('usage.json.migrated-'));
   assert.equal(backups.length, 1, '应留一份原始副本');
   const raw = JSON.parse(fs.readFileSync(path.join(dir, backups[0]), 'utf8'));
   assert.ok(Array.isArray(raw.days[day]), '副本里是原始畸形数据，不能被清洗过');
@@ -183,14 +192,14 @@ test('正常数据不会产生备份文件', () => {
 
 test('人格分桶：重启后再次记账，personas 累计值不被清洗掉', () => {
   // 2026-11-29 复核：sanitizeDays 重建天桶时漏带 personas，重启后第一次
-  // save 就把人格用量洗成「只剩这次增量」。这里盯磁盘上的累计值。
+  // save 就把人格用量洗成「只剩这次增量」。这里盯**磁盘上**的累计值
+  // （048：磁盘上那份 = 当日文件 `usage/days/<天>.json`）。
   const { u, file } = fresh();
   u.record({ chatId: 'g1', personaId: 'p1', usage: u1(100, 0, 0, 50) });
   const again = createUsage({ file });
   again.record({ chatId: 'g1', personaId: 'p1', usage: u1(150, 0, 0, 70) });
-  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const day = Object.keys(saved.days)[0];
-  assert.deepEqual(saved.days[day].personas.p1,
+  const saved = JSON.parse(fs.readFileSync(dayFile(file), 'utf8'));
+  assert.deepEqual(saved.personas.p1,
     { uncached: 150, cacheRead: 0, cacheWrite: 0, output: 70, turns: 2 },
     '人格桶应是累计值，不是重启后的单次增量');
 });
@@ -206,8 +215,7 @@ test('人格分桶：畸形 personas 项按 chats 同款清洗，不污染正常
   });
   u.summary({ days: 1 }); // 触发 load + 写回
   u.record({ chatId: 'g1', usage: u1(1) }); // 触发 save
-  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const ps = saved.days[day].personas;
+  const ps = JSON.parse(fs.readFileSync(dayFile(file, day), 'utf8')).personas;
   assert.equal(ps.p1.uncached, 9, '正常人格桶保留');
   assert.equal(ps.bad, undefined, '数组项被丢掉');
   assert.equal(ps.nil, undefined, '空值项被丢掉');
