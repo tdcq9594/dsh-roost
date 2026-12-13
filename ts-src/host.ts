@@ -14014,6 +14014,23 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             }
             case 'extensions.market.install': {
               /**
+               * **042 严格模式**（`config.extensions.strictRequired`，默认关）：
+               * 必填缺失时禁止启用该扩展。
+               *
+               * 这一处就是「启用」的真实落点：面板的「安装 / 更新 / 重装」按钮都走
+               * 这条路由，而扩展是 MCP 子进程、**装完即接入**，没有独立的启停动作
+               * —— 安装收尾那次 `secrets.issue()/sync()` 写 `api-clients.json` 的
+               * `ext:<id>`（`enabled:true`）就是「启用」。
+               *
+               * 判定放在调市场**之前**：拒绝时目录还没落位、令牌记录也没写，
+               * 所以「被拒」=「没启用」，不是「启用了再报警」。
+               *
+               * 三条不做（见 `ext-panel.enableGate` 的注释）：不拦「保存配置」
+               * （否则必填永远补不上）、不在启动时停用存量、不改「什么叫必填」。
+               */
+              const gate = extPanel.enableGate(arg?.id);
+              if (gate.ok === false) return send(res, 400, gate);
+              /**
                * 清单索要敏感 scope 时返回 needs_scope_confirm，面板确认后再带 true 重试。
                * `confirmTier` 给新前端用：L3 扩展要额外确认到具体等级；旧前端不传
                * 这个字段时行为与以前完全一致，不会因为升级而装不上。

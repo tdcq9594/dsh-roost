@@ -182,6 +182,78 @@ export function createExtPanel({
   /** cfg 可传快照，也可传 getter（host.js 的 `let cfg` 会在 /config 保存时重读）。 */
   const cfgOf = () => (typeof cfg === 'function' ? cfg() : cfg) ?? {};
   const enabled = () => cfgOf()?.extensions?.enabled === true;
+  /**
+   * 042 严格模式开关（`config.extensions.strictRequired`，**默认关**）。
+   *
+   * 关 = 015 的行为：必填缺失只在面板上提示，不参与任何接入判定；
+   * 开 = 必填缺失时禁止启用（判定在 `enableGate`，落点见那里的注释）。
+   */
+  const strictRequired = () => cfgOf()?.extensions?.strictRequired === true;
+
+  /**
+   * 一个扩展的必填完整度。
+   *
+   * 三个口径都复用现成实现，不另写一套判断：
+   *   · 值走 `extCfg.read()`（面板与保存读写的是同一份 config.json，
+   *     不是 `cfg.ext`——那是 purpose 专用的）；
+   *   · 必填走 `validateValues()`，它已经处理了 secret 的取值方式；
+   *   · `secretPresent` 必须传 `secretKeys`，否则「密钥已配好但读不到
+   *     明文」会被误判成缺（`validateValues` 对 secret 只看这一项）。
+   *
+   * `spec` 可由调用方传进来（列表已经算过一次声明，别为同一行读两遍清单）。
+   */
+  function configStatusOf(id, spec = null) {
+    const fields = spec ?? registry.configSpecOf(id);
+    if (!fields.length) return { ok: true, missing: [] };
+    const present = new Set(extCfg.secretKeys(id));
+    const checked = validateValues(fields, extCfg.read(id), { secretPresent: present });
+    /**
+     * 只挑必填，不挑格式：`errors` 是「label：原因」的字符串，
+     * 「必须是数字」这种是**值不合法**，不是「没填」——混进来会让
+     * 红点变成「配置写错了」，指错方向。
+     */
+    const missing = (checked.errors || [])
+      .filter((s) => String(s).endsWith('：必填'))
+      .map((s) => String(s).slice(0, -'：必填'.length));
+    return { ok: missing.length === 0, missing };
+  }
+
+  /**
+   * 启用闸门（042）：只回答「现在能不能启用」，**不写盘、不改配置**。
+   *
+   * 为什么是这里、为什么是「启用」：本项目的扩展是 MCP 子进程，**装完即接入**，
+   * 没有独立的启停动作（handoff/015 §一已核实）。「启用」= 安装收尾那次令牌
+   * 签发 —— `registry.install()` 里 `secrets.issue()/sync()` 往 `api-clients.json`
+   * 写 `ext:<id>`（`enabled:true`），`extEnabledOf()` 从此为 true。
+   * 所以宿主在 `extensions.market.install` 调市场**之前**先问这里：拒绝时目录
+   * 还没落位、记录也没写，所以「被拒」就是「没启用」，不是「启用了再报警」。
+   *
+   * 三条红线（042 §③.3），改这里之前先读：
+   *   · **不许拦「保存配置」**：`saveConfig` 一个字节都没动，否则用户永远补不上
+   *     必填 → 死锁；
+   *   · **不许在启动时扫描存量并停用**：只有显式调用才判定，启动路径不碰，
+   *     升级不该把已经在跑的东西停掉；
+   *   · **不许改「什么叫必填」**：`missing` 与面板红点是同一份 `configStatusOf`，
+   *     校验规则仍归 `ext-config.ts`。
+   *
+   * 首次安装放行：那时清单还没落位，`configSpecOf` 为空 → `missing` 必为空。
+   * 拦的是「已落位扩展的启用 / 重装 / 更新」——那才是「它现在缺着必填却要跑」。
+   */
+  function enableGate(id) {
+    const key = String(id ?? '').trim();
+    if (!EXT_ID_RE.test(key)) return { ok: false, reason: 'bad_id', message: '扩展 id 不合法' };
+    if (!strictRequired()) return { ok: true, id: key, missing: [] };
+    const { missing } = configStatusOf(key);
+    if (!missing.length) return { ok: true, id: key, missing: [] };
+    return {
+      ok: false,
+      reason: 'strict_required',
+      id: key,
+      /** 与面板红点同一份 missing：拒绝时点名，不要只说「配置不完整」 */
+      missing: [...missing],
+      message: `缺 ${missing.length} 项必填，严格模式下不能启用：${missing.join('、')}`,
+    };
+  }
 
   /** 面板清单：包含总开关状态、usage 预览、字节数、来源与本地修改标注。 */
   function usageRows() {
@@ -230,31 +302,13 @@ export function createExtPanel({
         /**
          * 必填完整度：只算「声明了 required 且当前为空」的项。
          *
-         * **只用于展示，不参与任何接入判定**。老用户机器上存在「必填为空但
+         * **默认只用于展示，不参与任何接入判定**。老用户机器上存在「必填为空但
          * 一直在跑」的扩展，按它硬拦会让这些扩展直接起不来（见 handoff/015
-         * 的 §一）。这里只回答「面板上要不要提醒」。
-         *
-         * 三个口径都复用现成实现，不另写一套判断：
-         *   · 值走 `extCfg.read()`（面板与保存读写的是同一份 config.json，
-         *     不是 `cfg.ext`——那是 purpose 专用的）；
-         *   · 必填走 `validateValues()`，它已经处理了 secret 的取值方式；
-         *   · `secretPresent` 必须传 `secretKeys`，否则「密钥已配好但读不到
-         *     明文」会被误判成缺（`validateValues` 对 secret 只看这一项）。
+         * 的 §一）。这里只回答「面板上要不要提醒」；要不要**拦**由
+         * `config.extensions.strictRequired`（042）决定，判定在 `enableGate`，
+         * 而两者用的是**同一份** `configStatusOf`——红点点名的就是拒绝时点名的。
          */
-        configStatus: (() => {
-          if (!spec.length) return { ok: true, missing: [] };
-          const present = new Set(extCfg.secretKeys(e.id));
-          const checked = validateValues(spec, extCfg.read(e.id), { secretPresent: present });
-          /**
-           * 只挑必填，不挑格式：`errors` 是「label：原因」的字符串，
-           * 「必须是数字」这种是**值不合法**，不是「没填」——混进来会让
-           * 红点变成「配置写错了」，指错方向。
-           */
-          const missing = (checked.errors || [])
-            .filter((s) => String(s).endsWith('：必填'))
-            .map((s) => String(s).slice(0, -'：必填'.length));
-          return { ok: missing.length === 0, missing };
-        })(),
+        configStatus: configStatusOf(e.id, spec),
         /**
          * 这个扩展的令牌**实际**拿到哪些 scope。
          *
@@ -301,6 +355,11 @@ export function createExtPanel({
     return {
       ok: true,
       enabled: enabled(),
+      /**
+       * 042：面板要画「必填缺失时禁止启用（严格模式）」那个开关，值只能来自
+       * 宿主当前配置（前端自己存一份会和 config.json 漂移）。
+       */
+      strictRequired: strictRequired(),
       rows: out,
       totalBytes: out.reduce((n, r) => n + r.bytes, 0),
       problems: typeof registry.problems === 'function' ? registry.problems() : [],
@@ -843,6 +902,8 @@ export function createExtPanel({
   return {
     enabled, usageRows, saveUsage, clients, createClient, revokeClient,
     status, effectiveBuckets, diagnose, configOf, saveConfig,
+    /** 042 严格模式：`enableGate` 是「启用/安装」链路上唯一的判定点（宿主路由调用） */
+    strictRequired, enableGate,
     /** 明文密钥，仅供宿主进程内的扩展模块使用，不能挂到路由上 */
     runtimeOf,
   };
