@@ -898,6 +898,46 @@ export const DEFAULTS = {
          * 永远补不上，等于死锁。
          */
         strictRequired: false,
+        /**
+         * 历史消息只读出口（045）：`POST /v1/history` 与脚本 `api.history`。
+         *
+         * 默认值按「能用、但边界最紧」定：
+         *   · `enabled: true` —— 不给 `history:read` 的扩展根本调不到，
+         *     开着不会放大任何已有权限；
+         *   · `crossChat: false` —— 只能查当前会话（`chat_look` 同口径）；
+         *   · `maxLimit: 500` —— 单次上限，要更多就自己分页；
+         *   · `retentionDays: 0` —— 不额外限制，按账本实际保留；
+         *   · `allowScript: true` —— 脚本仍要单独声明 `history:read` 才有 `api.history`。
+         *
+         * **这些键必须全列在这里**：`saveConfig` 用 `pruneTo(DEFAULTS)` 裁键，
+         * 漏一个就是「面板上改了、存盘就没了」。
+         */
+        history: {
+            enabled: true,
+            /**
+             * 是否必须单独授 `history:read`。
+             *
+             * `false` = 只给了 `memory:read` 的扩展也能读（给「想全开」的部署）。
+             * 默认 `true`：读原文与读记忆不是一回事，安装确认要能分开点头。
+             */
+            scopeRequired: true,
+            /** 跨会话（列会话清单 / 查别的群）。默认关，打开后私聊仍然一律拒 */
+            crossChat: false,
+            /** 单次返回上限。要 1000 只给 500，并在返回里带 `clampedTo` */
+            maxLimit: 500,
+            /** 保留期（天）。0 = 不限制；`from` 早于它就回 `retention_expired` */
+            retentionDays: 0,
+            /** 默认返回哪几段（`text` / `sender` / `time` / `attachments`） */
+            defaultInclude: ['text', 'sender', 'time'],
+            /** 关掉则脚本侧不挂 `api.history`（扩展侧的 `/v1/history` 不受影响） */
+            allowScript: true,
+            /**
+             * `search` 要不要把附件描述（`payload` 里的文件名 / 卡片标题）也算进
+             * 命中范围。默认关：附件名不是「说过的话」，混进来会让关键词命中的
+             * 是一张图的文件名。
+             */
+            searchAttachments: false,
+        },
     },
     /**
      * 单文件脚本（任务 032）：一个 `index.mjs`，宿主 `import()` 进来直接调。

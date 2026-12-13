@@ -39,7 +39,7 @@
  *
  * 「脚本」是这条路径上的第二个形态：一个 `index.mjs`，权限写在声明里，
  * 宿主按声明**只挂它要到的能力**（`api.fs` / `api.http` / `api.llm` /
- * `api.action` / `api.memory`），没声明就是 `undefined`。
+ * `api.action` / `api.memory` / `api.history`），没声明就是 `undefined`。
  *
  * 两条兼容口径，别改：
  *   · **清单里没有 `permissions` 字段 = 存量扩展**，按全量旧行为跑

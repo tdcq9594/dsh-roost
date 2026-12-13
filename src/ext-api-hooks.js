@@ -24,7 +24,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, openSync, readSync, closeSync, } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shouldFire } from './speakup.js';
-import { chatOf, normalizeKind } from './inbound.js';
+import { chatOf, isPrivateKind, normalizeKind } from './inbound.js';
+import { historyRowOf } from './ledger-read.js';
 import { EXT_ID_RE } from './ext-registry.js';
 import { tuwenProblem } from './tuwen.js';
 import { classifyRoostCall, resolveExtTarget, narrowMsgSend, EXT_ROOST_READONLY, EXT_ROOST_CALLABLE, EXT_ROOST_SEND, } from './ext-roost.js';
@@ -132,7 +133,25 @@ roostOf = null,
 /** 主人 openid：扩展用 `target:"owner"` 时由宿主补，扩展自己拿不到 */
 ownerOf = () => '', 
 /** 「最近说话的群」解析（可选，仅 `target:"recent"` 时用） */
-resolveRecentGroupOf = null, log = () => { }, } = {}) {
+resolveRecentGroupOf = null, 
+/**
+ * 账本只读视图（`ledger-read.js` 的实例）。
+ *
+ * `/v1/history` 与 `chat_look` 用**同一份** reader：两个实例各记各的连接，
+ * 账本滚动 / 迁移时会漂，而且「同一个群在两条路里查出来不一样」这种问题
+ * 最难查。
+ */
+ledgerOf = null, 
+/** 会话映射（`sessions.entry`），历史出口用它判「目标是不是群」 */
+sessionOf = null, 
+/**
+ * 最近一个真实说话的会话（`chat_look` 的「当前会话」同口径）。
+ *
+ * 扩展没有自己的会话，`/v1/history` 不传 `chatId` 时就落在这里；
+ * 跨会话判定也以它为「当前」——和 `chat_look` 的 `want !== me.chatId`
+ * 是同一条规则。
+ */
+lastChatOf = () => '', log = () => { }, } = {}) {
     /**
      * 校验「扩展要发的这个文件」确实在它自己的目录里。
      *
@@ -1348,6 +1367,278 @@ resolveRecentGroupOf = null, log = () => { }, } = {}) {
             catch (e) {
                 return bad(`确保会话失败：${e?.message ?? e}`, 500, 'internal');
             }
+        },
+        /**
+         * 历史消息只读出口（045）：`recent` / `chats` / `search` / `around` 四种取法。
+         *
+         * ## 为什么单开一条路由而不是拆四条
+         *
+         * 四种取法共用**同一套**参数（`chatId` / `limit` / `cursor` / `from` / `to` /
+         * `uid` / `include`）与同一份权限判定。拆成四条的话，跨会话判定与 `include`
+         * 裁剪要抄四遍——抄第三遍时必然有一份忘了加 `crossChat` 判断。
+         *
+         * ## 失败必须给 reason
+         *
+         * 空数组既可能是「这段真没消息」，也可能是「你没权限 / 账本没开 / 消息不存在」。
+         * 两者混在一起，扩展只能猜，用户看到的是「她说没有」——这正是 008 系列
+         * 那批静默失效的形状。所以每一种拒绝都有自己的码，并且**非 200**。
+         *
+         * | reason | HTTP | 何时 |
+         * |---|---|---|
+         * | `history_disabled` | 403 / 503 | 宿主关了出口 / 这个 bot 没开账本 |
+         * | `scope_denied` | 403 | 没授 `history:read`（`scopeRequired:false` 时 `memory:read` 也行） |
+         * | `cross_chat_denied` | 403 | 查了别的会话且没开 `crossChat`，或目标是私聊 |
+         * | `no_chat` | 400 | 没传 `chatId`，且当前没有「最近说话的会话」 |
+         * | `not_found` | 404 | `around` 的 `messageId` 不在这个会话里 |
+         * | `retention_expired` | 400 | `from` 早于保留期 |
+         * | `query_failed` | 500 | 查库抛错（账本损坏 / 权限不对） |
+         *
+         * ## 附件只给类型与描述
+         *
+         * 整形在 `historyRowOf()`（`ledger-read.js`）里一次做完：`payload` 的
+         * base64、`media` 的本地路径都不会出现在返回值里。这条边界与 `/v1/media`
+         * 是同一个立场——历史是「知道发生过什么」，不是「拿到原始文件」。
+         */
+        async history({ body, client }) {
+            const conf = cfgOf?.()?.extensions?.history ?? {};
+            if (conf.enabled === false) {
+                return {
+                    status: 403,
+                    body: {
+                        ok: false,
+                        error: 'forbidden',
+                        reason: 'history_disabled',
+                        message: '宿主关掉了历史出口（config.extensions.history.enabled = false）',
+                    },
+                };
+            }
+            /**
+             * scope 判定放在 hook 里而不是路由表上：`scopeRequired:false` 时
+             * `memory:read` 也放行，这是**配置相关**的判定，路由层的静态 scope
+             * 表达不了。代价是这一条在文档的 scope 列里显示成「任意有效令牌」，
+             * 所以 `ROUTE_NOTES` 里把两个 scope 都写明。
+             */
+            const scopes = Array.isArray(client?.scopes) ? client.scopes : [];
+            const needScope = conf.scopeRequired !== false;
+            const okScope = scopes.includes('history:read')
+                || (!needScope && scopes.includes('memory:read'));
+            if (!okScope) {
+                return {
+                    status: 403,
+                    body: {
+                        ok: false,
+                        error: 'forbidden',
+                        reason: 'scope_denied',
+                        message: needScope
+                            ? '缺 scope：history:read（读历史要单独授权）'
+                            : '缺 scope：history:read（或 memory:read，当前配置允许用它代替）',
+                    },
+                };
+            }
+            const src = typeof ledgerOf === 'function' ? ledgerOf() : null;
+            if (!src?.available?.()) {
+                return {
+                    status: 503,
+                    body: {
+                        ok: false,
+                        error: 'unavailable',
+                        reason: 'history_disabled',
+                        message: '这个机器人没开账本（找不到 events.db），历史读不到',
+                    },
+                };
+            }
+            const op = String(body?.op ?? 'recent').trim() || 'recent';
+            if (!['recent', 'chats', 'search', 'around'].includes(op)) {
+                return bad(`不认识的 op：${op}（可用 recent / chats / search / around）`);
+            }
+            const maxLimit = Math.min(Math.max(Math.round(Number(conf.maxLimit) || 500), 1), 2000);
+            const asked = Math.max(Math.round(Number(body?.limit) || 100), 1);
+            const limit = Math.min(asked, maxLimit);
+            /** 只有真被夹过才带这个字段：扩展要能区分「我要的它给了」和「被砍了」 */
+            const clampedTo = asked > maxLimit ? maxLimit : 0;
+            const include = Array.isArray(body?.include) && body.include.length
+                ? body.include.map((x) => String(x)).filter((x) => ['text', 'sender', 'time', 'attachments'].includes(x))
+                : (Array.isArray(conf.defaultInclude) && conf.defaultInclude.length
+                    ? conf.defaultInclude.map((x) => String(x))
+                    : ['text', 'sender', 'time']);
+            const ownerId = String(ownerOf?.() ?? '');
+            const from = Math.max(Number(body?.from) || 0, 0);
+            const to = Math.max(Number(body?.to) || 0, 0);
+            const retentionDays = Math.max(Number(conf.retentionDays) || 0, 0);
+            if (retentionDays > 0 && from > 0) {
+                const oldest = Date.now() - retentionDays * 24 * 3600 * 1000;
+                if (from < oldest) {
+                    return {
+                        status: 400,
+                        body: {
+                            ok: false,
+                            error: 'bad_request',
+                            reason: 'retention_expired',
+                            message: `from 早于保留期（${retentionDays} 天，最早只能从 ${new Date(oldest).toISOString()} 起）`,
+                        },
+                    };
+                }
+            }
+            const want = String(body?.chatId ?? '').trim();
+            const current = String(lastChatOf?.() ?? '').trim();
+            const crossChat = conf.crossChat === true;
+            /** `chats` 是「跨会话」的能力本身：列得出别的会话，就等于放开了跨会话 */
+            if (op === 'chats') {
+                if (!crossChat) {
+                    return {
+                        status: 403,
+                        body: {
+                            ok: false,
+                            error: 'forbidden',
+                            reason: 'cross_chat_denied',
+                            message: '列会话清单属跨会话能力，宿主没开 config.extensions.history.crossChat',
+                        },
+                    };
+                }
+                const rows = (src.chats({ limit, cap: maxLimit }) || [])
+                    /** 私聊永不出现在清单里：列出来就等于告诉扩展「有这么个人在跟她私聊」 */
+                    .filter((r) => !isPrivateKind(String(r.kind ?? '')));
+                return {
+                    status: 200,
+                    body: {
+                        ok: true,
+                        op,
+                        rows: rows.map((r) => ({
+                            chatId: r.chatId,
+                            kind: r.kind,
+                            count: r.count,
+                            lastAt: r.lastAt,
+                            lastAtText: new Date(r.lastAt).toISOString().slice(0, 16).replace('T', ' '),
+                        })),
+                        next: '',
+                        hasMore: false,
+                        ...(clampedTo ? { clampedTo } : {}),
+                    },
+                };
+            }
+            const chatId = want || current;
+            if (!chatId) {
+                return {
+                    status: 400,
+                    body: {
+                        ok: false,
+                        error: 'bad_request',
+                        reason: 'no_chat',
+                        message: '缺 chatId，而且现在没有「最近说话的会话」可以兜底',
+                    },
+                };
+            }
+            /**
+             * 跨会话判定，与 `chat_look` 同一条红线：
+             *   · 当前会话（`want === current`）不问 kind —— 她正在这个会话里说话，
+             *     读它自己的上下文不算越界（私聊也照此，`chat_look` 同样只拦跨的）；
+             *   · 别的会话要 `crossChat=true`，**而且只能是群 / 频道**；
+             *     别人的私聊任何配置下都不开。
+             */
+            if (want && want !== current) {
+                if (!crossChat) {
+                    return {
+                        status: 403,
+                        body: {
+                            ok: false,
+                            error: 'forbidden',
+                            reason: 'cross_chat_denied',
+                            message: '只能查当前会话；跨会话要在面板「扩展 → 历史消息出口」里打开',
+                        },
+                    };
+                }
+                const kind = String(sessionOf?.(want)?.kind ?? '').trim()
+                    || String((src.chats({ onlyChatId: want, limit: 1 }) || [])[0]?.kind ?? '');
+                if (!kind) {
+                    return {
+                        status: 403,
+                        body: {
+                            ok: false,
+                            error: 'forbidden',
+                            reason: 'cross_chat_denied',
+                            message: '找不到这个会话，先列一遍能看的会话再挑 chatId',
+                        },
+                    };
+                }
+                if (isPrivateKind(kind)) {
+                    return {
+                        status: 403,
+                        body: {
+                            ok: false,
+                            error: 'forbidden',
+                            reason: 'cross_chat_denied',
+                            message: '只能查群聊。别人的私聊任何情况下都不查',
+                        },
+                    };
+                }
+            }
+            const cursor = Math.max(Number(String(body?.cursor ?? '').replace(/[^\d]/g, '')) || 0, 0);
+            const uid = String(body?.uid ?? '').trim();
+            const q = String(body?.q ?? '').trim();
+            if (op === 'around') {
+                const messageId = String(body?.messageId ?? '').trim();
+                if (!messageId)
+                    return bad('around 需要 messageId');
+                /**
+                 * `before: 0` 是合法请求（只要中心那一条），所以不能写
+                 * `Number(x) || 20` —— 那会把 0 当成「没传」。NaN 才回默认值。
+                 */
+                const num = (v, d) => {
+                    const n = Number(v);
+                    return Number.isFinite(n) ? n : d;
+                };
+                const before = Math.min(Math.max(num(body?.before, 20), 0), 200);
+                const after = Math.min(Math.max(num(body?.after, 20), 0), 200);
+                const got = src.historyAround({ chatId, messageId, before, after, from, to });
+                if (got.error) {
+                    return { status: 500, body: { ok: false, error: 'internal', reason: 'query_failed', message: '账本查询失败（已记日志）' } };
+                }
+                if (!got.found) {
+                    return {
+                        status: 404,
+                        body: {
+                            ok: false,
+                            error: 'not_found',
+                            reason: 'not_found',
+                            message: `这个会话里没有 id / msgId 为「${messageId.slice(0, 60)}」的消息`,
+                        },
+                    };
+                }
+                return {
+                    status: 200,
+                    body: {
+                        ok: true,
+                        op,
+                        chatId,
+                        rows: got.rows.map((r) => historyRowOf(r, { include, ownerId })),
+                        next: got.next,
+                        hasMore: got.hasMore,
+                        ...(clampedTo ? { clampedTo } : {}),
+                    },
+                };
+            }
+            if (op === 'search' && !q)
+                return bad('search 需要 q（关键词）');
+            const got = op === 'search'
+                ? src.historySearch({
+                    chatId, q, limit, beforeSeq: cursor, from, to, uid, searchAttachments: conf.searchAttachments === true,
+                })
+                : src.historyRecent({ chatId, limit, beforeSeq: cursor, from, to, uid });
+            if (got.error) {
+                return { status: 500, body: { ok: false, error: 'internal', reason: 'query_failed', message: '账本查询失败（已记日志）' } };
+            }
+            return {
+                status: 200,
+                body: {
+                    ok: true,
+                    op,
+                    chatId,
+                    rows: got.rows.map((r) => historyRowOf(r, { include, ownerId })),
+                    next: got.next,
+                    hasMore: got.hasMore,
+                    ...(clampedTo ? { clampedTo } : {}),
+                },
+            };
         },
     };
 }
