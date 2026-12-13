@@ -579,7 +579,7 @@ function createSqliteStore(file, log) {
          * 和 from/to 过滤的区别：过滤只在命中里筛，时间臂是即使关键词不匹配
          * 也把那段时间的事拉进来（"上个月聊了什么"没有关键词可搜）。
          */
-        inRange({ from = 0, to = 0, limit = 20, chatId = '', aliases = [] } = {}) {
+        inRange({ from = 0, to = 0, limit = 20, offset = 0, chatId = '', aliases = [] } = {}) {
             const d = open();
             if (!d || !(Number(to) > Number(from)))
                 return [];
@@ -591,7 +591,10 @@ function createSqliteStore(file, log) {
                 args.push(...keys);
             }
             args.push(Math.max(1, Number(limit) || 20));
-            const sql = `SELECT * FROM journal WHERE ${where.join(' AND ')} ORDER BY at DESC LIMIT ?`;
+            /** 040：`offset` 默认 0——`journal.ts:2337` 与 `host.ts` 的 `memory.search` 都调这里，
+             *  漏默认值会让既有调用传 `undefined` 进 SQL（SQLite 直接报错） */
+            args.push(Math.max(0, Number(offset) || 0));
+            const sql = `SELECT * FROM journal WHERE ${where.join(' AND ')} ORDER BY at DESC LIMIT ? OFFSET ?`;
             return d.prepare(sql).all(...args).map(normRow);
         },
         update(id, patch) {
@@ -1525,17 +1528,19 @@ function createJsonlStore(file, log) {
             const alive = new Map(load().map((r) => [String(r.id), !Number(r.invalidAt)]));
             return [...new Set((ids || []).filter(Boolean).map(String))].filter((id) => alive.get(id) === true);
         },
-        /** C1 时间臂：同 sqlite 版——取窗内最近的活动日记 */
-        inRange({ from = 0, to = 0, limit = 20, chatId = '', aliases = [] } = {}) {
+        /** C1 时间臂：同 sqlite 版——取窗内最近的活动日记（`offset` 默认 0，与 sqlite 版同口径） */
+        inRange({ from = 0, to = 0, limit = 20, offset = 0, chatId = '', aliases = [] } = {}) {
             if (!(Number(to) > Number(from)))
                 return [];
             const keys = chatId ? chatKeys(chatId, aliases) : [];
+            const lim = Math.max(1, Number(limit) || 20);
+            const off = Math.max(0, Number(offset) || 0);
             return load()
                 .filter((r) => Number(r.at) >= from && Number(r.at) < to && !Number(r.invalidAt))
                 /** 与 sqlite 版同口径：全局(chat_id='')条目不进本群时间臂 */
                 .filter((r) => !keys.length || keys.includes(r.chatId))
                 .sort((a, b) => Number(b.at) - Number(a.at))
-                .slice(0, Math.max(1, Number(limit) || 20));
+                .slice(off, off + lim);
         },
         update(id, patch) {
             load();

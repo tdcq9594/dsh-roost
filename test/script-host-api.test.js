@@ -4,10 +4,11 @@
  * 035 把三条链路接上了，但 `scriptHostOf()` 返回 `{}`，于是声明了
  * `llm` / `panel:action` / `memory:read` 的脚本拿到的 `api.*` 全是 `undefined`。
  * 这一份盯的就是那三个键**真的可用**、且**只给窄的那一面**：
- *   · `llm`    —— 8000 字上限 / 2000 tokens 夹取 / 额度前置（不通过不调模型）；
+ *   · `llm`    —— **不夹参数、不截 prompt**（040 取消 8000 / 2000 / [0,2] / system 2000），
+ *                 额度前置（不通过不调模型）、超上下文如实报 `context_overflow`；
  *   · `action` —— `notify` / `state` / `send`；`send` 只走 `sendOut`（额度前置、
- *                 总开关由 `sendOut` 兜住），未知名字明确拒；
- *   · `memory` —— 全局可读（`chatId` 空 = 全库）、`limit` 上限 50、**不含 `vec`**；
+ *                 总开关由 `sendOut` 兜住），未知名字明确拒；超 1200 字**如实拒**不发；
+ *   · `memory` —— 全局可读（`chatId` 空 = 全库）、`limit` **不设上限** + `offset` 翻页、**不含 `vec`**；
  *   · 三个接口各自抛错都转成 `{ok:false}`，宿主不崩。
  *
  * 观察点说明（为什么这么测）：
@@ -255,30 +256,39 @@ export function createActions({ api }) {
   }
 });
 
-test('T3 prompt 超 8000 字：reason=too_long，且 stream 一次都没调', async () => {
+/**
+ * 040 改口径：8000 字上限取消（长度不设限，真超上下文由模型侧报错）。
+ * 这条从「超长要在调模型之前拒掉」翻成「超长也要真的进模型调用，且 prompt 原样透传」。
+ */
+test('T3 prompt 超 8000 字：不再因宿主上限被拒，照常调模型且不截断', async () => {
   const fake = fakeLlm();
   const s = installScript({
     permissions: ['llm', 'panel:action'],
     dataDir: tmpDir(),
     source: `
 export function createActions({ api }) {
-  return { async ask() { return { ok: true, data: await api.llm('字'.repeat(8001)) }; } };
+  return { async ask() { return { ok: true, data: await api.llm('字'.repeat(20000)) }; } };
 }
 `,
   });
   const h = await bootHost({ dataDir: s.dataDir, llm: fake, extraConfig: { model: { default: { provider: 'p1', model: 'm1' } } } });
   try {
     const d = dataOf(await runAction(h, s.id, 'ask'));
-    assert.equal(d.ok, false);
-    assert.equal(d.reason, 'too_long');
-    assert.equal(fake.calls.length, 0, '超长要在调模型之前拒掉，不能「调了再截」');
+    assert.equal(d.ok, true, `040 取消 8000 上限后应照常调模型，实际 ${JSON.stringify(d)}`);
+    assert.notEqual(d.reason, 'too_long', '不许再出现宿主侧 too_long');
+    assert.equal(fake.calls.length, 1, '超长 prompt 也要真的进模型调用');
+    assert.equal(fake.calls[0].messages[0].content[0].text.length, 20000, 'prompt 原样透传，不截断');
   } finally {
     h.done();
     clearInProcessCache(s.id);
   }
 });
 
-test('T4 maxTokens 999999：被夹到 2000（断言传给 stream 的实参）', async () => {
+/**
+ * 040 改口径：maxTokens / temperature **不夹**，原样透传给模型（行不行由模型侧决定）。
+ * 原断言是「999999 → 2000 / 9 → 2」，与「不静默降级」的新口径互斥，故同步翻新。
+ */
+test('T4 maxTokens / temperature 不夹：999999 与 9 原样透传（断言传给 stream 的实参）', async () => {
   const fake = fakeLlm();
   const s = installScript({
     permissions: ['llm', 'panel:action'],
@@ -294,8 +304,8 @@ export function createActions({ api }) {
     const d = dataOf(await runAction(h, s.id, 'ask'));
     assert.equal(d.ok, true);
     assert.equal(fake.calls.length, 1);
-    assert.equal(fake.calls[0].maxTokens, 2000, '上限 2000');
-    assert.equal(fake.calls[0].temperature, 2, '温度上限 2');
+    assert.equal(fake.calls[0].maxTokens, 999999, 'maxTokens 原样透传，不许夹到 2000');
+    assert.equal(fake.calls[0].temperature, 9, 'temperature 原样透传，不许夹到 2');
   } finally {
     h.done();
     clearInProcessCache(s.id);
@@ -525,7 +535,11 @@ export function createActions({ api }) {
   }
 });
 
-test('T11 send 的 text 超 1200：截到 1200 再发', async () => {
+/**
+ * 040 改口径：从「静默截到 1200 再发」翻成「超 1200 如实拒、一条都不发」。
+ * 上限值本身不变（与 `deliver` 同口径），变的是「不许替脚本改它想说的话」。
+ */
+test('T11 send 的 text 超 1200：reason=too_long，且一条都没发', async () => {
   const rpc = await startRpc();
   const s = installScript({
     permissions: ['panel:action'],
@@ -544,13 +558,16 @@ export function createActions({ api }) {
     /**
      * 2000 个**互不相同**的字：`guardOutgoing` 的退化检测会把「同一段重复四次
      * 以上」判成 degenerate 拦下来（那是给模型复读用的闸），拿 `'字'.repeat(2000)`
-     * 测会被出站闸挡在通道层，测不到 1200 这个上限。
+     * 测会被出站闸挡在通道层，测不到长度这一条。
      */
     const long = Array.from({ length: 2000 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('');
-    dataOf(await runAction(h, s.id, 'go', { chatId: 'c2c:1', text: long }));
+    const d = dataOf(await runAction(h, s.id, 'go', { chatId: 'c2c:1', text: long }));
+    assert.equal(d.ok, false, `超长必须如实拒，实际 ${JSON.stringify(d)}`);
+    assert.equal(d.reason, 'too_long');
+    assert.match(d.message, /2000/, 'message 要带实际字数');
+    assert.match(d.message, /1200/, 'message 要带上限');
     const sent = rpc.calls.filter((c) => c.method === 'msg.send');
-    assert.equal(sent.length, 1);
-    assert.equal(sent[0].params.content.length, 1200, '正文上限 1200（与 deliver 同口径）');
+    assert.equal(sent.length, 0, '超长不许静默截断后发出去');
   } finally {
     h.done();
     rpc.close();
@@ -667,7 +684,11 @@ test('T13b memory.search({chatId})：只返回该会话', async () => {
   }
 });
 
-test('T14 memory.search({limit:999})：最多 50 条', async () => {
+/**
+ * 040 改口径：50 条上限取消，`limit` 只夹下界（至少 1 条），上界交给调用方。
+ * 夹具只有 60 条，`limit: 999` 应原样拿到 60 条。
+ */
+test('T14 memory.search({limit:999})：不再夹 50（返回全部 60 条）', async () => {
   const dataDir = tmpDir();
   const j = createJournal({ file: join(dataDir, 'journal.sqlite'), log: () => {} });
   const now = Date.now();
@@ -683,7 +704,9 @@ test('T14 memory.search({limit:999})：最多 50 条', async () => {
   try {
     const d = dataOf(await runAction(h, s.id, 'go'));
     assert.equal(d.ok, true);
-    assert.equal(d.rows.length, 50, `上限 50，实际 ${d.rows.length}`);
+    assert.equal(d.rows.length, 60, `上限已取消，60 条应该全拿到，实际 ${d.rows.length}`);
+    assert.equal(d.limit, 999, '返回值带 limit（原样回显）');
+    assert.equal(d.offset, 0, '返回值带 offset');
   } finally {
     h.done();
     clearInProcessCache(s.id);
