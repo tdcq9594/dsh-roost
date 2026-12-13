@@ -8056,9 +8056,16 @@ window.__ModuleLoader__.load({
                     setNotesBusy(false);
                 }
             };
+            /**
+             * 人物详情的单调序号：切人比切会话更快、更随意（墙上连点两个人），
+             * 先点那个的 `/person` 晚回来就会把后点的人覆盖掉。规则与 `loadSeqRef` 同一套。
+             */
+            const personSeqRef = useRef(0);
             const openPerson = async (p) => {
                 if (!p)
                     return;
+                /** 同步取号；`setDetail(null)` 是「立刻清屏」，它属于这次点击，不需要判 */
+                const seq = ++personSeqRef.current;
                 setPicked(p);
                 setDetail(null);
                 setEditForm(null); // 切人必清表单，免得 A 群草稿串到 B 群
@@ -8067,13 +8074,22 @@ window.__ModuleLoader__.load({
                 try {
                     const r = await get('/person?key=' + encodeURIComponent(p.key || p.name)
                         + '&chatId=' + encodeURIComponent(mem?.chatId || ''));
+                    if (seq !== personSeqRef.current)
+                        return;
                     setDetail(r?.ok === false ? { err: r.message || '读不到详情' } : r);
                 }
                 catch (e) {
+                    if (seq !== personSeqRef.current)
+                        return;
                     setDetail({ err: e.message });
                 }
                 finally {
-                    setDetailBusy(false);
+                    /**
+                     * `finally` 也要判：迟到的 `finally` 会把后一次的 busy 提前关掉——
+                     * 表现为「转圈没了，内容还是旧的」的时机错觉。
+                     */
+                    if (seq === personSeqRef.current)
+                        setDetailBusy(false);
                 }
             };
             if (!mem)
@@ -25645,10 +25661,23 @@ window.__ModuleLoader__.load({
                     setConfigRev(String(r.revision || ''));
             }, []);
             /**
+             * 记忆加载的单调序号：**只有最新那次允许落地**。
+             *
+             * 先选 A 再选 B 时，A 的请求可能比 B 晚回来：成功就把页面退回 A，
+             * 失败更糟——`setMem(null)` 直接把 B 已经画好的内容清空，用户以为记忆丢了。
+             * 取号必须在第一个 `await` 之前同步完成，否则并发两次会拿到同一个号。
+             *
+             * 不用 AbortController：`req()` 不支持取消，改整条请求链的收益不值这个风险；
+             * 号只决定「这次结果要不要写」，不会误杀后发的请求。
+             */
+            const loadSeqRef = useRef(0);
+            /**
              * `pick` 是记忆页上选中的会话（空 = 跟随「最近说话的那个」）。
              * 两个接口都带上它，否则切了会话看到的还是原来那个群的日记和图谱。
              */
             const loadMemory = useCallback(async (pick = memPickRef.current) => {
+                /** 同步取号，晚到的结果在这里比对后丢弃 */
+                const seq = ++loadSeqRef.current;
                 /**
                  * 两个接口一起拉，合并成一份。
                  *
@@ -25665,6 +25694,14 @@ window.__ModuleLoader__.load({
                  * （收尾是静默发生的，不摆在面板上就只能翻日志）。
                  */
                 const [r, g, c] = await Promise.all([get('/memory' + qs), get('/graph' + qs), get('/closing')]);
+                /**
+                 * 迟到了就一个字都别写。
+                 *
+                 * **两个出口都要判**：失败那条走 `setMem(null)`，不判的话迟到的失败
+                 * 会把用户当前看得好好的那份清空——比显示旧数据更糟。只守成功等于没修。
+                 */
+                if (seq !== loadSeqRef.current)
+                    return;
                 if (r.ok === false) {
                     setMem(null);
                     return;
