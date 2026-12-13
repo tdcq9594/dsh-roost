@@ -5940,7 +5940,7 @@ window.__ModuleLoader__.load({
                  * 四行固定（群聊/私聊/频道/未知），后端只回有数据的行，
                  * 缺的那几行显示 0，读不到就一行「暂无」。
                  */
-                h('div', { className: 'roost-note', style: { marginTop: 10, marginBottom: 6 } }, '按场景：这些记忆来自哪种会话。扩展记忆没有会话，落「未知」。'), (() => {
+                h('div', { className: 'roost-note', style: { marginTop: 10, marginBottom: 6 } }, '按场景：这些记忆来自哪种会话。扩展记忆没有会话，落「未知」。频道（含频道私信）单独一档。'), (() => {
                     const scenes = Array.isArray(srcStats.scenes) ? srcStats.scenes : [];
                     if (!scenes.length)
                         return h('div', { className: 'roost-empty' }, '暂无');

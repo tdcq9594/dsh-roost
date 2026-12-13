@@ -859,7 +859,7 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
      * 删掉（宁可重下一次，也不留一个来路不明的目录被当成命中）。
      * `.part` 残留下载只在超过保留期时回收（正常结束 `finally` 就清了）。
      */
-    function sweepPkg() {
+    function sweepPkg(protect = []) {
         let names = [];
         try {
             names = fs.readdirSync(pkgRoot);
@@ -872,6 +872,11 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
         let removed = 0;
         for (const name of names) {
             const root = join(pkgRoot, name);
+            /** 本次正在用 / 刚建的那一份：绝不删，并按「最新」计入配额，免得被尾部规则带走 */
+            if (protect.includes(name)) {
+                keep.push({ root, at: now() });
+                continue;
+            }
             if (name.endsWith('.part')) {
                 let st = null;
                 try {
@@ -1175,16 +1180,6 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
         }
         running.add(key);
         try {
-            /**
-             * 清一次包缓存（成本只是一次 `readdir`），**只在安装入口做、不起定时器**。
-             * 清理失败绝不能挡住这次安装：缓存是优化，不是前置条件。
-             */
-            try {
-                sweepPkg();
-            }
-            catch (e) {
-                log.warn?.(`[ext-market] 包缓存清理失败（不影响本次安装）：${e?.message ?? e}`);
-            }
             setPhase('index', '正在准备安装', key);
             /**
              * 先取一次索引，用它判断这个 id 是**扩展**还是**脚本**。
@@ -1307,6 +1302,7 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
         return dest;
     }
     async function installInner(id, { confirmScopes = false, confirmTier, force = false, takeOver = false } = {}, prefetched = null) {
+        let usedPkgName = ''; // 本次用到 / 建成的缓存目录名（`<id>@<sha12>`），finally 保护它
         const key = String(id ?? '');
         if (!EXT_ID_RE.test(key))
             return { ok: false, reason: 'bad_id', message: '扩展 id 不合法' };
@@ -1427,6 +1423,7 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
              * （`ext-registry.ts` 的 `install()`）。那里改成 rename 就等于把缓存吃掉。
              */
             const cacheRoot = pkgRootOf(key, want);
+            usedPkgName = `${key}@${String(want).slice(0, 12)}`;
             /** 落位源必须是「目录名 = id」的那一层（`registry.install` 的 `expectedId`） */
             const pkgDir = join(cacheRoot, key);
             partRoot = `${cacheRoot}.part`;
@@ -1598,6 +1595,13 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
              */
             if (partRoot)
                 rmrfSync(partRoot);
+            /** 049：每次装完清一次缓存，但**绝不删本次刚用/刚建的那一份**（否则确认那一步永远命中不了） */
+            try {
+                sweepPkg(usedPkgName ? [usedPkgName] : []);
+            }
+            catch (e) {
+                log.warn?.(`[ext-market] 包缓存清理失败（不影响本次安装）：${e?.message ?? e}`);
+            }
         }
     }
     /**
@@ -2002,8 +2006,9 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
         listScripts,
         /**
          * 包缓存（047）。`pkgRootOf(id, sha256)` 给测试与「查缓存占了多少盘」用，
-         * `sweepPkg()` 是 `install()` 开头那一次清理的同一份实现——单独暴露只为
-         * 让它能被直接调用验证（面板暂不接）。
+         * `sweepPkg(protect)` 是 `installInner()` 的 finally 那一次清理的同一份实现
+         * （049 起从 `install()` 开头挪过来，并带 `protect` 保住本次那一份）——
+         * 单独暴露只为让它能被直接调用验证（面板暂不接）。
          */
         pkgRootOf,
         sweepPkg,

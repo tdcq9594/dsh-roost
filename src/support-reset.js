@@ -62,6 +62,7 @@ export const DSH_CLEAR_NAMES = Object.freeze([
     'memory.json', 'memory.json.prev', 'journal.sqlite', 'journal.sqlite-wal', 'journal.sqlite-shm',
     'graph.sqlite', 'graph.sqlite-wal', 'graph.sqlite-shm', 'audit.log', 'audit.log.prev',
     'sessions.json', 'agent-sessions.json', 'purpose-state.json', 'purpose-state.json.prev',
+    // 039 起新版本不再写这份，保留只为清掉旧部署留下的文件
     'self.json', 'profile-history.json', 'mood.json', 'mood-history.json', 'awake.json',
     'gap-mark.json', 'recall-log.json', 'channel-posts.json', 'closing.json', 'nudge.json',
     'speakup.json', 'mind-model.json', 'ext-proactive.json', 'ext-rejections.jsonl',

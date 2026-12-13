@@ -64,7 +64,7 @@ test('环形历史：上限 200，最新在前，只留结构化字段', () => {
 
 test('环形历史：clear 后盘上也是空的', () => {
   const dir = mkdtempSync(join(tmpdir(), 'roost-ring-'));
-  const file = join(dir, 'mood-history.json');
+  const file = join(dir, 'ring-test.json');
   const ring = createHistoryRing({ file });
   ring.push({ valence: 0.2, reason: '被夸了一句' });
   assert.equal(ring.size, 1);

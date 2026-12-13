@@ -1,4 +1,3 @@
-// TODO(ts-host-src-cleanup): 见 handoff/003-host-src/report.md §遗留
 // dsh-roost · 宿主半边（DSH 插件入口）
 //
 // 角色：**被 ai-chat 推消息的宿主**，不碰 QQ。
@@ -4510,10 +4509,12 @@ export function apply(ctx) {
         }
         const mood = createMood({ cfgOf: () => cfg.mood });
         /**
-         * 两份行为日志（B4 / D3）。**不存消息正文**：心情历史只有数值和原因，
-         * 召回日志只有 id / 分数 / 命中原因和检索词长度，面板展示了也不会变成第二份聊天记录。
+         * 召回日志（D3）。**不存消息正文**：只有 id / 分数 / 命中原因和检索词长度，
+         * 面板展示了也不会变成第二份聊天记录。
+         *
+         * 心情历史（B4）不再单独建环：039 起 `mood.json` 自己记 history，旧环 049 停写
+         * （文件留盘，不删用户数据）。
          */
-        const moodHistory = createHistoryRing({ file: join(dataDir(), 'mood-history.json'), max: 200, log: (m) => log.warn(m) });
         const recallLog = createHistoryRing({ file: join(dataDir(), 'recall-log.json'), max: 200, log: (m) => log.warn(m) });
         /**
          * D8 经历层：她主动做过的事，24h 过期，独立 events.json。
@@ -11699,7 +11700,6 @@ export function apply(ctx) {
                         const cur = mood.get();
                         const valence = Math.max(-1, Math.min(1, cur.valence + obs.valence));
                         mood.set({ valence, reason: obs.reason });
-                        moodHistory.push({ valence, reason: obs.reason, source: 'observe' });
                     }
                 }
                 /**
@@ -15412,11 +15412,7 @@ export function apply(ctx) {
                             }
                             /** B4：心情历史属行为日志，独立清空，不随记忆清；当前心情不动 */
                             case 'mood.history.clear':
-                                moodHistory.clear();
-                                /**
-                                 * 039 · 1.7：面板 04 段现在读的是 `mood.json` 里那份历史，
-                                 * 只清旧环等于按了没反应——两份一起清，按钮才名副其实。
-                                 */
+                                /** 039 起只有 `mood.json` 一份历史，旧环已停写 */
                                 mood.clearHistory();
                                 return send(res, 200, { ok: true, message: '心情历史清了，当前心情没动' });
                             /** D8：经历层独立清空入口（开关关着也能清），不碰日记与 facts */
@@ -16413,7 +16409,7 @@ export function apply(ctx) {
                             emotions: mood.listEmotions(),
                             /**
                              * 039 · 1.7：历史改成 `mood.json` 里那份（三维齐全、200 条上限），
-                             * 不再是旧的 `mood-history.json` 环（那份只记 valence+reason 且只回 20 条）。
+                             * 不再是旧的心情历史环（那份只记 valence+reason 且只回 20 条，049 已停写）。
                              * 随状态一起下发，不新开接口——面板只发一个请求就够。
                              */
                             history: mood.history({ limit: 200 }),
@@ -16447,7 +16443,6 @@ export function apply(ctx) {
                         log.warn(`不认识的反馈：${String(raw).slice(0, 20)}（只认 like/unlike/up/down）`);
                         return send(res, 400, { ok: false, message: `不认识的反馈：${String(raw).slice(0, 20)}`, ...mood.get() });
                     }
-                    moodHistory.push({ valence: r.valence, reason: r.reason, source: 'feedback' });
                     /**
                      * C3：官方点赞点踩直接结算到主动 kind 权重（§14.2-13 要求优先复用
                      * 这条现成通路，文本分类只作补充）。判方向用 normalizeFeedback，
