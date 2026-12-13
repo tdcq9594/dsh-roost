@@ -122,13 +122,19 @@ test('I1 哈希一致时直接收工：不下载、不落位、不写受管块',
   assert.equal(r.market.progress().phase, 'done', '进度条要收尾，不能停在 download');
 });
 
-test('I2 force 才真正重装：下载 + 落位 + 暂停恢复都走一遍', async () => {
+test('I2 force 才真正重装：复用已校验缓存重新落位 + 暂停恢复都走一遍', async () => {
   const r = await rig();
   await preinstall(r);
   const out = await r.market.install('bili', { force: true });
   assert.equal(out.ok, true, out.message);
   assert.equal(out.alreadyLatest, undefined);
-  assert.equal(r.ctl.downloadCalls, 1);
+  /**
+   * 047 起同哈希的包会命中 `.market-tmp/.pkg/` 的内容寻址缓存，`force` 只
+   * 「照着索引重新铺一遍」，不再把整仓 tar.gz 下一遍（缓存同样是哈希校验过的，
+   * 坏包进不来）。下载次数从这里改了，落位次数不变——这条守的是「force 仍然
+   * 真的重铺」，不是「必须花一次网络」。
+   */
+  assert.equal(r.ctl.downloadCalls, 0, '同哈希的已校验缓存不该再下一遍');
   assert.equal(r.ctl.installCalls, 1);
   assert.ok(r.ctl.renderCalls >= 2, '更新要摘除 + 恢复受管块');
   assert.ok(r.registry.read('bili'), '扩展目录仍在');
@@ -268,11 +274,11 @@ test('I15 强制重装 + 敏感权限：确认之后 force 仍在，第二次请
   assert.equal(out.alreadyLatest, undefined, 'force 不能被短路覆盖');
   assert.equal(r.ctl.installCalls, 1, '只有确认后那一次真的落位');
   /**
-   * 下载是两次：判 `needs_scope_confirm` 需要先解出暂存清单，所以第一次请求
-   * 就已经下过一份；确认后的重试不复用暂存目录，会再下一次整仓 tar.gz。
-   * 慢网络下这个重复开销仍在（本轮没动它，属已知的后续优化点）。
+   * 047 起不再重复下载：`preinstall` 那次已经把校验通过的包留在
+   * `.market-tmp/.pkg/<id>@<sha12>/`，两次 `force` 请求都直接复用（`force`
+   * 只重铺不重下）。这条断言就是「确认一次不再多下一次整包」的回归钉。
    */
-  assert.equal(r.ctl.downloadCalls, 2);
+  assert.equal(r.ctl.downloadCalls, 0, '缓存命中时确认路径一次都不该重下');
 });
 
 const ROOT = new URL('..', import.meta.url);
