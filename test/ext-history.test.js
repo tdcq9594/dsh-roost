@@ -202,7 +202,13 @@ async function boot({
   });
   const api = createApiV1({ dir, clientStore: store, auditFn: () => {}, hooks });
 
-  const port = 38000 + Math.floor(Math.random() * 1500);
+  /**
+   * 045：端口不许落进 Linux ephemeral 区间（32768–60999）。原来的 38000+random(1500)
+   * 正好踩在里面，两个用例并行就撞 → EADDRINUSE 后 `fetch failed`（PR #174 的 Node 22
+   * 上真发生一次）。18000–20000 在区间之外，且 `ports: [p, p+1, p+2]` 的退避仍在。
+   * 注意不能写 `port: 0`：`ts-src/server.ts:185` 的 `tries = ports.filter(Boolean)` 会把 0 过滤掉。
+   */
+  const port = 18000 + Math.floor(Math.random() * 2000);
   const inst = createInboundServer({
     port, ports: [port, port + 1, port + 2], token: '',
     onInbound: () => {}, onV1: (req, res, url, h) => api.handle(req, res, url, h), log: () => {},
