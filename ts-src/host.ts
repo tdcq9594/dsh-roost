@@ -351,8 +351,8 @@ import { createPurposePolicy, createSharedBudget } from './outbound-purpose-poli
 import { buildFollowUpCandidates } from './followup-candidate.js';
 import { normalizeUiSpec, readUiData, UI_KINDS, UI_GROUPS } from './ext-ui.js';
 import { createUiActionQueue } from './ext-ui-actions.js';
-import { runInProcessAction, warmInProcess, readInProcessContext, isInProcessWarm, forgetInProcess } from './ext-inprocess.js';
-import { SCRIPT_ENTRY, SCRIPT_ID_RE, SCRIPT_SOURCE_FILE, hasPerm, scriptRootOf, scriptsEnabled } from './ext-script-perms.js';
+import { runInProcessAction, warmInProcess, readInProcessContext, isInProcessWarm, forgetInProcess, prefetchInProcessContext, scriptContextStats } from './ext-inprocess.js';
+import { SCRIPT_ENTRY, SCRIPT_ID_RE, SCRIPT_SOURCE_FILE, hasPerm, resolveScriptRuntime, scriptRootOf, scriptsEnabled } from './ext-script-perms.js';
 import { createExtContextJoiner } from './ext-context.js';
 import * as sharedDeps from './shared-deps.js';
 import { mergeGroupCandidates, localGroupCandidates, mergeSeenGroups } from './group-list.js';
@@ -6799,6 +6799,7 @@ export function apply(ctx) {
             dataDir: dataDir(),
             host: scriptHostOf(s.id),
             cfg,
+            runtime: scriptRuntimeOf(s),
             log: (m) => log.warn(`[script:${s.id}] ${m}`),
           });
           if (!run?.handled) return void await done(false, '', run?.reason || '这个命令没有实现');
@@ -6838,6 +6839,7 @@ export function apply(ctx) {
         secrets: rc.secrets,
         env: { ROOST_DEPS_DIR: sharedDeps.depsDir(), ...inprocessApiEnv(extId) },
         systemTurn,
+        runtime: 'inprocess',
         log: (m) => log.warn(`[ext:${extId}] ${m}`),
       });
       if (!run?.handled) return void await done(false, '', run?.reason || '这个命令没有实现');
@@ -7011,6 +7013,7 @@ export function apply(ctx) {
             dataDir: dataDir(),
             host: scriptHostOf(s.id),
             cfg,
+            runtime: scriptRuntimeOf(s),
             log: (m) => log.warn(`[script:${s.id}] ${m}`),
           });
           if (!run?.handled) return void await done(false, null, run?.reason || '这个动作没有实现');
@@ -7048,6 +7051,7 @@ export function apply(ctx) {
         secrets: rc.secrets,
         env: { ROOST_DEPS_DIR: sharedDeps.depsDir(), ...inprocessApiEnv(extId) },
         systemTurn,
+        runtime: 'inprocess',
         log: (m) => log.warn(`[ext:${extId}] ${m}`),
       });
       if (!run?.handled) return void await done(false, null, run?.reason || '这个动作没有实现');
@@ -8853,6 +8857,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       entry: SCRIPT_ENTRY,
       perms: src.permissions,
       version: src.version === undefined ? '' : String(src.version),
+      /** `.source.json` 里安装那一刻写的形态，原样透出、不在宿主做校验（053b） */
+      runtime: src.runtime,
     };
   }
 
@@ -8933,6 +8939,25 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /** 扫盘失败当「没有脚本」：注入点不该因为一个坏目录让她的回话失败 */
       log.debug(`脚本清单读取失败：${e?.message ?? e}`);
       return [];
+    }
+  }
+
+  /** 一个脚本该用哪种形态（053b · S1）。三维判定写在 ext-script-perms，这里只拼参数 */
+  const scriptRuntimeOf = (one: any) => resolveScriptRuntime(
+    cfg?.scripts?.perScript?.[String(one?.id ?? '')],
+    one?.runtime,
+  );
+
+  /**
+   * 把本轮正文预取给所有 worker 形态、已热的脚本。
+   * **不重算清单指纹**：直接读 `scriptListCache.list`（join 每轮已经刷过），
+   * 否则这条热路径每轮多一次「每脚本一次 stat」。冷启动第一轮 cache 为空 = 本轮不预取，可接受。
+   */
+  function prefetchScriptContext(chatId: string, userText: string) {
+    const list = scriptListCache?.list ?? [];
+    for (const s of list) {
+      if (scriptRuntimeOf(s) !== 'worker') continue;
+      try { prefetchInProcessContext(s.id, { chatId, userText }); } catch { /* 旁路 */ }
     }
   }
 
@@ -9485,6 +9510,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       dataDir: dataDir(),
       host: scriptHostOf(s.id),
       cfg,
+      runtime: scriptRuntimeOf(s),
       log: (m) => log.debug(`脚本 ${s.id} 预热：${m}`),
     });
   }
@@ -12388,7 +12414,14 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
      * 放在最前面、并且吞掉所有异常 —— 这是一条旁路，不许影响消息链路。
      */
     try {
-      noteUserText(chatOf(payload, { sessionMode: cfg.guild?.sessionMode })?.chatId, payload?.text);
+      const rid = chatOf(payload, { sessionMode: cfg.guild?.sessionMode })?.chatId;
+      noteUserText(rid, payload?.text);
+      /**
+       * 预取（053b）：**必须用 lastUserText 里那份**，不能用 payload.text ——
+       * `text()` 那侧从 userTextOf 取（trim + 2000 截断后），key 不同源就永远命不中。
+       */
+      const lastText = lastUserText.get(String(rid ?? '')) || '';
+      if (lastText && rid) prefetchScriptContext(String(rid), lastText);
     } catch { /* 记不下来就算了，扩展那边退回「只注入目录」 */ }
     /**
      * A3：语音转写读数。只扫附件、只进内存，不做判断也不改消息。
@@ -14084,6 +14117,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           }), { count: 0, pluginTools: 0, signature: '', error: '' }),
           /** 能力策略接管后 `cfg.permissions` 不再是实际判据，面板要另作标注 */
           capabilitiesEnabled: safe('capabilitiesEnabled', () => capStore.enabled(), false),
+          /** 053b：脚本上下文预取的命中率与时间窗（真机 P50/P95 就从这里读） */
+          scriptContext: safe('scriptContext', () => scriptContextStats(), null),
         });
       }),
 
@@ -14252,6 +14287,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                       dataDir: dataDir(),
                       host: scriptHostOf(s.id),
                       cfg,
+                      runtime: scriptRuntimeOf(s),
                       log: (m) => log.warn?.(`[script:${s.id}] ${m}`),
                     });
                     if (!run?.handled) {
@@ -14333,6 +14369,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                     timeoutMs: 150_000,
                     /** aurabot 式系统会话：扩展点「现在刷一轮」直接跑宿主内部一轮 */
                     systemTurn,
+                    runtime: 'inprocess',
                     /** 扩展侧按函数用；宿主内部是对象，这一层必须换掉 */
                     log: (m) => log.warn?.(m),
                   });

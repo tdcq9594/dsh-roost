@@ -59,6 +59,7 @@ import { pathToFileURL } from 'node:url';
 import {
   SCRIPT_MAX_BYTES, buildScriptApi, hasPerm, normalizePerms, scriptsEnabled,
 } from './ext-script-perms.js';
+import { createWorkerHost } from './ext-worker-host.js';
 
 /**
  * 单段上限从 `ext-prompt.js` 借过来，而不是在这儿写个 2000。
@@ -72,9 +73,85 @@ import { MAX_CONTEXT_CHARS } from './ext-prompt.js';
 /** id -> { stamp, mod, actions, actionsStamp, permKey, perms, script, ctx } */
 const cache = new Map();
 
+/**
+ * `text()` 那侧与预取那侧必须用同一个 key，否则永远命不中（053b）。
+ */
+export function contextKeyOf(chatId: any, userText: any) {
+  return `${String(chatId ?? '')}\x1f${createHash('sha1').update(String(userText ?? '')).digest('hex')}`;
+}
+
+/** `${id}\x1f${key}` -> 发出时刻（ms），上限 200 条，LRU */
+const ctxSentAt = new Map();
+const CTX_SENT_MAX = 200;
+
+/** 预取观测（模块级，整进程一份） */
+const stats = { sent: 0, hit: 0, miss: 0, cold: 0, samples: [] as number[] };
+
+/** 命中延迟样本只留最近 50 个（就是「预取 → text() 读」的时间窗） */
+export function scriptContextStats() {
+  const s = stats.samples.slice();
+  const pct = (p: number) => (s.length ? s.slice().sort((a, b) => a - b)[Math.min(s.length - 1, Math.floor((p / 100) * s.length))] : 0);
+  return {
+    sent: stats.sent, hit: stats.hit, miss: stats.miss, cold: stats.cold,
+    hitRate: stats.sent + stats.miss ? stats.hit / (stats.sent + stats.miss) : 0,
+    p50: pct(50), p95: pct(95), samples: s.length,
+  };
+}
+
+/**
+ * 入站即预取（宿主在 `onInbound` 里调）。
+ * - 只对 worker 形态且已热的脚本发；
+ * - 同一 key 在 8 s 内只发一次（天然去重，用户连发同一句不会打满 worker）；
+ * - 同步返回，任何异常都吞掉——这是一条旁路，不许影响消息链路。
+ */
+export function prefetchInProcessContext(id: any, { chatId = '', userText = '' }: any = {}) {
+  try {
+    const rec = cache.get(String(id ?? ''));
+    if (!rec?.worker || !rec.worker.isWarm()) return false;
+    const key = contextKeyOf(chatId, userText);
+    const k = `${String(id)}\x1f${key}`;
+    const at = ctxSentAt.get(k);
+    const now = Date.now();
+    if (at && now - at < 8000) return false;          // 去重：同一句 8 s 内不重发
+    if (rec.worker.readContextSync(key)) return false; // 已有未过期命中，也不用发
+    /** LRU 淘汰 */
+    if (ctxSentAt.size >= CTX_SENT_MAX) {
+      const oldest = ctxSentAt.keys().next().value;
+      if (oldest !== undefined) ctxSentAt.delete(oldest);
+    }
+    ctxSentAt.set(k, now);
+    rec.worker.requestContext(key, String(chatId ?? ''), String(userText ?? ''));
+    stats.sent++;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 被 `forgetInProcess` 明确遗忘过的 id（C1b PR1）。
+ * 遗忘 = 卸载语义：在重新 `warmInProcess` 之前，不允许 `runInProcessAction`
+ * 为它懒启动新的 worker（避免「删掉的脚本又自己活过来」）。
+ */
+const forgotten = new Set();
+
 export function clearInProcessCache(id) {
-  if (id) cache.delete(id);
-  else cache.clear();
+  if (id) {
+    const rec = cache.get(id);
+    if (rec?.worker) {
+      /**
+       * 同步签名不变，不等 terminate；但不会泄漏线程与 96 MB 上限：
+       * `stop()` 内部先同步 markClosed，再异步 terminate + 关两个端口。
+       */
+      void rec.worker.stop('clearInProcessCache');
+    }
+    cache.delete(id);
+  } else {
+    for (const rec of cache.values()) {
+      if (rec?.worker) void rec.worker.stop('clearInProcessCache');
+    }
+    cache.clear();
+  }
 }
 
 /**
@@ -89,6 +166,8 @@ export function clearInProcessCache(id) {
  * 实现上直接复用 `clearInProcessCache`：只有一份删除逻辑，不复制。
  */
 export function forgetInProcess(id) {
+  /** 记下遗忘标记：之后 `runInProcessAction` 不再为它懒启动 worker，直到重新预热 */
+  if (id) forgotten.add(String(id));
   clearInProcessCache(id);
 }
 
@@ -208,6 +287,105 @@ function asLog(v) {
 }
 
 /**
+ * worker 内 `api.llm` / `action` / `memory` / `history` 的宿主侧落点（C1b PR1）。
+ *
+ * 唯一真相是调用方传进来的 `host`（宿主里就是 `scriptHostOf(id)` 那一套：
+ * `scriptLlm` / `scriptAction` / `scriptMemory` / `scriptHistory`）——
+ * 这里只做方法名分派，**不重判权限**。
+ */
+function workerRpcOf(host) {
+  const h = host && typeof host === 'object' ? host : {};
+  return async (method, args) => {
+    const a = Array.isArray(args) ? args : [];
+    const name = String(method ?? '');
+    switch (name) {
+      case 'llm':
+        if (typeof h.llm !== 'function') throw new Error('宿主未提供 llm 接口');
+        return await h.llm(a[0], a[1]);
+      case 'action':
+        if (typeof h.action !== 'function') throw new Error('宿主未提供 action 接口');
+        return await h.action(a[0], a[1]);
+      case 'memory.search':
+      case 'memory.recent':
+      case 'memory.byDay': {
+        const fn = h.memory && h.memory[name.slice('memory.'.length)];
+        if (typeof fn !== 'function') throw new Error('宿主未提供 memory 接口');
+        return await fn.apply(h.memory, a);
+      }
+      case 'history.recent':
+      case 'history.search':
+      case 'history.around': {
+        const fn = h.history && h.history[name.slice('history.'.length)];
+        if (typeof fn !== 'function') throw new Error('宿主未提供 history 接口');
+        return await fn.apply(h.history, a);
+      }
+      default:
+        throw new Error(`未知 RPC 方法：${name}`);
+    }
+  };
+}
+
+/**
+ * worker 形态的 `ensureActions` 分支（C1b PR1）。
+ *
+ * 动作表不在宿主进程里：`rec.worker` 是 worker 宿主句柄，`rec.remoteActions`
+ * 是 worker 报回来的动作名集合；**不设 `rec.actions`**。
+ */
+async function ensureWorkerActions({
+  id, root, entry, config, secrets, env, log, script, perms, dataDir, host, limits,
+}: any) {
+  if (forgotten.has(String(id))) return { ok: false, reason: 'worker 已停止' };
+  const rec = ctxOf(id);
+  const normPerms = perms === null || perms === undefined ? null : normalizePerms(perms).perms;
+  const permKey = normPerms === null ? '~legacy' : `~${normPerms.slice().sort().join(',')}`;
+
+  if (rec.worker) {
+    if (!rec.worker.isWarm()) return { ok: false, reason: 'worker 已终止' };
+    if (rec.permKey && rec.permKey !== permKey) {
+      await rec.worker.stop('permissions-changed');
+      rec.worker = null;
+      rec.remoteActions = null;
+      rec.hasContext = false;
+    } else {
+      rec.script = script === true;
+      rec.perms = normPerms;
+      rec.permKey = permKey;
+      rec.worker.refreshConfig(config || {}, secrets || {}, env || {});
+      return { ok: true };
+    }
+  }
+
+  const whost = createWorkerHost({
+    id,
+    root,
+    entry,
+    dataDir: dataDir || '',
+    log,
+    limits,
+    onRpc: workerRpcOf(host),
+  });
+  const started = await whost.start({
+    config: config || {},
+    secrets: secrets || {},
+    env: env || {},
+    perms: perms === undefined ? null : perms,
+    script: script === true,
+  });
+  if (!started?.ok) {
+    return { ok: false, reason: started?.reason || 'worker 启动失败' };
+  }
+  rec.worker = whost;
+  rec.remoteActions = new Set(Array.isArray(started.actionNames) ? started.actionNames : []);
+  rec.hasContext = started.hasContext === true;
+  rec.script = script === true;
+  rec.perms = normPerms;
+  rec.permKey = permKey;
+  /** worker 形态动作表不在宿主进程：不设 rec.actions */
+  rec.actions = null;
+  return { ok: true };
+}
+
+/**
  * 加载（或复用缓存里的）inprocess 动作表。
  *
  * 抽出来是因为现在有三个调用方：跑面板动作、预热、读每轮上下文。
@@ -229,6 +407,8 @@ async function ensureActions({
    */
   script = false, perms = null, dataDir = '', host = {},
   cfg = null,
+  /** 执行形态（C1b PR1）：默认 'inprocess'；不传时下面的现有路径逐字不变 */
+  runtime = 'inprocess',
 }: any) {
   /**
    * 总闸在**最前面**：停用之后连 import 都不做，缓存里已有的也不复用。
@@ -237,6 +417,12 @@ async function ensureActions({
    */
   if (script === true && !scriptsEnabled(cfg)) {
     return { ok: false, reason: '脚本功能已停用（config.scripts.enabled = false）' };
+  }
+  if (runtime === 'worker') {
+    return ensureWorkerActions({
+      id, root, entry, config, secrets, env, log, script, perms, dataDir, host,
+      limits: cfg?.scripts?.limits,
+    });
   }
   const { mod, stamp } = await loadModule({ id, root, entry });
   const factory = mod?.createActions ?? mod?.default?.createActions;
@@ -354,6 +540,8 @@ async function ensureActions({
  */
 export async function warmInProcess(opts: any = {}) {
   if (!opts?.id || !opts?.root || !opts?.entry) return { ok: false, reason: '缺参数' };
+  /** 重新预热 = 解除 forget 留下的停止标记（允许再次为它起 worker） */
+  forgotten.delete(String(opts.id));
   try {
     const r = await ensureActions(opts);
     return r.ok ? { ok: true } : r;
@@ -369,7 +557,10 @@ export async function warmInProcess(opts: any = {}) {
  * 判断——扩展完全可能热好了但这一轮就是不想注入（返回空串是合法结果）。
  */
 export function isInProcessWarm(id) {
-  return Boolean(cache.get(String(id ?? ''))?.actions);
+  const rec = cache.get(String(id ?? ''));
+  /** worker 形态看 host.isWarm()（PR1） */
+  if (rec?.worker) return Boolean(rec.worker.isWarm());
+  return Boolean(rec?.actions);
 }
 
 /**
@@ -402,6 +593,24 @@ export function readInProcessContext(id, { chatId = '', userText = '' }: any = {
    * 有副作用（写文件、发请求）。没授权就不该让它跑。
    */
   if (rec?.script && !hasPerm(rec.perms, 'context:inject')) return '';
+  /** worker 形态（C1b PR1/PR2）：只做同步捞，预取在 onInbound 里接线 */
+  if (rec?.worker) {
+    const key = contextKeyOf(chatId, userText);
+    const out = rec.worker.readContextSync(key);
+    const k = `${String(id)}\x1f${key}`;
+    if (typeof out === 'string' && out) {
+      stats.hit++;
+      const at = ctxSentAt.get(k);
+      if (at !== undefined) {
+        stats.samples.push(Date.now() - at);
+        while (stats.samples.length > 50) stats.samples.shift();
+      }
+      return out.length > MAX_CONTEXT_CHARS ? out.slice(0, MAX_CONTEXT_CHARS) : out;
+    }
+    if (ctxSentAt.has(k)) stats.miss++;
+    else stats.cold++;
+    return '';
+  }
   const fn = rec?.actions?.__context;
   if (typeof fn !== 'function') return '';
   try {
@@ -433,13 +642,30 @@ export function readInProcessContext(id, { chatId = '', userText = '' }: any = {
  */
 export async function runInProcessAction({
   id, root, entry, action, payload = null,
-  config = {}, secrets = {}, env = {}, log = () => {}, timeoutMs = 30_000,
+  config = {}, secrets = {}, env = {}, log = () => {}, timeoutMs = 0,
   /** 宿主内部「系统会话轮次」：让进程内扩展像 aurabot 那样直接跑一轮模型 */
   systemTurn = null,
   /** 单文件脚本（任务 032）：见 `ensureActions` 的同名参数 */
   script = false, perms = null, dataDir = '', host = {}, cfg = null,
+  /** 执行形态（C1b PR1）：默认 'inprocess'；不传时下面现有路径逐字不变 */
+  runtime = 'inprocess',
 }: any = {}) {
   if (!id || !root || !entry) return { handled: false, reason: '缺参数' };
+  if (runtime === 'worker') {
+    const loaded = await ensureActions({
+      id, root, entry, config, secrets, env, log, systemTurn,
+      script, perms, dataDir, host, cfg, runtime,
+    });
+    if (!loaded.ok) return { handled: false, reason: loaded.reason };
+    const rec = cache.get(id);
+    if (!rec?.worker) return { handled: false };
+    if (!rec.remoteActions || !rec.remoteActions.has(action)) return { handled: false };
+    /** 没显式传 timeoutMs 时交给 worker 宿主按 `limits.actionMs` 兜底（053b） */
+    return await rec.worker.runAction(action, payload, {
+      ...(Number(timeoutMs) > 0 ? { timeoutMs: Number(timeoutMs) } : {}),
+      config, secrets, env,
+    });
+  }
   const loaded = await ensureActions({
     id, root, entry, config, secrets, env, log, systemTurn,
     script, perms, dataDir, host, cfg,
@@ -449,12 +675,13 @@ export async function runInProcessAction({
   const fn = loaded.actions[action];
   if (typeof fn !== 'function') return { handled: false };
 
+  const waitMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
   let timer = null;
   try {
     const out = await Promise.race([
       Promise.resolve().then(() => fn(payload ?? {})),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`动作 ${action} 超过 ${Math.round(timeoutMs / 1000)} 秒没返回`)), timeoutMs);
+        timer = setTimeout(() => reject(new Error(`动作 ${action} 超过 ${Math.round(waitMs / 1000)} 秒没返回`)), waitMs);
       }),
     ]);
     return { handled: true, result: out };
