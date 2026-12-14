@@ -345,22 +345,37 @@ export function createReviewLog({ dirOf, max = REVIEW_LOG_MAX, now = () => Date.
     return next;
   }
 
-  return { fileOf, read, append, get, update };
+  /**
+   * 清空日志（052 面板页头的「清空日志」）。返回被删掉的条数。
+   *
+   * 为什么必须有这个入口：`review-log.json` 里是**全部外发正文的本地副本，
+   * 含私聊**。只增不减等于把这些正文永久留在磁盘上，面板必须给一个明确的删除口。
+   *
+   * 读坏了也要能清：`read()` 对坏文件返回 `[]`，这里照样 `save([])` 覆盖，
+   * 于是 `removed` 是 0 但文件被重置——「主人要求删」优先于「留证据」。
+   */
+  function clear() {
+    const n = read().length;
+    save([]);
+    return n;
+  }
+
+  return { fileOf, read, append, get, update, clear };
 }
 
 /* ------------------------------------------------------------------ *
- * 两条路由的纯逻辑（052 面板直接消费）
+ * 三条路由的纯逻辑（052 面板直接消费）
  * ------------------------------------------------------------------ */
 
 /**
- * 把 `GET /review/log` 与 `POST /review/release` 的逻辑抽出来。
+ * 把 `GET /review/log`、`POST /review/release`、`POST /review/clear` 的逻辑抽出来。
  *
  * 不埋在 `api.route` 的闭包里，理由和 `reviewLogAppend` 一样：**要能测**。
  * T17 需要「造一条 blocked 记录 → 调 release → 假 channel 收到原文 → 再点一次
  * 返回 ok:false」，闭包里做这件事只能起宿主。
  *
  * @param {object} o
- * @param {object} o.store  `createReviewLog()` 的产物（只要 read/get/update）
+ * @param {object} o.store  `createReviewLog()` 的产物（只要 read/get/update/clear）
  * @param {(o:{scene:string,target:string,text:string})=>Promise<any>} o.send
  * @param {() => number} [o.now]
  */
@@ -405,7 +420,19 @@ export function createReviewRoutes({ store, send, now = () => Date.now() }: any 
     return { status: 200, ok: true, id: rec.id };
   }
 
-  return { list, release };
+  /**
+   * 清空日志（面板页头的「清空日志」，二次确认在前端做）。
+   *
+   * **幂等**：空日志、读坏的文件都返回 `{ ok:true, removed:0 }`，绝不抛错——
+   * 「点一下没反应」比「点一下 500」更让人以为面板坏了。
+   * 只清 `review-log.json`，**不碰配置**（T7 守这一条）。
+   */
+  function clear() {
+    const removed = Number(store?.clear?.() ?? 0);
+    return { ok: true, removed: Number.isFinite(removed) && removed > 0 ? Math.round(removed) : 0 };
+  }
+
+  return { list, release, clear };
 }
 
 /* ------------------------------------------------------------------ *

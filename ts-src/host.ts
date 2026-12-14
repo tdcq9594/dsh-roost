@@ -13919,7 +13919,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /**
        * 发送前审核的观测出口（B2a 数据层，052 面板直接消费）。
        *
-       * 两条都在 `route()` 里注册 → 自动过 `fence()` 那道令牌栅栏，
+       * 三条都在 `route()` 里注册 → 自动过 `fence()` 那道令牌栅栏，
        * 与其余面板接口同一套鉴权，不新造。
        *
        * 第一条只读：不写盘、不改状态，`limit` 默认 50、夹在 1–200。
@@ -13938,6 +13938,18 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       route('/review/release', async (req, res) => {
         const body = await bodyOf(req);
         const r = await reviewRoutes.release({ id: body?.id });
+        return send(res, r.status || 200, r);
+      }),
+
+      /**
+       * 清空审核日志（052 面板页头「清空日志」，二次确认在前端）。
+       *
+       * `review-log.json` 里是**全部外发正文的本地副本，含私聊**，所以面板必须
+       * 给一个明确的删除口。幂等：空日志也回 `{ ok:true, removed:0 }`。
+       * 同样只在 `route()` 里注册（自动过 `fence()`），不另开 `if (url === …)` 分支。
+       */
+      route('/review/clear', async (req, res) => {
+        const r: any = await reviewRoutes.clear();
         return send(res, r.status || 200, r);
       }),
 
