@@ -19683,6 +19683,7 @@ window.__ModuleLoader__.load({
        * 不列的话，`scripts` 会变成「只存在于 config.json、面板改不到」的漏网段。
        */
       ['scripts', '单文件脚本', 'enabled：脚本（一个 index.mjs，宿主 import 进来直接调）的总开关。默认开；关掉后市场不展示脚本、已装的不加载。'
+        + 'runtime / perScript / limits.*：脚本执行形态与 worker 资源上限（heartbeatMs / maxQueue 下批生效）。'
         + '日常在「扩展 → 市场」的脚本段点，这里只给手改'],
     ]
 
@@ -24168,6 +24169,15 @@ window.__ModuleLoader__.load({
       const [revokeAsk, setRevokeAsk] = useState(null)
       const [market, setMarket] = useState(null)
       const [marketBusy, setMarketBusy] = useState('')
+      /** 053b：`/status` 的 scriptContext 观测（拿不到就不画） */
+      const [scriptCtx, setScriptCtx] = useState(null)
+      useEffect(() => {
+        let dead = false
+        get('/status').then((r) => {
+          if (!dead && r?.ok !== false) setScriptCtx(r?.scriptContext || null)
+        }).catch(() => {})
+        return () => { dead = true }
+      }, [market])
       /** 5.6：搜索 / 分类 / 标签都在服务端筛，这里只存条件 */
       const [marketQuery, setMarketQuery] = useState('')
       const [marketCategory, setMarketCategory] = useState('')
@@ -24420,6 +24430,20 @@ window.__ModuleLoader__.load({
           toast(on === true ? '脚本已启用' : '脚本已停用（已装的不再加载）')
           await loadMarket(true, marketFilters())
         } finally { setMarketBusy('') }
+      }
+      /**
+       * 单个脚本切换执行形态（053b · S1）：写 `scripts.perScript[id].runtime`。
+       * 切到 worker 前要确认 —— worker 形态下 api.* 变异步，脚本必须 await。
+       */
+      const toggleScriptRuntime = async (id, next) => {
+        if (next === 'worker' && !window.confirm(
+          'worker 形态下脚本跑在独立线程：崩溃 / 死循环不再拖垮宿主，但 api.llm / api.memory / api.history 都是异步的，脚本必须 await。切过去？')) return
+        setMarketBusy(`rt:${id}`)
+        try {
+          const r = await post('/config?mode=patch', { scripts: { perScript: { [id]: { runtime: next } } } })
+          if (!r?.ok) throw new Error(r?.message || '切换失败')
+          await loadMarket(true, marketFilters())
+        } catch (e) { toast?.(String(e?.message ?? e), 'bad') } finally { setMarketBusy('') }
       }
       const checkUpdates = async () => {
         setMarketBusy('updates')
@@ -25019,7 +25043,7 @@ window.__ModuleLoader__.load({
           className: 'roost-diag-h',
           style: { marginTop: 12, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
         },
-          '脚本（单文件 · 进程内）',
+          '脚本（单文件 · 进程内 / worker 可切）',
           h('label', {
             style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 400 },
           },
@@ -25042,6 +25066,7 @@ window.__ModuleLoader__.load({
                     x.version ? h('span', { className: 'd' }, ` · v${x.version}`) : null,
                     h('span', { className: 'd' },
                       ` · ${x.size ? `${Math.round((x.size / 1024) * 10) / 10} KB` : '大小未知'}`),
+                    h('span', { className: 'd' }, x.runtime === 'worker' ? ' · worker' : ' · 进程内'),
                     x.revoked ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ' · 已撤回') : null,
                     x.updateAvailable ? h('span', { className: 'd', style: { color: 'var(--warn)' } }, ' · 有更新') : null,
                     x.installed ? h('span', { className: 'd' }, ' · 已装') : null,
@@ -25070,6 +25095,14 @@ window.__ModuleLoader__.load({
                           onConfirm: () => marketAct('extensions.market.remove', x.id),
                         })
                       : null,
+                    h('button', {
+                      type: 'button',
+                      className: 'roost-btn',
+                      disabled: marketBusy === x.id || marketBusy === `rt:${x.id}`,
+                      onClick: () => toggleScriptRuntime(x.id, x.runtime === 'worker' ? 'inprocess' : 'worker'),
+                    }, x.runtime === 'worker' ? '切回进程内' : '切到 worker'),
+                    h('span', { className: 'roost-faint' },
+                      'worker 只隔离崩溃与死循环，不是文件系统沙盒：脚本仍能读进程可读的文件'),
                   ),
                 )),
               )
@@ -25077,6 +25110,10 @@ window.__ModuleLoader__.load({
                 market
                   ? '市场里还没有脚本条目。'
                   : '刷新市场后这里会列出可安装的脚本。')),
+          scriptCtx
+            ? h('div', { className: 'roost-faint', style: { marginTop: 4 } },
+                `上下文预取：命中 ${scriptCtx.hit}/${scriptCtx.sent + scriptCtx.miss}（P50 ${scriptCtx.p50}ms / P95 ${scriptCtx.p95}ms）`)
+            : null,
         ] : []),
         ...(showInstalled ? [
         h('div', { className: 'roost-diag-h', style: { marginTop: 12 } }, '已装扩展'),
