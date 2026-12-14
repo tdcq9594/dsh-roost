@@ -114,5 +114,10 @@ export function createScriptSupervisor({ now = () => Date.now(), disable = null,
         states.delete(key);
         disableNotified.delete(key);
     };
-    return { stateOf, noteCrash, noteHang, noteOk, canWarm, reset };
+    /**
+     * 055：当前有记账的 id（含未停用、正在退避的）——面板健康行靠它数到「退避中」。
+     * 注意：**不是**运行中的 id、也不是已安装清单；`noteOk` 清零后 id 仍在（计数全 0），`reset` 才删。
+     */
+    const ids = () => Array.from(states.keys());
+    return { stateOf, noteCrash, noteHang, noteOk, canWarm, reset, ids };
 }

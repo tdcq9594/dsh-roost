@@ -352,7 +352,7 @@ import { buildFollowUpCandidates } from './followup-candidate.js';
 import { normalizeUiSpec, readUiData, UI_KINDS, UI_GROUPS } from './ext-ui.js';
 import { createUiActionQueue } from './ext-ui-actions.js';
 import { runInProcessAction, warmInProcess, readInProcessContext, isInProcessWarm, forgetInProcess, prefetchInProcessContext, scriptContextStats, setWorkerCrashHandler } from './ext-inprocess.js';
-import { createScriptSupervisor, backoffOf } from './ext-script-supervise.js';
+import { createScriptSupervisor } from './ext-script-supervise.js';
 import { SCRIPT_ENTRY, SCRIPT_ID_RE, SCRIPT_SOURCE_FILE, hasPerm, resolveScriptRuntime, scriptRootOf, scriptsEnabled } from './ext-script-perms.js';
 import { createExtContextJoiner } from './ext-context.js';
 import * as sharedDeps from './shared-deps.js';
@@ -14183,7 +14183,12 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           scriptHealth: safe('scriptHealth', () => {
             const out: any = {};
             const per = cfg?.scripts?.perScript || {};
-            for (const id of Object.keys(per)) {
+            /**
+             * 055：并集 —— `perScript` 只有在停用 / 切形态时才有键，
+             * 光看它数不到「崩溃过、正在退避、还没停用」的脚本（面板那格恒 0）。
+             */
+            const ids = new Set([...Object.keys(per), ...scriptSupervisor.ids()]);
+            for (const id of ids) {
               const st = scriptSupervisor.stateOf(id);
               out[id] = { disabled: per[id]?.disabled === true, reason: String(per[id]?.disabledReason ?? ''),
                 crashStreak: st.crashStreak, hangStreak: st.hangStreak, nextWarmAt: st.nextWarmAt };

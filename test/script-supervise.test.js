@@ -249,3 +249,40 @@ test('T31 监督层接线切片：退避关卡 / warmScript 双层 / disable 进
   assert.ok(retry.includes('scriptSupervisor.reset('), '/scripts/retry 必须调 scriptSupervisor.reset(');
   assert.ok(retry.includes('force: true'), '/scripts/retry 必须传 force: true（跳过 30 s 失败窗口）');
 });
+
+test('T32 ids() 返回有记账的 id：崩溃后出现、reset 删除、noteOk 不清 id', () => {
+  const sup = createScriptSupervisor({ now: () => 1_000 });
+  assert.deepEqual(sup.ids(), [], '初始应为空');
+  sup.noteCrash('a');
+  sup.noteHang('b');
+  assert.deepEqual(sup.ids().sort(), ['a', 'b'], '记账后的 id 必须出现');
+  sup.noteOk('a');
+  assert.deepEqual(sup.ids().sort(), ['a', 'b'], 'noteOk 只清计数，不删 id');
+  assert.equal(sup.stateOf('a').crashStreak, 0);
+  sup.reset('a');
+  assert.deepEqual(sup.ids(), ['b'], 'reset 才删 id');
+});
+
+test('T33 scriptHealth 并集接线切片：perScript ∪ supervisor.ids() 且用 Set 去重', () => {
+  const raw = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
+  const host = stripComments(raw);
+  const supRaw = readFileSync(new URL('../ts-src/ext-script-supervise.ts', import.meta.url), 'utf8');
+
+  const start = host.indexOf('scriptHealth: safe(');
+  assert.ok(start >= 0, '找不到 scriptHealth: safe(');
+  const endMark = host.indexOf('}, null),', start);
+  assert.ok(endMark > start, '找不到 scriptHealth 段终点 }, null),');
+  const seg = host.slice(start, endMark + '}, null),'.length);
+  assert.ok(seg.includes('scriptSupervisor.ids()'), 'scriptHealth 段必须含 scriptSupervisor.ids()');
+  assert.ok(seg.includes('new Set('), 'scriptHealth 段必须含 new Set(（并集去重，不是数组拼接）');
+  // 反向：不许直接把数组拼接当并集遍历（必须是 `new Set([...])`）；
+  // 正则锚在 `of` / `=` 之后——否则会把正确的 `new Set([...])` 本体也误判命中
+  const NO_SET = /(?:of|=)\s*\[\.\.\.Object\.keys\(per\),\s*\.\.\.scriptSupervisor\.ids\(\)\]/;
+  assert.equal(NO_SET.test(seg), false, 'scriptHealth 段不许出现不带 Set 的数组拼接并集');
+  assert.ok(seg.includes('disabled: per[id]?.disabled === true'), '停用判据仍读配置 per[id]?.disabled');
+  assert.equal(host.includes('backoffOf'), false, 'host.ts 不许再出现 backoffOf（未用导入必须删净）');
+
+  const retLine = stripComments(supRaw).split(/\r?\n/).find((line) => /^\s*return \{\s*stateOf\b/.test(line));
+  assert.ok(retLine, '找不到 return { stateOf（导出 return 行）');
+  assert.ok(retLine.includes('ids'), 'ext-script-supervise.ts 的 return { 行必须导出 ids');
+});

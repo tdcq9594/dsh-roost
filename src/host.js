@@ -14485,7 +14485,12 @@ export function apply(ctx) {
                         scriptHealth: safe('scriptHealth', () => {
                             const out = {};
                             const per = cfg?.scripts?.perScript || {};
-                            for (const id of Object.keys(per)) {
+                            /**
+                             * 055：并集 —— `perScript` 只有在停用 / 切形态时才有键，
+                             * 光看它数不到「崩溃过、正在退避、还没停用」的脚本（面板那格恒 0）。
+                             */
+                            const ids = new Set([...Object.keys(per), ...scriptSupervisor.ids()]);
+                            for (const id of ids) {
                                 const st = scriptSupervisor.stateOf(id);
                                 out[id] = { disabled: per[id]?.disabled === true, reason: String(per[id]?.disabledReason ?? ''),
                                     crashStreak: st.crashStreak, hangStreak: st.hangStreak, nextWarmAt: st.nextWarmAt };
