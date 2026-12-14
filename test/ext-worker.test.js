@@ -17,9 +17,10 @@ import { syncBuiltinESMExports } from 'node:module';
 
 import {
   runInProcessAction, warmInProcess, readInProcessContext,
-  isInProcessWarm, forgetInProcess, clearInProcessCache,
+  isInProcessWarm, forgetInProcess, clearInProcessCache, prefetchInProcessContext,
 } from '../src/ext-inprocess.js';
 import { createWorkerHost } from '../src/ext-worker-host.js';
+import { resolveScriptRuntime } from '../src/ext-script-perms.js';
 
 let seq = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -293,4 +294,215 @@ test('T9 产物红线：execArgv / resourceLimits / receiveMessageOnPort / 端�
   assert.equal(text.includes("ctxPort.on('message')"), false, 'ctxPort 禁止 on message');
   assert.equal(text.includes("port1.on('message')"), false, 'port1 禁止 on message');
   assert.ok(text.includes("new URL('./ext-worker-runtime.js', import.meta.url)"), 'worker 入口必须是 ./ 相对路径');
+});
+
+test('T10 预取 → 同步取：prefetch 后同步自旋 ≤500ms 拿到文本，读取本身不 await', async () => {
+  const ext = makeScript(`
+export function createActions() {
+  return { __context: async ({ chatId, userText }) => 'ctx:' + chatId + ':' + userText };
+}
+`, { perms: ['context:inject'] });
+  const { lines, log } = logsOf();
+  try {
+    const warm = await warmInProcess({ ...ext, runtime: 'worker', log });
+    assert.equal(warm.ok, true);
+    const t0 = Date.now();
+    const sent = prefetchInProcessContext(ext.id, { chatId: 'c10', userText: '你好' });
+    assert.equal(sent, true, '已热 worker 的首次预取应发出');
+    let got = '';
+    const deadline = Date.now() + 500;
+    while (Date.now() < deadline) {
+      got = readInProcessContext(ext.id, { chatId: 'c10', userText: '你好' });
+      if (got) break;
+    }
+    const elapsed = Date.now() - t0;
+    assert.equal(got, 'ctx:c10:你好');
+    assert.ok(elapsed < 500, `命中耗时应 < 500ms（实际 ${elapsed}ms）`);
+    console.log(`[T10] 预取→同步命中耗时 ${elapsed}ms`);
+    const again = readInProcessContext(ext.id, { chatId: 'c10', userText: '你好' });
+    assert.equal(again, got, '第二次读取必须立刻返回同一串');
+  } finally {
+    await stopExt(ext, lines);
+  }
+});
+
+test('T11 key 同源：预取 (c1, 你好) 命中，多一个空格必须未命中', async () => {
+  const ext = makeScript(`
+export function createActions() {
+  return { __context: async ({ chatId, userText }) => 'k:' + chatId + ':' + userText };
+}
+`, { perms: ['context:inject'] });
+  const { lines, log } = logsOf();
+  try {
+    const warm = await warmInProcess({ ...ext, runtime: 'worker', log });
+    assert.equal(warm.ok, true);
+    prefetchInProcessContext(ext.id, { chatId: 'c1', userText: '你好' });
+    let got = '';
+    const deadline = Date.now() + 500;
+    while (Date.now() < deadline) {
+      got = readInProcessContext(ext.id, { chatId: 'c1', userText: '你好' });
+      if (got) break;
+    }
+    assert.equal(got, 'k:c1:你好');
+    const miss = readInProcessContext(ext.id, { chatId: 'c1', userText: '你好 ' });
+    assert.equal(miss, '', 'key 由 sha1(userText) 决定，多一个空格不能模糊命中');
+  } finally {
+    await stopExt(ext, lines);
+  }
+});
+
+test('T12 去重：同一 key 连续预取 3 次只调 1 次 __context，换文本变 2', async () => {
+  const ext = makeScript(`
+export function createActions() {
+  let n = 0;
+  return {
+    count: () => n,
+    __context: async ({ userText }) => { n++; return 'c:' + userText; },
+  };
+}
+`, { perms: ['context:inject', 'panel:action'] });
+  const { lines, log } = logsOf();
+  try {
+    const warm = await warmInProcess({ ...ext, runtime: 'worker', log });
+    assert.equal(warm.ok, true);
+    prefetchInProcessContext(ext.id, { chatId: 'c12', userText: 'same' });
+    prefetchInProcessContext(ext.id, { chatId: 'c12', userText: 'same' });
+    prefetchInProcessContext(ext.id, { chatId: 'c12', userText: 'same' });
+    let got = '';
+    const deadline = Date.now() + 500;
+    while (Date.now() < deadline) {
+      got = readInProcessContext(ext.id, { chatId: 'c12', userText: 'same' });
+      if (got) break;
+    }
+    assert.equal(got, 'c:same');
+    const r1 = await runInProcessAction({ ...ext, action: 'count', runtime: 'worker', log });
+    assert.equal(r1.handled, true);
+    assert.equal(r1.result, 1, '同一 key 8 s 内只发一次');
+
+    prefetchInProcessContext(ext.id, { chatId: 'c12', userText: 'other' });
+    let got2 = '';
+    const deadline2 = Date.now() + 500;
+    while (Date.now() < deadline2) {
+      got2 = readInProcessContext(ext.id, { chatId: 'c12', userText: 'other' });
+      if (got2) break;
+    }
+    assert.equal(got2, 'c:other');
+    const r2 = await runInProcessAction({ ...ext, action: 'count', runtime: 'worker', log });
+    assert.equal(r2.handled, true);
+    assert.equal(r2.result, 2, '换一个 userText 必须再发一次');
+  } finally {
+    await stopExt(ext, lines);
+  }
+});
+
+test('T13 contextMs 不杀 worker：__context 永不 resolve，超时读回空串，普通动作仍可用', async () => {
+  const ext = makeScript(`
+export function createActions() {
+  return {
+    ping: () => 'pong',
+    __context: () => new Promise(() => {}),
+  };
+}
+`, { perms: ['context:inject', 'panel:action'] });
+  const { lines, log } = logsOf();
+  const cfg = { scripts: { limits: { contextMs: 200 } } };
+  try {
+    const warm = await warmInProcess({ ...ext, runtime: 'worker', log, cfg });
+    assert.equal(warm.ok, true);
+    prefetchInProcessContext(ext.id, { chatId: 'c13', userText: 'hang' });
+    const t0 = Date.now();
+    const got = readInProcessContext(ext.id, { chatId: 'c13', userText: 'hang' });
+    assert.equal(got, '');
+    assert.ok(Date.now() - t0 < 100, '读取必须同步立即返回空串，不阻塞');
+    await sleep(350);
+    assert.equal(readInProcessContext(ext.id, { chatId: 'c13', userText: 'hang' }), '', '超时必须发空串');
+    const r = await runInProcessAction({ ...ext, action: 'ping', runtime: 'worker', log, cfg });
+    assert.equal(r.handled, true, '超时只放弃本轮 __context，不许杀 worker');
+    assert.equal(r.result, 'pong');
+  } finally {
+    await stopExt(ext, lines);
+  }
+});
+
+test('T14 形态透传：runtime=worker 动作来自 worker 侧，且 limits.actionMs 生效', async () => {
+  const inExt = makeScript(`
+import { isMainThread } from 'node:worker_threads';
+export function createActions() {
+  return { where: () => (isMainThread ? 'i' : 'w') };
+}
+`, { perms: ['panel:action'] });
+  const ext = makeScript(`
+import { isMainThread } from 'node:worker_threads';
+export function createActions() {
+  return {
+    where: () => (isMainThread ? 'i' : 'w'),
+    hang: () => new Promise(() => {}),
+  };
+}
+`, { perms: ['panel:action'] });
+  const { lines, log } = logsOf();
+  const { lines: linesIn, log: logIn } = logsOf();
+  try {
+    const ri = await runInProcessAction({ ...inExt, action: 'where', log: logIn });
+    assert.equal(ri.handled, true);
+    assert.equal(ri.result, 'i', 'inprocess 形态动作来自宿主线程');
+
+    const cfg = { scripts: { limits: { actionMs: 300 } } };
+    const warm = await warmInProcess({ ...ext, runtime: 'worker', log, cfg });
+    assert.equal(warm.ok, true);
+    assert.equal(isInProcessWarm(ext.id), true);
+    const rw = await runInProcessAction({ ...ext, action: 'where', runtime: 'worker', log, cfg });
+    assert.equal(rw.handled, true);
+    assert.equal(rw.result, 'w', 'worker 形态动作必须来自 worker 侧');
+
+    const t0 = Date.now();
+    const hang = await runInProcessAction({ ...ext, action: 'hang', runtime: 'worker', log, cfg });
+    const elapsed = Date.now() - t0;
+    assert.equal(hang.handled, false);
+    assert.ok(elapsed >= 250 && elapsed <= 1500, `actionMs=300 应在 300–1500ms 内超时（实际 ${elapsed}ms）`);
+  } finally {
+    await stopExt(inExt, linesIn);
+    await stopExt(ext, lines);
+  }
+});
+
+test('T15 存量零变化：脚本无 runtime + perScript 空 → 全走 inprocess，Worker 构造计数 0', async () => {
+  const ext = makeScript(`
+import { isMainThread } from 'node:worker_threads';
+export function createActions({ config }) {
+  return {
+    where: () => (isMainThread ? 'i' : 'w') + ':' + String(config.tag ?? ''),
+    __context: ({ userText }) => 'ctx:' + userText,
+  };
+}
+`, { perms: ['context:inject', 'panel:action'] });
+  const OrigWorker = workerThreads.Worker;
+  let created = 0;
+  class CountingWorker extends OrigWorker {
+    constructor(...args) {
+      super(...args);
+      created++;
+    }
+  }
+  const cfg = { scripts: { runtime: 'worker', perScript: {} } };
+  try {
+    workerThreads.Worker = CountingWorker;
+    syncBuiltinESMExports();
+    /** 与宿主 scriptRuntimeOf 同一判定：perScript → .source.json → inprocess */
+    const runtime = resolveScriptRuntime(cfg.scripts.perScript[ext.id], ext.runtime);
+    assert.equal(runtime, 'inprocess');
+    const warm = await warmInProcess({ ...ext, runtime, config: { tag: 't' }, cfg, log: () => {} });
+    assert.equal(warm.ok, true);
+    assert.equal(isInProcessWarm(ext.id), true);
+    assert.equal(readInProcessContext(ext.id, { chatId: 'c15', userText: 'u' }), 'ctx:u');
+    const r = await runInProcessAction({ ...ext, runtime, action: 'where', payload: {}, config: { tag: 't' }, cfg });
+    assert.equal(r.handled, true);
+    assert.equal(r.result, 'i:t', '存量脚本结果必须来自 inprocess');
+    assert.equal(created, 0, '存量脚本（无 runtime + perScript 空）不许创建 Worker');
+  } finally {
+    workerThreads.Worker = OrigWorker;
+    syncBuiltinESMExports();
+    clearInProcessCache(ext.id);
+    try { rmSync(ext.root, { recursive: true, force: true }); } catch { /* 忽略 */ }
+  }
 });

@@ -29,7 +29,9 @@ import { resolve, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SCRIPT_MAX_BYTES, buildScriptApi } from './ext-script-perms.js';
 const data = (workerData || {});
-const { id, root, entry, config = {}, secrets = {}, env = {}, perms = null, script = false, dataDir = '', } = data;
+const { id, root, entry, config = {}, secrets = {}, env = {}, perms = null, script = false, dataDir = '', limits = {}, } = data;
+/** 单次 `__context` 上限（053b）：超时只放弃本轮、发空串，不退出不杀 worker */
+const contextMs = Number(limits?.contextMs) > 0 ? Number(limits.contextMs) : 2000;
 const port = parentPort;
 if (!port) {
     throw new Error('ext-worker-runtime 只能在 worker_threads 中运行');
@@ -147,12 +149,23 @@ async function handleContext(msg) {
     if (!hasContext)
         return;
     let text = '';
+    let timer = null;
     try {
-        const out = await actions.__context({ chatId: msg.chatId, userText: msg.userText });
+        const out = await Promise.race([
+            Promise.resolve().then(() => actions.__context({ chatId: msg.chatId, userText: msg.userText })),
+            new Promise((resolve) => {
+                timer = setTimeout(() => resolve(''), contextMs);
+                timer?.unref?.();
+            }),
+        ]);
         text = typeof out === 'string' ? out : '';
     }
     catch {
         text = '';
+    }
+    finally {
+        if (timer)
+            clearTimeout(timer);
     }
     /** 红线：context 结果只从 ctxPort 发，绝不走 parentPort。 */
     if (ctxPort) {

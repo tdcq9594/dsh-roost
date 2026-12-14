@@ -320,6 +320,26 @@ export function scriptsEnabled(cfg) {
     /** 没配过 / 认不出的值：默认开（与 DEFAULTS 一致） */
     return true;
 }
+export const SCRIPT_RUNTIMES = ['worker', 'inprocess'];
+/**
+ * 脚本执行形态（053b · S1）。
+ *
+ * 判定顺序**写死**：
+ *   1. `scripts.perScript[id].runtime`（用户显式选过）；
+ *   2. 脚本 `.source.json` 里的 `runtime`（安装那一刻按 `scripts.runtime` 写的）；
+ *   3. `'inprocess'` —— **存量脚本（PR1 之前装的）走这里**。
+ *
+ * 第 3 档绝不能退回 `scripts.runtime`：那个默认值是 `'worker'`，
+ * 拿它当兜底 = 升级瞬间把用户所有存量脚本切到 worker，违背 S1。
+ */
+export function resolveScriptRuntime(perEntry, sourceRuntime) {
+    const per = perEntry?.runtime;
+    if (per === 'worker' || per === 'inprocess')
+        return per;
+    if (sourceRuntime === 'worker' || sourceRuntime === 'inprocess')
+        return sourceRuntime;
+    return 'inprocess';
+}
 /** 脚本内容指纹（落位后用它判「目录里的入口还是不是装下来那一份」）。 */
 export function sha256Of(buf) {
     return createHash('sha256').update(buf).digest('hex');

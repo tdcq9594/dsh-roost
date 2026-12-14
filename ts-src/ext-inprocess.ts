@@ -74,6 +74,61 @@ import { MAX_CONTEXT_CHARS } from './ext-prompt.js';
 const cache = new Map();
 
 /**
+ * `text()` 那侧与预取那侧必须用同一个 key，否则永远命不中（053b）。
+ */
+export function contextKeyOf(chatId: any, userText: any) {
+  return `${String(chatId ?? '')}\x1f${createHash('sha1').update(String(userText ?? '')).digest('hex')}`;
+}
+
+/** `${id}\x1f${key}` -> 发出时刻（ms），上限 200 条，LRU */
+const ctxSentAt = new Map();
+const CTX_SENT_MAX = 200;
+
+/** 预取观测（模块级，整进程一份） */
+const stats = { sent: 0, hit: 0, miss: 0, cold: 0, samples: [] as number[] };
+
+/** 命中延迟样本只留最近 50 个（就是「预取 → text() 读」的时间窗） */
+export function scriptContextStats() {
+  const s = stats.samples.slice();
+  const pct = (p: number) => (s.length ? s.slice().sort((a, b) => a - b)[Math.min(s.length - 1, Math.floor((p / 100) * s.length))] : 0);
+  return {
+    sent: stats.sent, hit: stats.hit, miss: stats.miss, cold: stats.cold,
+    hitRate: stats.sent + stats.miss ? stats.hit / (stats.sent + stats.miss) : 0,
+    p50: pct(50), p95: pct(95), samples: s.length,
+  };
+}
+
+/**
+ * 入站即预取（宿主在 `onInbound` 里调）。
+ * - 只对 worker 形态且已热的脚本发；
+ * - 同一 key 在 8 s 内只发一次（天然去重，用户连发同一句不会打满 worker）；
+ * - 同步返回，任何异常都吞掉——这是一条旁路，不许影响消息链路。
+ */
+export function prefetchInProcessContext(id: any, { chatId = '', userText = '' }: any = {}) {
+  try {
+    const rec = cache.get(String(id ?? ''));
+    if (!rec?.worker || !rec.worker.isWarm()) return false;
+    const key = contextKeyOf(chatId, userText);
+    const k = `${String(id)}\x1f${key}`;
+    const at = ctxSentAt.get(k);
+    const now = Date.now();
+    if (at && now - at < 8000) return false;          // 去重：同一句 8 s 内不重发
+    if (rec.worker.readContextSync(key)) return false; // 已有未过期命中，也不用发
+    /** LRU 淘汰 */
+    if (ctxSentAt.size >= CTX_SENT_MAX) {
+      const oldest = ctxSentAt.keys().next().value;
+      if (oldest !== undefined) ctxSentAt.delete(oldest);
+    }
+    ctxSentAt.set(k, now);
+    rec.worker.requestContext(key, String(chatId ?? ''), String(userText ?? ''));
+    stats.sent++;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 被 `forgetInProcess` 明确遗忘过的 id（C1b PR1）。
  * 遗忘 = 卸载语义：在重新 `warmInProcess` 之前，不允许 `runInProcessAction`
  * 为它懒启动新的 worker（避免「删掉的脚本又自己活过来」）。
@@ -277,7 +332,7 @@ function workerRpcOf(host) {
  * 是 worker 报回来的动作名集合；**不设 `rec.actions`**。
  */
 async function ensureWorkerActions({
-  id, root, entry, config, secrets, env, log, script, perms, dataDir, host,
+  id, root, entry, config, secrets, env, log, script, perms, dataDir, host, limits,
 }: any) {
   if (forgotten.has(String(id))) return { ok: false, reason: 'worker 已停止' };
   const rec = ctxOf(id);
@@ -306,6 +361,7 @@ async function ensureWorkerActions({
     entry,
     dataDir: dataDir || '',
     log,
+    limits,
     onRpc: workerRpcOf(host),
   });
   const started = await whost.start({
@@ -365,6 +421,7 @@ async function ensureActions({
   if (runtime === 'worker') {
     return ensureWorkerActions({
       id, root, entry, config, secrets, env, log, script, perms, dataDir, host,
+      limits: cfg?.scripts?.limits,
     });
   }
   const { mod, stamp } = await loadModule({ id, root, entry });
@@ -536,12 +593,23 @@ export function readInProcessContext(id, { chatId = '', userText = '' }: any = {
    * 有副作用（写文件、发请求）。没授权就不该让它跑。
    */
   if (rec?.script && !hasPerm(rec.perms, 'context:inject')) return '';
-  /** worker 形态（C1b PR1）：只做同步捞，不发请求（预取与 onInbound 接线在 PR2） */
+  /** worker 形态（C1b PR1/PR2）：只做同步捞，预取在 onInbound 里接线 */
   if (rec?.worker) {
-    const key = `${String(chatId ?? '')}\x1f${createHash('sha1').update(String(userText ?? '')).digest('hex')}`;
+    const key = contextKeyOf(chatId, userText);
     const out = rec.worker.readContextSync(key);
-    if (typeof out !== 'string') return '';
-    return out.length > MAX_CONTEXT_CHARS ? out.slice(0, MAX_CONTEXT_CHARS) : out;
+    const k = `${String(id)}\x1f${key}`;
+    if (typeof out === 'string' && out) {
+      stats.hit++;
+      const at = ctxSentAt.get(k);
+      if (at !== undefined) {
+        stats.samples.push(Date.now() - at);
+        while (stats.samples.length > 50) stats.samples.shift();
+      }
+      return out.length > MAX_CONTEXT_CHARS ? out.slice(0, MAX_CONTEXT_CHARS) : out;
+    }
+    if (ctxSentAt.has(k)) stats.miss++;
+    else stats.cold++;
+    return '';
   }
   const fn = rec?.actions?.__context;
   if (typeof fn !== 'function') return '';
@@ -574,7 +642,7 @@ export function readInProcessContext(id, { chatId = '', userText = '' }: any = {
  */
 export async function runInProcessAction({
   id, root, entry, action, payload = null,
-  config = {}, secrets = {}, env = {}, log = () => {}, timeoutMs = 30_000,
+  config = {}, secrets = {}, env = {}, log = () => {}, timeoutMs = 0,
   /** 宿主内部「系统会话轮次」：让进程内扩展像 aurabot 那样直接跑一轮模型 */
   systemTurn = null,
   /** 单文件脚本（任务 032）：见 `ensureActions` 的同名参数 */
@@ -592,7 +660,11 @@ export async function runInProcessAction({
     const rec = cache.get(id);
     if (!rec?.worker) return { handled: false };
     if (!rec.remoteActions || !rec.remoteActions.has(action)) return { handled: false };
-    return await rec.worker.runAction(action, payload, { timeoutMs, config, secrets, env });
+    /** 没显式传 timeoutMs 时交给 worker 宿主按 `limits.actionMs` 兜底（053b） */
+    return await rec.worker.runAction(action, payload, {
+      ...(Number(timeoutMs) > 0 ? { timeoutMs: Number(timeoutMs) } : {}),
+      config, secrets, env,
+    });
   }
   const loaded = await ensureActions({
     id, root, entry, config, secrets, env, log, systemTurn,
@@ -603,12 +675,13 @@ export async function runInProcessAction({
   const fn = loaded.actions[action];
   if (typeof fn !== 'function') return { handled: false };
 
+  const waitMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
   let timer = null;
   try {
     const out = await Promise.race([
       Promise.resolve().then(() => fn(payload ?? {})),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`动作 ${action} 超过 ${Math.round(timeoutMs / 1000)} 秒没返回`)), timeoutMs);
+        timer = setTimeout(() => reject(new Error(`动作 ${action} 超过 ${Math.round(waitMs / 1000)} 秒没返回`)), waitMs);
       }),
     ]);
     return { handled: true, result: out };

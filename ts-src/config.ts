@@ -1063,6 +1063,29 @@ export const DEFAULTS = {
    */
   scripts: {
     enabled: true,
+    /**
+     * 新装脚本的执行形态。**只在安装那一刻**写进脚本的 `.source.json`，
+     * 不参与运行时兜底——否则存量脚本会被一个默认值整体带走（见 053b 附录 A）。
+     */
+    runtime: 'worker',
+    /**
+     * `{ [id]: { runtime?: 'worker'|'inprocess' } }`。
+     * 必须是空对象：`pruneTo` 对「DEFAULTS 里是 `{}`」的键原样放行，
+     * 写成别的形状会把面板写入的条目裁光（见附录 B-1）。
+     */
+    perScript: {},
+    limits: {
+      /** worker 老生代上限（MB）；新生代取 memMb/6（96 → 16） */
+      memMb: 96,
+      /** 单次 `__context` 上限（ms）：超时只放弃本轮，不杀 worker */
+      contextMs: 2000,
+      /** 单次动作上限（ms）：超时 terminate（PR1 的 30 s 常量改为读这里） */
+      actionMs: 30000,
+      /** PR3 消费：心跳静默判定（本批只落键） */
+      heartbeatMs: 6000,
+      /** PR3 消费：每脚本排队上限（本批只落键） */
+      maxQueue: 4,
+    },
   },
   /**
    * 对话收尾：**她也会把话说完，然后退场**。

@@ -42,7 +42,11 @@ const {
   perms = null,
   script = false,
   dataDir = '',
+  limits = {},
 } = data;
+
+/** 单次 `__context` 上限（053b）：超时只放弃本轮、发空串，不退出不杀 worker */
+const contextMs = Number(limits?.contextMs) > 0 ? Number(limits.contextMs) : 2000;
 
 const port: any = parentPort;
 if (!port) {
@@ -160,11 +164,20 @@ async function handleAction(msg: any) {
 async function handleContext(msg: any) {
   if (!hasContext) return;
   let text = '';
+  let timer: any = null;
   try {
-    const out = await actions.__context({ chatId: msg.chatId, userText: msg.userText });
+    const out = await Promise.race([
+      Promise.resolve().then(() => actions.__context({ chatId: msg.chatId, userText: msg.userText })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(''), contextMs);
+        timer?.unref?.();
+      }),
+    ]);
     text = typeof out === 'string' ? out : '';
   } catch {
     text = '';
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   /** 红线：context 结果只从 ctxPort 发，绝不走 parentPort。 */
   if (ctxPort) {

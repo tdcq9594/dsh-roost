@@ -25,7 +25,7 @@ import { EXT_ID_RE, MANIFEST_FILE, sensitiveScopesOf } from './ext-registry.js';
 import { hashDir, extractTarGz, pickSubtree, writeFiles, rmrfSync } from './ext-bundle.js';
 import { normalizeTags, categoryOf, filterMarketRows, facetsOf, phaseView } from './market-browse.js';
 import { deriveTier, riskLines, installNotice } from './ext-tier.js';
-import { SCRIPT_ENTRY, SCRIPT_ID_RE, SCRIPT_MAX_BYTES, SCRIPT_SOURCE_FILE, describePerms, normalizePerms, permNotice, scriptRootOf, scriptsEnabled, sha256Of, } from './ext-script-perms.js';
+import { SCRIPT_ENTRY, SCRIPT_ID_RE, SCRIPT_MAX_BYTES, SCRIPT_SOURCE_FILE, describePerms, normalizePerms, permNotice, resolveScriptRuntime, scriptRootOf, scriptsEnabled, sha256Of, } from './ext-script-perms.js';
 import { EXT_REPO, giteeRepoOf } from './repo.js';
 /** 读一份 JSON：读不到返回 null（清单损坏时按「没有 scope 声明」处理，不崩）。 */
 function readJson(file) {
@@ -1121,6 +1121,8 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
                 permLines: describePerms(v.permissions),
                 installed: Boolean(mine),
                 installedVersion: mine?.version === undefined ? '' : String(mine.version),
+                /** 当前生效形态：perScript 优先，其次 .source.json，最后存量默认 inprocess */
+                runtime: resolveScriptRuntime(scriptCfg()?.perScript?.[String(e.id ?? '')], mine?.runtime),
                 /**
                  * 更新判定：与扩展同一口径（比哈希），不引版本号语义 ——
                  * 作者可以不改 version 就改内容，也可以只改 version 不改内容。
@@ -1727,6 +1729,8 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
                 sha256: got,
                 size: buf.length,
                 permissions: v.permissions,
+                /** 安装那一刻的默认形态（053b · S1）；重装按当时的 scripts.runtime 重写 */
+                runtime: scriptCfg()?.runtime === 'inprocess' ? 'inprocess' : 'worker',
                 /** 来源留档：审计时要能回答「这个脚本是从哪来的」 */
                 url: String(entry.url ?? ''),
                 installedAt: now(),

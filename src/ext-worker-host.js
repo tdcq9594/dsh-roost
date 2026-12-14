@@ -27,7 +27,7 @@ const RPC_TIMEOUT_MS = 30_000;
 /** context 缓存上限 32 条；TTL 8s 与预取一起在 PR2 接线，这里先按同口径落缓存 */
 const CTX_CACHE_MAX = 32;
 const CTX_TTL_MS = 8_000;
-export function createWorkerHost({ id, root, entry, dataDir = '', log = null, onRpc = null, } = {}) {
+export function createWorkerHost({ id, root, entry, dataDir = '', log = null, onRpc = null, limits = null, } = {}) {
     const warn = (m) => {
         try {
             if (log && typeof log.warn === 'function')
@@ -37,6 +37,12 @@ export function createWorkerHost({ id, root, entry, dataDir = '', log = null, on
         }
         catch { /* 日志失败不影响主流程 */ }
     };
+    /** 053b：资源上限与超时读 `config.scripts.limits`，缺省回落 PR1 常量 */
+    const memMbRaw = Number(limits?.memMb);
+    const memMb = Math.min(1024, Math.max(32, Number.isFinite(memMbRaw) && memMbRaw > 0 ? Math.round(memMbRaw) : 96));
+    const youngMb = Math.max(4, Math.round(memMb / 6));
+    const actionTimeoutMs = Number(limits?.actionMs) > 0 ? Number(limits.actionMs) : ACTION_TIMEOUT_MS;
+    const contextMs = Number(limits?.contextMs) > 0 ? Number(limits.contextMs) : 2000;
     let worker = null;
     let ctxPort = null;
     let warm = false;
@@ -218,13 +224,15 @@ export function createWorkerHost({ id, root, entry, dataDir = '', log = null, on
             perms: opts?.perms === undefined ? null : opts.perms,
             script: opts?.script === true,
             dataDir: dataDir || '',
+            /** 只传 contextMs：动作超时在宿主侧，不进 workerData */
+            limits: { contextMs },
         };
         const w = new Worker(new URL('./ext-worker-runtime.js', import.meta.url), {
             workerData,
             /** 红线：不继承宿主 --inspect / --max-old-space-size */
             execArgv: [],
-            /** 写死在这版；配置键在 PR2 */
-            resourceLimits: { maxOldGenerationSizeMb: 96, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 },
+            /** 053b：读 config.scripts.limits（memMb / 新生代取 memMb/6 / stackSizeMb 不变） */
+            resourceLimits: { maxOldGenerationSizeMb: memMb, maxYoungGenerationSizeMb: youngMb, stackSizeMb: 4 },
         });
         worker = w;
         w.on('message', (msg) => onWorkerMessage(w, msg));
@@ -342,12 +350,12 @@ export function createWorkerHost({ id, root, entry, dataDir = '', log = null, on
         const action = String(name ?? '');
         if (!actionNames.includes(action))
             return Promise.resolve({ handled: false });
-        const { timeoutMs = ACTION_TIMEOUT_MS, config, secrets, env } = opts || {};
+        const { timeoutMs, config, secrets, env } = opts || {};
         if (config !== undefined || secrets !== undefined || env !== undefined) {
             refreshConfig(config || {}, secrets || {}, env || {});
         }
         const rid = ++actionSeq;
-        const ms = Number(timeoutMs) > 0 ? Number(timeoutMs) : ACTION_TIMEOUT_MS;
+        const ms = Number(timeoutMs) > 0 ? Number(timeoutMs) : actionTimeoutMs;
         return new Promise((resolve) => {
             let settled = false;
             const done = (v) => {
