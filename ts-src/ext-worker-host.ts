@@ -89,7 +89,7 @@ export function createWorkerHost({
   function startHeartbeat() {
     if (heartbeatTimer) return;
     const every = Math.max(200, Math.min(1000, Math.floor(heartbeatMs / 2)));
-    heartbeatTimer = setInterval(() => {
+    heartbeatTimer = setInterval(() => { // lifecycle-safe: 句柄存于 heartbeatTimer，stopHeartbeat() 在 kill / onWorkerExit / stop 三处 clearInterval；定时器本身已 unref 不挡退出
       if (closed || killing || !worker || !warm) return;
       const busy = pendingActions.size + pendingRpc.size + inflightCtx > 0;
       if (busy) { pingSentAt = 0; return; }
