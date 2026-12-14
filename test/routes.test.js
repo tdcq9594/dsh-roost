@@ -1231,13 +1231,12 @@ test('对齐：后端每条路由在前端都有入口', async () => {
    * `GET /v1/stickers/file`（`api-v1.js` 里登记着，扩展拿它取字节）。面板自己
    * 改成按序号取（`/gallery/file?seq=N`）——因为快照会把根目录图的 `rel`
    * 改写成 `未分类/xxx`，按 rel 取就是 404。接口本身不能删：删了会断扩展。
-   * `/review/log` 与 `/review/release`（2026-12-14 加入，051）：发送前审核的
-   * **数据层**先落地（环形日志 + 一键放行），面板 UI 是 052。这两条现在只有
-   * 宿主侧消费者（`review.js` 的 `createReviewRoutes`，各有一条单测），
-   * 前端入口等 052 接——**052 落地面板时必须把这两条从这里删掉**，
-   * 否则就是这条注释说的那种「接口先加、界面永远不接」。
+   * `/review/log` 与 `/review/release` 曾经在这里（051 只落数据层、面板是 052）。
+   * 052 已经把「审核」页接上（列表读 `/review/log`、blocked 行放行打
+   * `/review/release`、页头清空打 `/review/clear`），所以这两条按当时的约定
+   * **从这张表里删掉了**——它们现在和别的面板接口一样，前端必须真有入口。
    */
-  const NO_PANEL_ENTRY = ['/channels', '/stickers/manage', '/stickers/delete', '/stickers/file', '/review/log', '/review/release'];
+  const NO_PANEL_ENTRY = ['/channels', '/stickers/manage', '/stickers/delete', '/stickers/file'];
 
   const routes = [...host.matchAll(/route\('(\/[a-z/-]+)'/g)].map((m) => m[1]);
   assert.ok(routes.length >= 30, `只解析到 ${routes.length} 条路由，正则可能失效了`);
@@ -1306,18 +1305,16 @@ test('对齐：后端有的配置段，设置页也要列出来', async () => {
    * 三处一起改，漏一处这条就红。
    */
   /**
-   * `review`（2026-12-14，051）：发送前审核的配置块，默认开、默认 `tone`。
+   * `review`（2026-12-14，051 开的带编号豁免，052 已收回）：发送前审核的配置块，
+   * 默认开、默认 `tone`。051 那一批只落内核与外发点，设置页入口留给 052，
+   * 所以当时开了「只允许 review 一项」的豁免。
    *
-   * 它**不能等 052**——审核本身这一批就要跑，配置得先能落库；而设置页那个
-   * JSON 块是 052 面板的一部分（要和逐条 before/after、按会话开关一起做，
-   * 单独先列一个只能改 JSON 的块反而更容易改坏）。
-   *
-   * 所以这里开一个**带编号的**豁免：052 落地面板时把 `review` 从这里删掉、
-   * 列进 `JSON_SECTIONS`，并把下面那条 `deepEqual` 改回空数组。
-   * 数组里只允许出现这一项——多加任何一项都会让这条断言变红。
+   * 052 落了「审核」页，`review` 必须真的列进 `JSON_SECTIONS` —— 这里把白名单
+   * 改回空数组，断言也改回「必须为空」。豁免清空之后，后端任何一段配置只要
+   * 设置页没列出来，这条就会红（这正是它本来要守的东西）。
    */
-  const NOT_SHIPPED = ['review'];
-  assert.deepEqual(NOT_SHIPPED, ['review'], '阶段 5 后只允许 052 未落地的 review 段豁免');
+  const NOT_SHIPPED = [];
+  assert.deepEqual(NOT_SHIPPED, [], '豁免必须为空：配置段要么列进 JSON_SECTIONS，要么进 RUNTIME_ONLY');
   const { FEATURES } = await import('../src/features.js');
   assert.equal(FEATURES.find((f) => f.id === 'extensions')?.staged, undefined,
     'extensions 已上线，不该还挂着 staged');
