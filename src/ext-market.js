@@ -1123,6 +1123,9 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
                 installedVersion: mine?.version === undefined ? '' : String(mine.version),
                 /** 当前生效形态：perScript 优先，其次 .source.json，最后存量默认 inprocess */
                 runtime: resolveScriptRuntime(scriptCfg()?.perScript?.[String(e.id ?? '')], mine?.runtime),
+                /** 054：停用状态与原因（配置里 perScript[id]） */
+                disabled: scriptCfg()?.perScript?.[String(e.id ?? '')]?.disabled === true,
+                disabledReason: String(scriptCfg()?.perScript?.[String(e.id ?? '')]?.disabledReason ?? ''),
                 /**
                  * 更新判定：与扩展同一口径（比哈希），不引版本号语义 ——
                  * 作者可以不改 version 就改内容，也可以只改 version 不改内容。

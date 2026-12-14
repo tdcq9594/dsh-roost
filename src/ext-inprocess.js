@@ -127,6 +127,14 @@ export function prefetchInProcessContext(id, { chatId = '', userText = '' } = {}
  * 为它懒启动新的 worker（避免「删掉的脚本又自己活过来」）。
  */
 const forgotten = new Set();
+/**
+ * worker 崩溃 / 卡住回调（054）：模块级注册一次，避免三层透传。
+ * 宿主启动时 `setWorkerCrashHandler(fn)`；解绑传 null。
+ */
+let crashHandler = null;
+export function setWorkerCrashHandler(fn) {
+    crashHandler = typeof fn === 'function' ? fn : null;
+}
 export function clearInProcessCache(id) {
     if (id) {
         const rec = cache.get(id);
@@ -359,6 +367,13 @@ async function ensureWorkerActions({ id, root, entry, config, secrets, env, log,
         log,
         limits,
         onRpc: workerRpcOf(host),
+        /** 054：worker 侧崩溃 / 心跳超时 / 动作超时统一回传宿主监督层 */
+        onCrash: (info) => {
+            try {
+                crashHandler?.(info);
+            }
+            catch { /* 旁路 */ }
+        },
     });
     const started = await whost.start({
         config: config || {},
@@ -407,6 +422,10 @@ runtime = 'inprocess', }) {
      */
     if (script === true && !scriptsEnabled(cfg)) {
         return { ok: false, reason: '脚本功能已停用（config.scripts.enabled = false）' };
+    }
+    /** 054：停用护栏（最早处，覆盖 inprocess 与 worker 两种形态） */
+    if (cfg?.scripts?.perScript?.[String(id)]?.disabled === true) {
+        return { ok: false, reason: '脚本已停用（面板可重试）' };
     }
     if (runtime === 'worker') {
         return ensureWorkerActions({
@@ -654,6 +673,10 @@ script = false, perms = null, dataDir = '', host = {}, cfg = null,
 runtime = 'inprocess', } = {}) {
     if (!id || !root || !entry)
         return { handled: false, reason: '缺参数' };
+    /** 054：停用护栏（与 ensureActions 同口径，返回 handled:false） */
+    if (cfg?.scripts?.perScript?.[String(id)]?.disabled === true) {
+        return { handled: false, reason: '脚本已停用（面板可重试）' };
+    }
     if (runtime === 'worker') {
         const loaded = await ensureActions({
             id, root, entry, config, secrets, env, log, systemTurn,
@@ -666,6 +689,12 @@ runtime = 'inprocess', } = {}) {
             return { handled: false };
         if (!rec.remoteActions || !rec.remoteActions.has(action))
             return { handled: false };
+        /** 054：maxQueue 只做拒绝（不排队），在途 >= maxQueue 直接 handled:false */
+        const maxQueueRaw = Number(cfg?.scripts?.limits?.maxQueue);
+        const maxQueue = Number.isFinite(maxQueueRaw) && maxQueueRaw > 0 ? Math.floor(maxQueueRaw) : 4;
+        if (rec.worker.pendingCount() >= maxQueue) {
+            return { handled: false, reason: '队列已满' };
+        }
         /** 没显式传 timeoutMs 时交给 worker 宿主按 `limits.actionMs` 兜底（053b） */
         return await rec.worker.runAction(action, payload, {
             ...(Number(timeoutMs) > 0 ? { timeoutMs: Number(timeoutMs) } : {}),

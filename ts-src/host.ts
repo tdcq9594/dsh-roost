@@ -351,7 +351,8 @@ import { createPurposePolicy, createSharedBudget } from './outbound-purpose-poli
 import { buildFollowUpCandidates } from './followup-candidate.js';
 import { normalizeUiSpec, readUiData, UI_KINDS, UI_GROUPS } from './ext-ui.js';
 import { createUiActionQueue } from './ext-ui-actions.js';
-import { runInProcessAction, warmInProcess, readInProcessContext, isInProcessWarm, forgetInProcess, prefetchInProcessContext, scriptContextStats } from './ext-inprocess.js';
+import { runInProcessAction, warmInProcess, readInProcessContext, isInProcessWarm, forgetInProcess, prefetchInProcessContext, scriptContextStats, setWorkerCrashHandler } from './ext-inprocess.js';
+import { createScriptSupervisor } from './ext-script-supervise.js';
 import { SCRIPT_ENTRY, SCRIPT_ID_RE, SCRIPT_SOURCE_FILE, hasPerm, resolveScriptRuntime, scriptRootOf, scriptsEnabled } from './ext-script-perms.js';
 import { createExtContextJoiner } from './ext-context.js';
 import * as sharedDeps from './shared-deps.js';
@@ -1120,6 +1121,31 @@ export function apply(ctx) {
   }
 
   let cfg = loadConfig();
+
+  /** 054：脚本崩溃 / 卡住的记账与停用（纯逻辑在 ext-script-supervise） */
+  const scriptSupervisor = createScriptSupervisor({
+    now: () => Date.now(),
+    isDisabled: (id: any) => cfg?.scripts?.perScript?.[String(id)]?.disabled === true,
+    disable: (id: any, reason: any) => {
+      try {
+        cfg = patchConfig({ scripts: { perScript: { [String(id)]: {
+          disabled: true, disabledReason: String(reason), disabledAt: Date.now(),
+        } } } });
+        log.warn(`脚本 ${id} 连续失败（${reason}），已停用；面板可重试`);
+      } catch (e) { log.warn(`脚本 ${id} 停用写配置失败：${e?.message ?? e}`); }
+    },
+  });
+  setWorkerCrashHandler((info: any) => {
+    const id = String(info?.id ?? '');
+    if (!id) return;
+    if (info?.kind === 'crash') scriptSupervisor.noteCrash(id);
+    else scriptSupervisor.noteHang(id);
+    log.warn(`脚本 ${id} worker ${info?.kind}：${info?.reason ?? ''}`);
+  });
+  /** 054：脚本动作成功后清零崩溃 / 卡住计数（只在脚本路径记，扩展路径不记） */
+  function noteScriptOk(run: any, id: any) {
+    if (run?.handled === true) { try { scriptSupervisor.noteOk(String(id)); } catch { /* 旁路 */ } }
+  }
 
   /**
    * 运行态判据（2026-11-18）。三个闭包，**别合并成一个**：
@@ -6802,6 +6828,7 @@ export function apply(ctx) {
             runtime: scriptRuntimeOf(s),
             log: (m) => log.warn(`[script:${s.id}] ${m}`),
           });
+          noteScriptOk(run, s.id);
           if (!run?.handled) return void await done(false, '', run?.reason || '这个命令没有实现');
           const reply = typeof run.result === 'string' ? run.result : run.result?.reply;
           return void await done(true, reply ? String(reply) : '');
@@ -7016,6 +7043,7 @@ export function apply(ctx) {
             runtime: scriptRuntimeOf(s),
             log: (m) => log.warn(`[script:${s.id}] ${m}`),
           });
+          noteScriptOk(run, s.id);
           if (!run?.handled) return void await done(false, null, run?.reason || '这个动作没有实现');
           return void await done(true, run.result ?? null, '');
         } catch (e) {
@@ -8909,6 +8937,14 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       try { mtime = Number(statSync(s.root).mtimeMs) || 0; } catch { return ''; }
       parts.push(`${s.id}:${mtime}`);
     }
+    /**
+     * 054：停用状态必须进指纹 —— 否则改 `perScript[id].disabled` 后缓存不刷新
+     * （停用了还在注入 / 重试后仍不注入）。
+     */
+    const disabledIds = Object.keys(cfg?.scripts?.perScript || {})
+      .filter((id) => cfg?.scripts?.perScript?.[id]?.disabled === true)
+      .sort();
+    parts.push(`d:${disabledIds.join(',')}`);
     return parts.join('|');
   }
 
@@ -8932,7 +8968,16 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       }
       const key = scriptsFingerprint(scriptListCache?.list ?? []);
       if (scriptListCache && scriptListCache.key === key) return scriptListCache.list;
-      const list = scanScripts();
+      const scanned = scanScripts();
+      /** 054：停用的脚本按不存在处理（不进上下文、不预热），并停掉已在跑的 worker */
+      const list = scanned.filter((s) => {
+        const off = cfg?.scripts?.perScript?.[String(s.id)]?.disabled === true;
+        if (off) {
+          try { forgetInProcess(s.id); } catch { /* 同上 */ }
+          try { warmFailedAt.delete(s.id); } catch { /* 同上 */ }
+        }
+        return !off;
+      });
       scriptListCache = { key: scriptsFingerprint(list), list };
       return list;
     } catch (e) {
@@ -8970,6 +9015,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       const key = String(id ?? '');
       if (!SCRIPT_ID_RE.test(key)) return null;
       if (!scriptsEnabled(cfg)) return null;
+      /** 054：停用后按不存在处理（动作 / 命令路由自然 handled:false） */
+      if (cfg?.scripts?.perScript?.[key]?.disabled === true) return null;
       /** 同名以扩展为准：扩展装了这个 id，脚本就不参与任何链路 */
       if (extRegistry.read(key)) return null;
       return scriptAt(key);
@@ -9501,6 +9548,13 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
 
   /** 预热一个脚本。`script:true` **不能漏**：漏了总闸就失效（见 `ensureActions`） */
   function warmScript(s) {
+    const gate = scriptSupervisor.canWarm(s?.id);
+    if (!gate.ok) {
+      return Promise.resolve({
+        ok: false,
+        reason: gate.reason === 'disabled' ? '脚本已停用' : `退避中（还需 ${Math.ceil(gate.waitMs / 1000)} 秒）`,
+      });
+    }
     return warmInProcess({
       id: s.id,
       root: s.root,
@@ -9622,12 +9676,18 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
    * 其中一边。合在一起的好处是「写坏的脚本」和「写坏的扩展」走同一套退避，
    * 不会出现一个每轮重试、另一个静默等 30 秒的分裂。
    */
-  function scheduleScriptWarm(s) {
+  function scheduleScriptWarm(s, opts: any = {}) {
     const id = String(s?.id ?? '');
     if (!id) return;
+    const force = opts?.force === true;
+    /** 054：退避 / 停用门；force（面板重试）跳过 gate 与 30 s 失败窗口 */
+    if (!force) {
+      const gate = scriptSupervisor.canWarm(id);
+      if (!gate.ok) return;
+    }
     if (warming.has(id)) return;
     const last = warmFailedAt.get(id);
-    if (last && Date.now() - last < WARM_RETRY_MS) return;
+    if (!force && last && Date.now() - last < WARM_RETRY_MS) return;
 
     warming.add(id);
     warmScript(s)
@@ -14119,7 +14179,40 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           capabilitiesEnabled: safe('capabilitiesEnabled', () => capStore.enabled(), false),
           /** 053b：脚本上下文预取的命中率与时间窗（真机 P50/P95 就从这里读） */
           scriptContext: safe('scriptContext', () => scriptContextStats(), null),
+          /** 054：脚本监督状态（停用 / 计数 / 退避），面板健康行读它 */
+          scriptHealth: safe('scriptHealth', () => {
+            const out: any = {};
+            const per = cfg?.scripts?.perScript || {};
+            /**
+             * 055：并集 —— `perScript` 只有在停用 / 切形态时才有键，
+             * 光看它数不到「崩溃过、正在退避、还没停用」的脚本（面板那格恒 0）。
+             */
+            const ids = new Set([...Object.keys(per), ...scriptSupervisor.ids()]);
+            for (const id of ids) {
+              const st = scriptSupervisor.stateOf(id);
+              out[id] = { disabled: per[id]?.disabled === true, reason: String(per[id]?.disabledReason ?? ''),
+                crashStreak: st.crashStreak, hangStreak: st.hangStreak, nextWarmAt: st.nextWarmAt };
+            }
+            return out;
+          }, null),
         });
+      }),
+
+      /** 054：面板「重试」——清停用 + 清计数 + 立刻预热 */
+      route('/scripts/retry', async (req, res) => {
+        const body = await bodyOf(req);
+        const id = String(body?.id ?? '');
+        if (!SCRIPT_ID_RE.test(id)) return send(res, 404, { ok: false, message: `没有已安装的脚本 ${id}` });
+        const s = scriptAt(id);
+        if (!s) return send(res, 404, { ok: false, message: `没有已安装的脚本 ${id}` });
+        try {
+          cfg = patchConfig({ scripts: { perScript: { [id]: { disabled: false, disabledReason: '', disabledAt: 0 } } } });
+        } catch (e) {
+          return send(res, 500, { ok: false, message: `清停用失败：${e?.message ?? e}` });
+        }
+        scriptSupervisor.reset(id);
+        scheduleScriptWarm(s, { force: true });
+        return send(res, 200, { ok: true, id, message: `已重试脚本「${id}」` });
       }),
 
       /**
@@ -14290,6 +14383,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                       runtime: scriptRuntimeOf(s),
                       log: (m) => log.warn?.(`[script:${s.id}] ${m}`),
                     });
+                    noteScriptOk(run, s.id);
                     if (!run?.handled) {
                       return send(res, 400, {
                         ok: false,
