@@ -42,6 +42,11 @@ export const QUOTA_SUGGEST = {
     sticker: 1,
     tool: 20,
     memory: 30,
+    /**
+     * 发送前审核（051）。这是**每轮对话都可能扣一次**的项，
+     * 300 条/天约等于「一天聊 300 句」——正常使用碰不到，异常循环能刹住。
+     */
+    review: 300,
 };
 /**
  * 默认配额。
@@ -87,6 +92,13 @@ export const QUOTA_DEFAULTS = {
      */
     tool: { window: 'hour', max: -1, per: 'chat' },
     memory: { window: 'day', max: -1, per: 'person' },
+    /**
+     * 发送前审核（051）。**默认不限**（`max:-1` → `charge()` 提前返回，零额外 IO）。
+     *
+     * 口径是「按会话按天」：她在一个群里一天说多少句，就扣多少次审核。
+     * 默认不限是守「升级后行为不变」那条规矩；想省钱的人自己填。
+     */
+    review: { window: 'day', max: -1, per: 'chat' },
 };
 /**
  * 哪些项**真的接上了**。
@@ -118,6 +130,12 @@ export const QUOTA_WIRED = {
      * 本轮的 chatId 与 senderId，按人算成立。
      */
     memory: true,
+    /**
+     * 发送前审核（051）：`review.ts` 的 `createReviewer` 在送模型**之前**扣。
+     * 扣不到就**降级直发**（记 `quota_exceeded`），不是不发——否则额度用完
+     * 那一刻起她一个字都不说，用户完全不知道原因。
+     */
+    review: true,
 };
 export const QUOTA_LABELS = {
     voice: '语音条',
@@ -125,6 +143,7 @@ export const QUOTA_LABELS = {
     sticker: '表情包',
     tool: '工具调用',
     memory: '翻记忆',
+    review: '发送前审核',
 };
 /** 本地时间对齐的桶标签。用本地时区，「每天」才符合用户理解 */
 function windowTag(window, now) {

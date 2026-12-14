@@ -1643,7 +1643,14 @@ test('面板 quick：配额的读 / 改 / 清零，以及非法值要拒', async
 
     const all = await call({ op: 'quota.get' });
     assert.equal(all.body.ok, true);
-    assert.equal(all.body.rows.length, 5, `配额项数量变了：${all.body.rows.length}`);
+    /** 051 加了 `review`（发送前审核）这一项，5 → 6 */
+    assert.equal(all.body.rows.length, 6, `配额项数量变了：${all.body.rows.length}`);
+    const review = all.body.rows.find((r) => r.feature === 'review');
+    assert.ok(review, '发送前审核要有自己的一项');
+    /** 默认不限：升级后不能因为多了一次审核调用就把额度用光 */
+    assert.equal(review.max, -1);
+    assert.equal(review.per, 'chat');
+    assert.equal(review.window, 'day');
     const voice = all.body.rows.find((r) => r.feature === 'voice');
     /** 默认不限（`-1`）：装上新版本不能突然开始拦人，见 quota.js 文件头 */
     assert.equal(voice.max, -1);

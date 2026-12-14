@@ -251,10 +251,19 @@ test('接线：三处发送都要判 ok===false', () => {
    * 锚点跟着 2026-11-22 的改动走了：`guardOutbound` 现在要带上本轮 chat
    * （leak-guard 只比对本会话的静态段，读全局会话会把别群的内容当复读删）。
    * 这里锁的仍是「主回复必须接住返回值」，不是那串参数本身。
+   *
+   * 2026-12-14（051）再挪一次：中间插进了发送前审核，`guardOutbound` 的产物
+   * 先交给 `reviewer.review()`，真正发的是 `reviewed.after`。断言锁的东西没变，
+   * 所以锚点跟着换成「审核之后那次 postReply」，并额外钉住顺序——
+   * `guardOutbound` 必须**在审核之前**求值（leak-guard 先删、再润色）。
    */
-  const mainAt = SRC.indexOf('const sent = await postReply(payload, guardOutbound(reply, chat)');
+  const mainAt = SRC.indexOf('const sent = reviewed.decision === \'blocked\'');
   assert.ok(mainAt > 0, '主回复要接返回值');
   const mainBlock = SRC.slice(mainAt, mainAt + 1200);
+  assert.ok(
+    mainBlock.includes(': await postReply(payload, reviewed.after'),
+    '主回复发的必须是审核之后的正文',
+  );
   assert.ok(
     mainBlock.includes('sent?.ok === false'),
     '主回复没判失败分支',
@@ -263,6 +272,10 @@ test('接线：三处发送都要判 ok===false', () => {
     mainBlock.indexOf('sent?.ok === false') < mainBlock.indexOf('journalAdd(payload, chat, journalText'),
     '日记必须在「发送成功」之后写',
   );
+  /** leak-guard 在前、审核在后：`guardOutbound` 的产物是送审的那份正文 */
+  const reviewAt = SRC.indexOf('text: guardOutbound(reply, chat)');
+  assert.ok(reviewAt > 0, 'leak-guard 必须在审核之前跑');
+  assert.ok(reviewAt < mainAt, 'guardOutbound 要出现在审核调用里，且排在发送之前');
 
   /**
    * `qq_send`：失败必须 `return { ok:false }` 且**排在 `st2.parts += 1` 之前**。

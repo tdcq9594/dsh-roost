@@ -464,7 +464,15 @@ test('G5-15 门 G5 三处联动：staged 清空、JSON_SECTIONS 补 extensions�
   const keys = [...block.matchAll(/\['([a-zA-Z]+)',/g)].map((m) => m[1]);
   assert.ok(keys.includes('extensions'), '② 设置页 JSON_SECTIONS 必须列出 extensions');
   assert.equal(keys.filter((k) => k === 'extensions').length, 1, '不能重复列');
-  assert.match(routes, /const NOT_SHIPPED = \[\]/, '③ routes.test.js 白名单必须清空');
+  /**
+   * ③ 白名单必须清空（阶段 5 的口径）。
+   *
+   * 2026-12-14（051）加了一条**带编号的**豁免：`review` 配置段这一批就要跑，
+   * 但它的设置页入口属于 052 面板。所以这里锁的从「必须为空」改成
+   * 「只允许 `['review']` 这一项」——多一项、少一项都会红，
+   * 052 落地面板时要把它一起改回空数组。
+   */
+  assert.match(routes, /const NOT_SHIPPED = \['review'\]/, '③ routes.test.js 白名单只允许 052 未落地的 review 一项');
   assert.ok(!/FEATURES\.find\(\(f\) => f\.id === 'extensions'\)\?\.staged, true/.test(routes),
     '③ 反查 staged:true 的 for 必须删掉');
   const { DEFAULTS } = await import('../src/config.js');
