@@ -548,3 +548,153 @@ test('T20 并发两条：都不 blocked，且第二条在第一条之后才拿�
   assert.equal(b.after, '第二条要发出去的话呀');
   assert.deepEqual(order, ['start:1', 'end:1', 'start:2', 'end:2'], '串行：第二条在第一条收尾之后才开始');
 });
+
+/* ================================================================== *
+ * 051c：超时预算不含排队时间
+ *
+ * 051b 把审核轮改成串行队列后，超时定时器仍从「调 `runTurn`」起算，而
+ * `reviewTurn` 的 `acquire()` 排在 `turns.run` 之前 → **排队时间白吃模型
+ * 预算**：「排队近 2 s + 模型 2.5 s」撞破 4 s → `timeout` → 默认 `tone` 档
+ * `blocked` → 那条话谁也没收到。
+ *
+ * 修法：显式参数 `waitsForStart`（默认 `false`＝调用即起算，保既有用例；
+ * `host.ts` 建 reviewer 时传 `true`），`onStart()` 一到才开始算模型预算。
+ * ================================================================== */
+
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+/**
+ * `queuedTurn` 的 051c 变体：拿到执行权之后**报一声 `onStart`**
+ * （照 `host.ts` 的 `reviewTurn` 接线加一行）。
+ *
+ * 不动 `queuedTurn` 本身：T19b / T20 走的是「不提供 `onStart` 的旧契约」，
+ * 那是本任务的回归守卫，一行都不许改。
+ */
+function queuedTurnWithStart(queue, turn) {
+  return async (prompt, opts = {}) => {
+    const timeoutMs = Number(opts?.timeoutMs) > 0 ? Number(opts.timeoutMs) : 4000;
+    const release = await queue.acquire(Math.max(200, Math.floor(timeoutMs / 2)));
+    try {
+      opts?.onStart?.();
+      return await turn(prompt, opts);
+    } finally {
+      release();
+    }
+  };
+}
+
+test('T21 排队不吃模型预算：waitsForStart 双模式对照', async () => {
+  const first = '第一条要发出去的话';
+  const second = '第二条要发出去的话';
+
+  /**
+   * 同一份脚本跑两种模式：
+   * · 第一条占住 **400 ms**；
+   * · 第二条排队 ≈400 ms，模型自身再跑 **800 ms** → 从调用算起 1200 ms；
+   * · `timeoutMs = 1000`（配置下限）。
+   * 于是「排队算不算进预算」正好是这条用例的分水岭。
+   */
+  const script = () => async (prompt) => {
+    if (String(prompt).includes('第二条')) {
+      await sleep(800);
+      return jsonFix('第二条要发出去的话呀', ['tone'], '调了语气');
+    }
+    await sleep(400);
+    return jsonFix('第一条要发出去的话呀', ['tone'], '调了语气');
+  };
+
+  const runPair = async (waitsForStart) => {
+    const queue = createReviewQueue();
+    const r = createReviewer({
+      runTurn: queuedTurnWithStart(queue, script()),
+      cfg: () => ({ mode: 'tone', timeoutMs: 1000 }),
+      waitsForStart,
+    });
+    const p1 = r.review({ text: first, scene: 'group', chatId: 'g1' });
+    /** 让第一条先拿到执行权：第二条才是「排队」，不是「先到先得」 */
+    await sleep(50);
+    const r2 = await r.review({ text: second, scene: 'group', chatId: 'g2' });
+    const r1 = await p1;
+    return { r1, r2 };
+  };
+
+  /** ① 新语义：预算从拿到执行权起算 → 排队那 400 ms 不算，800 ms < 1000 ms */
+  const a = await runPair(true);
+  assert.notEqual(a.r1.decision, 'blocked', '第一条不许被吞');
+  assert.notEqual(a.r2.decision, 'blocked', `排队不该吃模型预算，实际 ${a.r2.decision}/${a.r2.reason}`);
+  assert.equal(a.r2.decision, 'fixed');
+  assert.equal(a.r2.after, '第二条要发出去的话呀', 'after 要是审后文本');
+
+  /** ② 旧语义（同一脚本）：预算从调用起算 → 1200 ms 撞破 1000 ms → blocked */
+  const b = await runPair(false);
+  assert.equal(
+    b.r2.decision, 'blocked',
+    '不传 waitsForStart 时必须还是旧行为，否则这条断言没测到「起算点」',
+  );
+  assert.match(b.r2.reason, /timeout/);
+  assert.equal(b.r2.after, second, '拦下时 after 是原文');
+});
+
+test('T22 兜底不悬挂：onStart 永不调用 → 约 timeoutMs*2 后 blocked + timeout', async () => {
+  /** 提供 `onStart` 但**永不调用**、promise 也永不 resolve（模拟调用方自己 bug） */
+  const runTurn = () => new Promise(() => {});
+  const r = createReviewer({
+    runTurn,
+    cfg: () => ({ mode: 'tone', timeoutMs: 1000 }),
+    waitsForStart: true,
+  });
+
+  /**
+   * **必须自带 watchdog**：改坏了是「测试挂死」而不是红，那比漏测更糟。
+   * 6000 ms 到点走 `assert.fail`，race 才有红可报；正常路径在 `finally` 里
+   * 把这个定时器清掉，不拖测试进程。
+   */
+  let wdTimer = null;
+  const watchdog = new Promise((res) => { wdTimer = setTimeout(res, 6000); })
+    .then(() => assert.fail('兜底没触发，审核悬死（T22 watchdog）'));
+
+  const t0 = Date.now();
+  let out;
+  try {
+    out = await Promise.race([r.review({ text: '这句话要发出去看看' }), watchdog]);
+  } finally {
+    if (wdTimer) clearTimeout(wdTimer);
+  }
+  const ms = Date.now() - t0;
+
+  assert.equal(out.decision, 'blocked');
+  assert.match(out.reason, /timeout/);
+  assert.ok(ms >= 1500, `兜底是 timeoutMs*2（≈2000 ms），实际 ${ms} ms 就结束了`);
+});
+
+test('T23 源码：onStart 在 turns.run 紧前、review.ts 用 AbortController', () => {
+  const host = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
+  const review = readFileSync(new URL('../ts-src/review.ts', import.meta.url), 'utf8');
+
+  /** 只看 `reviewTurn` 这一段：`host.ts` 别处还有大量 `turns.run(` */
+  const from = host.indexOf('async function reviewTurn(');
+  assert.ok(from > 0, 'host.ts 里找不到 reviewTurn');
+  const next = host.indexOf('\n  async function ', from + 10);
+  const body = host.slice(from, next > 0 ? next : from + 4000);
+
+  const iStart = body.indexOf('onStart?.()');
+  const iRun = body.indexOf('turns.run(');
+  assert.ok(iStart > 0, 'reviewTurn 要真的调 onStart');
+  assert.ok(iRun > 0, 'reviewTurn 里找不到 turns.run');
+  assert.ok(iStart < iRun, 'onStart 必须在 turns.run 之前：放到之后预算还是从排队起算');
+
+  assert.ok(review.includes('AbortController'), 'review.ts 要改用 AbortController');
+  assert.equal(
+    review.includes('AbortSignal.timeout'), false,
+    '那个 timeout 工厂创建即起算，必须清掉（注释里也不许留）',
+  );
+  assert.ok(review.includes('waitsForStart'), '起算点要由显式参数决定');
+  /**
+   * 接线那半也要守：`review.ts` 有了参数但 `host.ts` 不声明 `true`，
+   * 整个修复在真机上等于没做（T21/T22 都直接构造 reviewer，看不出这个洞）。
+   */
+  assert.ok(
+    /waitsForStart:\s*true/.test(host),
+    'host.ts 建 reviewer 时必须声明 waitsForStart: true',
+  );
+});

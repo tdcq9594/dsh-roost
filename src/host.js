@@ -1418,7 +1418,7 @@ export function apply(ctx) {
          * 会话固定为 `system:review`：`agentFor` 按 chatId 复用，所以侧栏只会建
          * 一个窗口；**不要按调用点换 name**，否则侧栏会攒一堆「发出去之前」。
          */
-        async function reviewTurn(prompt, { timeoutMs = 4000 } = {}) {
+        async function reviewTurn(prompt, { timeoutMs = 4000, onStart = null } = {}) {
             /**
              * 排队**有上限**：`timeoutMs / 2`（至少 200 ms）。
              *
@@ -1460,6 +1460,12 @@ export function apply(ctx) {
                         throw e;
                     /** `schemas()` 本身读不出来不算致命：`restrict` 已经把工具收走了 */
                 }
+                /**
+                 * **预算从这里起算**（051c）：上面那几步（排队、`agentFor`、工具收口）
+                 * 都不是模型时间，不该吃掉 `timeoutMs`。放在 `turns.run` **紧前**是最
+                 * 干净的位置——再往前挪就把非模型耗时算进去了。
+                 */
+                onStart?.();
                 return await turns.run(agent, String(prompt ?? ''), {
                     source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
                     timeoutMs,
@@ -1479,6 +1485,11 @@ export function apply(ctx) {
             quota: { charge: (o) => quota.charge(o) },
             log,
             store: reviewLog,
+            /**
+             * `reviewTurn` 会先排 `reviewQueue` 再跑模型 → 超时预算必须从**拿到执行权**
+             * 那刻起算，否则排队时间白吃模型预算（051c）。
+             */
+            waitsForStart: true,
         });
         /** 两条只读/放行路由的纯逻辑（抽出去是为了能单测，见 `test/review.test.js` T17） */
         const reviewRoutes = createReviewRoutes({
