@@ -21,6 +21,8 @@ import {
 } from '../src/ext-inprocess.js';
 import { createWorkerHost } from '../src/ext-worker-host.js';
 import { resolveScriptRuntime } from '../src/ext-script-perms.js';
+import { setWorkerCrashHandler } from '../src/ext-inprocess.js';
+import { createScriptSupervisor } from '../src/ext-script-supervise.js';
 
 let seq = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -504,5 +506,176 @@ export function createActions({ config }) {
     syncBuiltinESMExports();
     clearInProcessCache(ext.id);
     try { rmSync(ext.root, { recursive: true, force: true }); } catch { /* 忽略 */ }
+  }
+});
+
+test('T26 心跳杀：空闲却占死事件循环 → kind:heartbeat，总耗时 < 4s，宿主 setInterval 照常 tick', async () => {
+  const ext = makeScript(`
+export function createActions() {
+  return {
+    arm() {
+      /** 阻塞 1200ms（> heartbeatMs 400）再让出：保证 ping 在窗口内得不到 pong */
+      setInterval(() => { const e = Date.now() + 1200; while (Date.now() < e) {} }, 10);
+      return 'armed';
+    },
+  };
+}
+`, { perms: ['panel:action'] });
+  const { lines, log } = logsOf();
+  const crashes = [];
+  setWorkerCrashHandler((info) => { crashes.push(info); });
+  let ticks = 0;
+  const ticker = setInterval(() => { ticks++; }, 50);
+  try {
+    const t0 = Date.now();
+    const cfg = { scripts: { limits: { heartbeatMs: 400 } } };
+    const warm = await warmInProcess({ ...ext, runtime: 'worker', log, cfg });
+    assert.equal(warm.ok, true);
+    const r = await runInProcessAction({ ...ext, action: 'arm', runtime: 'worker', log, cfg });
+    assert.equal(r.handled, true);
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline && !crashes.length) await sleep(20);
+    const elapsed = Date.now() - t0;
+    assert.ok(crashes.length >= 1, `心跳超时必须回调 onCrash（实际 ${elapsed}ms 无回调）`);
+    assert.equal(crashes[0].kind, 'heartbeat');
+    assert.ok(elapsed < 4000, `心跳杀总耗时应 < 4s（实际 ${elapsed}ms）`);
+    assert.ok(ticks >= 2, `宿主侧 setInterval 必须照常 tick（实际 ${ticks}）`);
+  } finally {
+    clearInterval(ticker);
+    setWorkerCrashHandler(null);
+    await stopExt(ext, lines);
+  }
+});
+
+test('T27 动作超时归 hang 不归 crash：kind:action-timeout，supervisor.noteHang 不动 nextWarmAt；同步长动作不被心跳杀', async () => {
+  const ext = makeScript(`
+export function createActions() {
+  return {
+    busy: () => { const e = Date.now() + 700; while (Date.now() < e) {} return 'done'; },
+    hang: () => new Promise(() => {}),
+  };
+}
+`, { perms: ['panel:action'] });
+  const { lines, log } = logsOf();
+  const crashes = [];
+  setWorkerCrashHandler((info) => { crashes.push(info); });
+  try {
+    /** actionMs 1200 > 心跳窗口 300ms：合法长动作占住事件循环，心跳只在空闲判，不得误杀 */
+    const cfg = { scripts: { limits: { actionMs: 1200, heartbeatMs: 300 } } };
+    const warm = await warmInProcess({ ...ext, runtime: 'worker', log, cfg });
+    assert.equal(warm.ok, true);
+    const tb = Date.now();
+    const rb = await runInProcessAction({ ...ext, action: 'busy', runtime: 'worker', log, cfg });
+    const eb = Date.now() - tb;
+    assert.equal(rb.handled, true, '有请求在途时心跳不得判超时（只在空闲判）');
+    assert.equal(rb.result, 'done');
+    assert.ok(eb >= 650, `busy 动作应完整跑完（实际 ${eb}ms）`);
+    assert.equal(crashes.length, 0, '合法长动作期间不得有 heartbeat 回调');
+
+    const t0 = Date.now();
+    const r = await runInProcessAction({ ...ext, action: 'hang', runtime: 'worker', log, cfg, timeoutMs: 250 });
+    const elapsed = Date.now() - t0;
+    assert.equal(r.handled, false);
+    assert.equal(r.reason, '动作超时被终止');
+    assert.ok(elapsed >= 200, `必须等 actionMs 到点而不是被心跳提前杀（实际 ${elapsed}ms）`);
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && !crashes.length) await sleep(20);
+    assert.ok(crashes.length >= 1, '动作超时必须回调 onCrash');
+    assert.equal(crashes[0].kind, 'action-timeout', '动作超时必须归 action-timeout，不能是 heartbeat / crash');
+
+    /** supervisor 侧等价 noteHang：只涨 hangStreak，不带退避 */
+    const t = 100_000;
+    const sup = createScriptSupervisor({ now: () => t });
+    const st = sup.noteHang(ext.id);
+    assert.equal(st.hangStreak, 1);
+    assert.equal(st.crashStreak, 0);
+    assert.equal(st.nextWarmAt, 0, 'hang 不带退避：nextWarmAt 不变');
+    assert.equal(sup.canWarm(ext.id).ok, true);
+  } finally {
+    setWorkerCrashHandler(null);
+    await stopExt(ext, lines);
+  }
+});
+
+test('T28 非预期退出 = crash + 退避：kind:crash，随后 canWarm 在窗口内 ok:false', async () => {
+  const ext = makeScript(`
+export function createActions() {
+  return { die: () => { process.exit(0); } };
+}
+`, { perms: ['panel:action'] });
+  const { lines, log } = logsOf();
+  const crashes = [];
+  setWorkerCrashHandler((info) => { crashes.push(info); });
+  try {
+    const warm = await warmInProcess({ ...ext, runtime: 'worker', log });
+    assert.equal(warm.ok, true);
+    const r = await runInProcessAction({ ...ext, action: 'die', runtime: 'worker', log });
+    assert.equal(r.handled, false);
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && !crashes.length) await sleep(20);
+    assert.ok(crashes.length >= 1, '非预期退出必须回调 onCrash');
+    assert.equal(crashes[0].kind, 'crash', '非预期退出必须归 crash（exit code 不断言）');
+
+    let t = 500_000;
+    const sup = createScriptSupervisor({ now: () => t });
+    sup.noteCrash(ext.id);
+    const g1 = sup.canWarm(ext.id);
+    assert.equal(g1.ok, false, 'crash 后必须进入退避窗口');
+    assert.ok(g1.waitMs > 0, '退避窗口内 waitMs 必须 > 0');
+    t += 5000;
+    assert.equal(sup.canWarm(ext.id).ok, true, '越过窗口后允许再预热');
+  } finally {
+    setWorkerCrashHandler(null);
+    await stopExt(ext, lines);
+  }
+});
+
+test('T29 主动停止不回调：host.stop / forgetInProcess 计数 0；kill 先置 killing 不误记 crash', async () => {
+  const ext = makeScript(`
+export function createActions() {
+  return { hello: () => 'alive', hang: () => new Promise(() => {}) };
+}
+`, { perms: ['panel:action'] });
+  const { lines, log } = logsOf();
+  const crashes = [];
+  setWorkerCrashHandler((info) => { crashes.push(info); });
+  try {
+    /** 1) 直接 host.stop('test')：300ms 内不许回调 */
+    const h1 = createWorkerHost({
+      id: ext.id, root: ext.root, entry: ext.entry, dataDir: '', log,
+      onCrash: (info) => crashes.push(info),
+    });
+    const st1 = await h1.start({ config: {}, secrets: {}, env: {}, perms: ext.perms, script: true });
+    assert.equal(st1.ok, true);
+    await h1.stop('test');
+    await sleep(300);
+    assert.equal(crashes.length, 0, 'host.stop 后 300ms 内 crash 回调计数必须为 0');
+
+    /** 2) forgetInProcess 同理 */
+    const warm = await warmInProcess({ ...ext, runtime: 'worker', log });
+    assert.equal(warm.ok, true);
+    forgetInProcess(ext.id);
+    await sleep(300);
+    assert.equal(crashes.length, 0, 'forgetInProcess 后 300ms 内 crash 回调计数必须为 0');
+
+    /** 3) kill() 必须先置 killing 再 terminate：主动击杀只回调一次且 kind 不是 crash */
+    const h2 = createWorkerHost({
+      id: ext.id, root: ext.root, entry: ext.entry, dataDir: '', log,
+      limits: { actionMs: 250 },
+      onCrash: (info) => crashes.push(info),
+    });
+    const st2 = await h2.start({ config: {}, secrets: {}, env: {}, perms: ext.perms, script: true });
+    assert.equal(st2.ok, true);
+    const r = await h2.runAction('hang', {});
+    assert.equal(r.handled, false);
+    await sleep(150);
+    assert.deepEqual(
+      crashes.map((x) => x.kind),
+      ['action-timeout'],
+      '宿主主动击杀必须只回调一次且 kind 正确（killing 必须先于 terminate 置位）',
+    );
+  } finally {
+    setWorkerCrashHandler(null);
+    await stopExt(ext, lines);
   }
 });

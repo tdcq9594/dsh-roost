@@ -31,7 +31,7 @@ const CTX_CACHE_MAX = 32;
 const CTX_TTL_MS = 8_000;
 
 export function createWorkerHost({
-  id, root, entry, dataDir = '', log = null, onRpc = null, limits = null,
+  id, root, entry, dataDir = '', log = null, onRpc = null, limits = null, onCrash = null,
 }: any = {}) {
   const warn = (m: any) => {
     try {
@@ -46,11 +46,20 @@ export function createWorkerHost({
   const youngMb = Math.max(4, Math.round(memMb / 6));
   const actionTimeoutMs = Number(limits?.actionMs) > 0 ? Number(limits.actionMs) : ACTION_TIMEOUT_MS;
   const contextMs = Number(limits?.contextMs) > 0 ? Number(limits.contextMs) : 2000;
+  /** 054：心跳窗口（宿主 ping → 空闲却无 pong 超过它判「卡住」） */
+  const heartbeatMs = Number(limits?.heartbeatMs) > 0 ? Number(limits.heartbeatMs) : 6000;
 
   let worker: any = null;
   let ctxPort: any = null;
   let warm = false;
   let closed = false;
+  /** 054：宿主主动击杀（心跳 / 动作超时 / 启动失败 / stop）标记，先置它再 terminate */
+  let killing = false;
+  let pingSeq = 0;
+  let pingSentAt = 0;
+  /** 已发 context 请求、尚未收到结果的条数（只用于 busy 判定） */
+  let inflightCtx = 0;
+  let heartbeatTimer: any = null;
   let actionNames: string[] = [];
   let hasContext = false;
   let rpcHandler: any = onRpc;
@@ -65,6 +74,73 @@ export function createWorkerHost({
   const pendingRpc = new Map<any, any>();
   /** key -> { text, at } */
   const ctxCache = new Map<string, { text: string; at: number }>();
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  /**
+   * 054 心跳：只在**空闲**时判（附录 C）。
+   * 有请求在途 → 交给 actionMs / contextMs 超时；空闲却不应答 ping → 才判卡住。
+   */
+  function startHeartbeat() {
+    if (heartbeatTimer) return;
+    const every = Math.max(200, Math.min(1000, Math.floor(heartbeatMs / 2)));
+    heartbeatTimer = setInterval(() => {
+      if (closed || killing || !worker || !warm) return;
+      const busy = pendingActions.size + pendingRpc.size + inflightCtx > 0;
+      if (busy) { pingSentAt = 0; return; }
+      const t = Date.now();
+      if (!pingSentAt) {
+        pingSentAt = t;
+        try { worker.postMessage({ type: 'ping', n: ++pingSeq }); } catch { /* 忽略 */ }
+        return;
+      }
+      if (t - pingSentAt > heartbeatMs) {
+        void kill('heartbeat');
+      }
+    }, every);
+    heartbeatTimer.unref?.();
+  }
+
+  /**
+   * 054 统一击杀。顺序红线：**先置 killing = true 再 terminate()** ——
+   * 否则 exit 回调先到，会把宿主主动停记成崩溃（连续 3 次就被误停用）。
+   */
+  async function kill(kind: any, detail: any = '') {
+    if (killing) return;
+    killing = true;
+    stopHeartbeat();
+    warm = false;
+    inflightCtx = 0;
+    if (ctxPort) {
+      try { ctxPort.close(); } catch { /* 忽略 */ }
+      ctxPort = null;
+    }
+    let reason = detail ? String(detail) : 'worker 崩溃';
+    if (kind === 'heartbeat') reason = 'worker 心跳超时被终止';
+    else if (kind === 'action-timeout') reason = '动作超时被终止';
+    for (const [rid, p] of pendingActions) {
+      clearTimeout(p.timer);
+      pendingActions.delete(rid);
+      try { p.resolve({ handled: false, reason }); } catch { /* 忽略 */ }
+    }
+    for (const [rid, r] of pendingRpc) {
+      clearTimeout(r.timer);
+      pendingRpc.delete(rid);
+    }
+    const w = worker;
+    if (w) {
+      try { await w.terminate(); } catch { /* 忽略 */ }
+      if (worker === w) worker = null;
+    }
+    if (typeof onCrash === 'function') {
+      try { onCrash({ id, kind: String(kind ?? 'crash'), reason }); } catch { /* 旁路 */ }
+    }
+  }
 
   function settleStart(v: any) {
     if (!startCtl) return;
@@ -85,6 +161,7 @@ export function createWorkerHost({
         break;
       }
       if (!got) break;
+      if (inflightCtx > 0) inflightCtx -= 1;
       const msg = got.message;
       if (!msg || typeof msg !== 'object') continue;
       if (typeof msg.key !== 'string') continue;
@@ -105,14 +182,15 @@ export function createWorkerHost({
         hasContext = msg.hasContext === true;
         warm = true;
         settleStart({ ok: true, actionNames, hasContext });
+        startHeartbeat();
         break;
       }
       case 'fatal': {
         warn(`worker ${id} 致命错误（${String(msg.phase ?? '')}）：${String(msg.error ?? '')}`);
         warm = false;
         settleStart({ ok: false, reason: String(msg.error ?? 'worker 致命错误') });
-        /** worker 自己不退出（避免记成崩溃），由宿主 terminate 收尾 */
-        void w.terminate().catch(() => {});
+        /** 054：脚本自身起不来 = 崩溃；由宿主 kill 收尾（先 killing 再 terminate） */
+        void kill('crash', `worker 致命错误（${String(msg.phase ?? '')}）：${String(msg.error ?? '')}`);
         break;
       }
       case 'actionResult': {
@@ -129,7 +207,8 @@ export function createWorkerHost({
         break;
       }
       case 'pong': {
-        /** PR1 只收，不做判定（心跳判定在 PR3） */
+        /** 054：应答到了，清在途 ping */
+        pingSentAt = 0;
         break;
       }
       default:
@@ -139,6 +218,8 @@ export function createWorkerHost({
 
   function onWorkerExit(w: any, code: any) {
     warn(`worker ${id} 退出（code=${String(code)}）`);
+    stopHeartbeat();
+    inflightCtx = 0;
     if (worker === w) {
       warm = false;
       worker = null;
@@ -157,6 +238,12 @@ export function createWorkerHost({
       pendingRpc.delete(rid);
     }
     settleStart({ ok: false, reason: `worker 启动失败（exit ${String(code)}）` });
+    /** 主动停 / 切换 / 被测杀，不算崩溃 */
+    if (killing || closed) return;
+    killing = true;
+    if (typeof onCrash === 'function') {
+      try { onCrash({ id, kind: 'crash', reason: `worker 退出（code=${String(code)}）`, code }); } catch { /* 旁路 */ }
+    }
   }
 
   function replyRpc(rid: any, ok: boolean, payload: any) {
@@ -246,17 +333,11 @@ export function createWorkerHost({
     startingPromise = new Promise((resolve) => { resolveStart = resolve; });
     const timer = setTimeout(() => {
       if (!startCtl) return;
-      const w = worker;
       startCtl = null;
       startingPromise = null;
       warm = false;
-      (async () => {
-        if (w) { try { await w.terminate(); } catch { /* 忽略 */ } }
-        if (worker === w) worker = null;
-        if (ctxPort) {
-          try { ctxPort.close(); } catch { /* 忽略 */ }
-          ctxPort = null;
-        }
+      void (async () => {
+        await kill('crash', 'worker 启动超时');
         resolveStart({ ok: false, reason: 'worker 启动超时' });
       })();
     }, START_TIMEOUT_MS);
@@ -297,6 +378,7 @@ export function createWorkerHost({
         chatId: String(chatId ?? ''),
         userText: String(userText ?? ''),
       });
+      inflightCtx += 1;
     } catch (e) {
       warn(`worker ${id} 发送 context 请求失败：${String(e?.message ?? e)}`);
     }
@@ -337,17 +419,8 @@ export function createWorkerHost({
         if (!p) return;
         clearTimeout(p.timer);
         pendingActions.delete(rid);
-        warm = false;
-        const w = worker;
-        (async () => {
-          if (w) { try { await w.terminate(); } catch { /* 忽略 */ } }
-          if (worker === w) worker = null;
-          if (ctxPort) {
-            try { ctxPort.close(); } catch { /* 忽略 */ }
-            ctxPort = null;
-          }
-          done({ handled: false, reason: '动作超时被终止' });
-        })();
+        done({ handled: false, reason: '动作超时被终止' });
+        void kill('action-timeout');
       }, ms);
       pendingActions.set(rid, { timer, resolve: done });
       try {
@@ -366,7 +439,11 @@ export function createWorkerHost({
   async function stop(why: any = '') {
     /** 先同步 markClosed：调用方 `void stop()` 不等它也立刻看到失败，且不会再起 worker */
     closed = true;
+    /** 054：主动停先置 killing，exit 回调不记崩溃、不再额外回调 */
+    killing = true;
+    stopHeartbeat();
     warm = false;
+    inflightCtx = 0;
     if (startCtl) settleStart({ ok: false, reason: 'worker 已停止' });
     if (ctxPort) {
       try { ctxPort.close(); } catch { /* 忽略 */ }
@@ -396,6 +473,11 @@ export function createWorkerHost({
     return !closed && warm && Boolean(worker);
   }
 
+  /** 054：在途动作数（maxQueue 拒绝判据） */
+  function pendingCount() {
+    return pendingActions.size;
+  }
+
   return {
     start,
     runAction,
@@ -404,5 +486,6 @@ export function createWorkerHost({
     refreshConfig,
     stop,
     isWarm,
+    pendingCount,
   };
 }

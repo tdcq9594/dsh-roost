@@ -24171,13 +24171,28 @@ window.__ModuleLoader__.load({
       const [marketBusy, setMarketBusy] = useState('')
       /** 053b：`/status` 的 scriptContext 观测（拿不到就不画） */
       const [scriptCtx, setScriptCtx] = useState(null)
+      /** 054：`/status` 的 scriptHealth（停用 / 退避），段底健康行读它 */
+      const [scriptHealth, setScriptHealth] = useState(null)
       useEffect(() => {
         let dead = false
         get('/status').then((r) => {
-          if (!dead && r?.ok !== false) setScriptCtx(r?.scriptContext || null)
+          if (!dead && r?.ok !== false) {
+            setScriptCtx(r?.scriptContext || null)
+            setScriptHealth(r?.scriptHealth || null)
+          }
         }).catch(() => {})
         return () => { dead = true }
       }, [market])
+      /** 054：段底健康行 —— 已停用 N 个（卡住 M / 崩溃 K）；退避中 X 个（全 0 不画） */
+      const scriptHealthLine = (() => {
+        const rows: any[] = scriptHealth && typeof scriptHealth === 'object' ? (Object.values(scriptHealth) as any[]) : []
+        const off = rows.filter((s) => s?.disabled === true)
+        const cooling = rows.filter((s) => s?.disabled !== true && Number(s?.nextWarmAt) > Date.now()).length
+        if (!off.length && !cooling) return ''
+        const hang = off.filter((s) => s?.reason === 'hang').length
+        const crash = off.filter((s) => s?.reason === 'crash').length
+        return `已停用 ${off.length} 个（卡住 ${hang} / 崩溃 ${crash}）；退避中 ${cooling} 个`
+      })()
       /** 5.6：搜索 / 分类 / 标签都在服务端筛，这里只存条件 */
       const [marketQuery, setMarketQuery] = useState('')
       const [marketCategory, setMarketCategory] = useState('')
@@ -24442,6 +24457,15 @@ window.__ModuleLoader__.load({
         try {
           const r = await post('/config?mode=patch', { scripts: { perScript: { [id]: { runtime: next } } } })
           if (!r?.ok) throw new Error(r?.message || '切换失败')
+          await loadMarket(true, marketFilters())
+        } catch (e) { toast?.(String(e?.message ?? e), 'bad') } finally { setMarketBusy('') }
+      }
+      /** 054：重试已停用脚本 —— 清 disabled + 清计数 + 立刻预热 */
+      const retryScript = async (id) => {
+        setMarketBusy(`rt:${id}`)
+        try {
+          const r = await post('/scripts/retry', { id })
+          if (!r?.ok) throw new Error(r?.message || '重试失败')
           await loadMarket(true, marketFilters())
         } catch (e) { toast?.(String(e?.message ?? e), 'bad') } finally { setMarketBusy('') }
       }
@@ -25072,6 +25096,11 @@ window.__ModuleLoader__.load({
                     x.installed ? h('span', { className: 'd' }, ' · 已装') : null,
                     /** 条目不合规的原因（超 256KB / 未知权限 / 缺 sha256）直接摆出来 */
                     x.label ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ` · ${x.label}`) : null,
+                    /** 054：监督层停用（崩溃 / 卡住）红徽章 */
+                    x.disabled
+                      ? h('span', { className: 'd', style: { color: 'var(--bad)' } },
+                          ` · 已停用（${x.disabledReason === 'hang' ? '卡住' : '崩溃'}）`)
+                      : null,
                   ),
                   x.description ? h('span', { className: 'd' }, x.description) : null,
                   h('span', { className: 'd', style: { display: 'block', marginTop: 3 } },
@@ -25095,14 +25124,18 @@ window.__ModuleLoader__.load({
                           onConfirm: () => marketAct('extensions.market.remove', x.id),
                         })
                       : null,
-                    h('button', {
-                      type: 'button',
-                      className: 'roost-btn',
-                      disabled: marketBusy === x.id || marketBusy === `rt:${x.id}`,
-                      onClick: () => toggleScriptRuntime(x.id, x.runtime === 'worker' ? 'inprocess' : 'worker'),
-                    }, x.runtime === 'worker' ? '切回进程内' : '切到 worker'),
-                    h('span', { className: 'roost-faint' },
-                      'worker 只隔离崩溃与死循环，不是文件系统沙盒：脚本仍能读进程可读的文件'),
+                    x.disabled
+                      ? h('button', {
+                          type: 'button', className: 'roost-btn',
+                          disabled: marketBusy === `rt:${x.id}`,
+                          onClick: () => retryScript(x.id),
+                        }, '重试')
+                      : h('button', {
+                          type: 'button',
+                          className: 'roost-btn',
+                          disabled: marketBusy === x.id || marketBusy === `rt:${x.id}`,
+                          onClick: () => toggleScriptRuntime(x.id, x.runtime === 'worker' ? 'inprocess' : 'worker'),
+                        }, x.runtime === 'worker' ? '切回进程内' : '切到 worker'),
                   ),
                 )),
               )
@@ -25114,6 +25147,11 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'roost-faint', style: { marginTop: 4 } },
                 `上下文预取：命中 ${scriptCtx.hit}/${scriptCtx.sent + scriptCtx.miss}（P50 ${scriptCtx.p50}ms / P95 ${scriptCtx.p95}ms）`)
             : null,
+          scriptHealthLine
+            ? h('div', { className: 'roost-faint', style: { marginTop: 4 } }, scriptHealthLine)
+            : null,
+          h('div', { className: 'roost-faint', style: { marginTop: 4 } },
+            'worker 只隔离崩溃与死循环，不是文件系统沙盒：脚本仍能读进程可读的文件'),
         ] : []),
         ...(showInstalled ? [
         h('div', { className: 'roost-diag-h', style: { marginTop: 12 } }, '已装扩展'),
