@@ -164,3 +164,88 @@ test('T30 接线源码断言（切片）：四处判据 / 重试路由 / 面板 
   const bad = sup.split(/\r?\n/).filter((line) => KEY_TERNARY_UNDEFINED.test(line));
   assert.deepEqual(bad, [], `新 ts-src 文件不许出现「键: cond ? a : undefined」：${bad.join(' | ')}`);
 });
+
+/** 剥掉块注释与行注释（保留换行），跳过字符串与转义——防「写进注释也算」 */
+function stripComments(src) {
+  let out = '';
+  let i = 0;
+  let state = 'code';
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (state === 'code') {
+      if (ch === '/' && next === '/') { state = 'line'; out += '  '; i += 2; continue; }
+      if (ch === '/' && next === '*') { state = 'block'; out += '  '; i += 2; continue; }
+      if (ch === "'") { state = 'single'; out += ch; i++; continue; }
+      if (ch === '"') { state = 'double'; out += ch; i++; continue; }
+      if (ch === '`') { state = 'template'; out += ch; i++; continue; }
+      out += ch; i++; continue;
+    }
+    if (state === 'line') {
+      out += ch === '\n' ? '\n' : ' ';
+      if (ch === '\n') state = 'code';
+      i++; continue;
+    }
+    if (state === 'block') {
+      if (ch === '*' && next === '/') { state = 'code'; out += '  '; i += 2; continue; }
+      out += ch === '\n' ? '\n' : ' ';
+      i++; continue;
+    }
+    if (ch === '\\') { out += ch + (next ?? ''); i += 2; continue; }
+    if ((state === 'single' && ch === "'") || (state === 'double' && ch === '"') || (state === 'template' && ch === '`')) state = 'code';
+    out += ch; i++;
+  }
+  return out;
+}
+
+/** T31 专用切片：从 `function name(` 到下一个顶层（2 空格缩进）`function ` 或 `/**` 之前 */
+function sliceTopFn(src, name) {
+  const start = src.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, `找不到 function ${name}(`);
+  const lineEnd = src.indexOf('\n', start);
+  assert.ok(lineEnd > start, `找不到 function ${name} 的首行结尾`);
+  const rest = src.slice(lineEnd + 1);
+  const m = /\n  (?:function |\/\*\*)/.exec(rest);
+  const end = m ? lineEnd + 1 + m.index : src.length;
+  return src.slice(start, end);
+}
+
+test('T31 监督层接线切片：退避关卡 / warmScript 双层 / disable 进程内生效 / retry 清计数', () => {
+  const raw = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
+  const host = stripComments(raw);
+
+  // 1) scheduleScriptWarm：canWarm 关卡必须在 warming.add( 之前（退避关卡先于开始预热）
+  const sched = sliceTopFn(host, 'scheduleScriptWarm');
+  assert.ok(sched.includes('warming.add('), 'scheduleScriptWarm 切片必须包含 warming.add(（切错段会在此显性失败）');
+  const gateAt = sched.indexOf('scriptSupervisor.canWarm(');
+  assert.ok(gateAt >= 0, 'scheduleScriptWarm 必须调 scriptSupervisor.canWarm(（退避关卡）');
+  const addAt = sched.indexOf('warming.add(');
+  assert.ok(gateAt < addAt, `canWarm( 必须在 warming.add( 之前（实际 ${gateAt} vs ${addAt}）`);
+
+  // 2) warmScript：双层防线
+  const warm = sliceTopFn(host, 'warmScript');
+  assert.ok(warm.includes('scriptSupervisor.canWarm('), 'warmScript 必须保留 scriptSupervisor.canWarm(（双层防线）');
+
+  // 3) disable 段：cfg 必须重新赋值（写盘成功但进程内不生效 = 静默失效）
+  const disStart = host.indexOf('createScriptSupervisor({');
+  assert.ok(disStart >= 0, '找不到 createScriptSupervisor({');
+  const disEnd = host.indexOf('setWorkerCrashHandler(', disStart);
+  assert.ok(disEnd > disStart, '找不到 setWorkerCrashHandler( 作为 disable 段终点');
+  const dis = host.slice(disStart, disEnd);
+  const assignAt = dis.indexOf('cfg = patchConfig(');
+  assert.ok(assignAt >= 0, 'disable 段必须含 cfg = patchConfig(（停用必须在进程内生效）');
+  const tryAt = dis.indexOf('try {');
+  assert.ok(tryAt >= 0 && tryAt < assignAt, 'cfg = patchConfig( 必须在 try { 之后');
+  const bare = dis.split(/\r?\n/).filter((line) => /^\s*patchConfig\(/.test(line));
+  assert.deepEqual(bare, [], `disable 段不许出现无赋值的 patchConfig(：${bare.join(' | ')}`);
+
+  // 4) /scripts/retry 段：reset + force: true（重试不被 30 s 失败窗口吞掉）
+  const retryStart = host.indexOf("route('/scripts/retry'");
+  assert.ok(retryStart >= 0, '找不到 route(/scripts/retry)');
+  const retryTail = host.slice(retryStart + 1);
+  const stop = /\n\s*route\(|\}\),/.exec(retryTail);
+  assert.ok(stop, '找不到 /scripts/retry 段终点');
+  const retry = host.slice(retryStart, retryStart + 1 + stop.index);
+  assert.ok(retry.includes('scriptSupervisor.reset('), '/scripts/retry 必须调 scriptSupervisor.reset(');
+  assert.ok(retry.includes('force: true'), '/scripts/retry 必须传 force: true（跳过 30 s 失败窗口）');
+});
