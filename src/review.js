@@ -332,20 +332,34 @@ export function createReviewLog({ dirOf, max = REVIEW_LOG_MAX, now = () => Date.
         save(list);
         return next;
     }
-    return { fileOf, read, append, get, update };
+    /**
+     * 清空日志（052 面板页头的「清空日志」）。返回被删掉的条数。
+     *
+     * 为什么必须有这个入口：`review-log.json` 里是**全部外发正文的本地副本，
+     * 含私聊**。只增不减等于把这些正文永久留在磁盘上，面板必须给一个明确的删除口。
+     *
+     * 读坏了也要能清：`read()` 对坏文件返回 `[]`，这里照样 `save([])` 覆盖，
+     * 于是 `removed` 是 0 但文件被重置——「主人要求删」优先于「留证据」。
+     */
+    function clear() {
+        const n = read().length;
+        save([]);
+        return n;
+    }
+    return { fileOf, read, append, get, update, clear };
 }
 /* ------------------------------------------------------------------ *
- * 两条路由的纯逻辑（052 面板直接消费）
+ * 三条路由的纯逻辑（052 面板直接消费）
  * ------------------------------------------------------------------ */
 /**
- * 把 `GET /review/log` 与 `POST /review/release` 的逻辑抽出来。
+ * 把 `GET /review/log`、`POST /review/release`、`POST /review/clear` 的逻辑抽出来。
  *
  * 不埋在 `api.route` 的闭包里，理由和 `reviewLogAppend` 一样：**要能测**。
  * T17 需要「造一条 blocked 记录 → 调 release → 假 channel 收到原文 → 再点一次
  * 返回 ok:false」，闭包里做这件事只能起宿主。
  *
  * @param {object} o
- * @param {object} o.store  `createReviewLog()` 的产物（只要 read/get/update）
+ * @param {object} o.store  `createReviewLog()` 的产物（只要 read/get/update/clear）
  * @param {(o:{scene:string,target:string,text:string})=>Promise<any>} o.send
  * @param {() => number} [o.now]
  */
@@ -393,7 +407,18 @@ export function createReviewRoutes({ store, send, now = () => Date.now() } = {})
         store.update(rec.id, { decision: 'released', releasedAt: now() });
         return { status: 200, ok: true, id: rec.id };
     }
-    return { list, release };
+    /**
+     * 清空日志（面板页头的「清空日志」，二次确认在前端做）。
+     *
+     * **幂等**：空日志、读坏的文件都返回 `{ ok:true, removed:0 }`，绝不抛错——
+     * 「点一下没反应」比「点一下 500」更让人以为面板坏了。
+     * 只清 `review-log.json`，**不碰配置**（T7 守这一条）。
+     */
+    function clear() {
+        const removed = Number(store?.clear?.() ?? 0);
+        return { ok: true, removed: Number.isFinite(removed) && removed > 0 ? Math.round(removed) : 0 };
+    }
+    return { list, release, clear };
 }
 /* ------------------------------------------------------------------ *
  * 审核轮串行队列（051b）
@@ -477,8 +502,12 @@ const num = (v, fallback, lo, hi) => {
  * @param {object|null} [o.log]         `{ warn, info }`
  * @param {object|null} [o.store]       `createReviewLog()` 的产物；null 则不落盘
  * @param {() => number} [o.now]
+ * @param {boolean} [o.waitsForStart]   `runTurn` 那层会不会先排队。默认 `false`
+ *   ＝**调用即起算**（所有既有调用点与测试的路径）；`host.ts` 的 `reviewTurn`
+ *   在 `turns.run` 之前要排 `reviewQueue`，所以它声明 `true`，超时预算从
+ *   拿到执行权（`onStart`）那刻起算（051c）。
  */
-export function createReviewer({ runTurn, cfg = () => ({}), quota = null, log = null, store = null, now = () => Date.now() } = {}) {
+export function createReviewer({ runTurn, cfg = () => ({}), quota = null, log = null, store = null, now = () => Date.now(), waitsForStart = false } = {}) {
     if (typeof runTurn !== 'function')
         throw new TypeError('createReviewer 缺 runTurn');
     /**
@@ -586,7 +615,7 @@ export function createReviewer({ runTurn, cfg = () => ({}), quota = null, log = 
         const timeoutMs = num(conf?.timeoutMs, 4000, 1000, 30000);
         let raw;
         try {
-            raw = await runWithTimeout(runTurn, buildPrompt(before, mode), timeoutMs);
+            raw = await runWithTimeout(runTurn, buildPrompt(before, mode), timeoutMs, waitsForStart);
         }
         catch (e) {
             /**
@@ -639,35 +668,79 @@ export function createReviewer({ runTurn, cfg = () => ({}), quota = null, log = 
     return { review };
 }
 /**
- * 跑一次模型回合，超时用 `AbortSignal` 计时。
+ * 跑一次模型回合，超时预算**不含排队时间**（051c）。
  *
- * 两件事都要做，缺一件都不成立：
- *   · 把 `signal` 传下去，让**调用方能中止**（`systemTurn` 那层走的是
- *     `turns.run` 的 `timeoutMs`，认不认 signal 由它决定）；
- *   · 本地再兜一道：`AbortSignal.timeout()` 的定时器是 **unref** 的，
- *     光靠它等 abort 事件，进程在别处没有活时事件循环会先散掉——
- *     超时永远不触发，这一轮就悬在那里（实测就是这样）。
- *     所以本地那个 `setTimeout` 必须 ref 住，并在 `finally` 里清掉。
+ * ## 起算点
  *
- * 两条 promise 都挂了处理函数（`p.catch` + race 自身的 then），
- * 超时后晚到的拒绝不会变成 unhandled。
+ * `waitsForStart` 是显式声明的「我这层会不会先排队」，不是从 `runTurn` 上
+ * 偷看出来的——函数对象上挂标记读不出「这个实现到底调不调 `onStart`」：
+ *
+ * · `false`（默认，所有既有调用点）→ **调用即起算**，行为与改前一致；
+ * · `true`（只有 `host.ts` 的 `reviewTurn` 这么声明）→ **等 `onStart()`**，
+ *   从拿到执行权那刻起算。排队时间白吃模型预算的根因就在这里。
+ *
+ * ## 为什么不用 `AbortSignal` 的 timeout 工厂
+ *
+ * 它**创建即起算**（排队也吃预算），且它的定时器是 **unref** 的——进程在别处
+ * 没有活时事件循环会先散掉，abort 永不触发，这一轮就悬在那里（051 实测过）。
+ * 所以改成 `AbortController` + 本地 ref 住的 `setTimeout`，`ctrl.signal` 照旧
+ * 传给 `runTurn`（契约不变）。
+ *
+ * ## 两个定时器
+ *
+ * · `budgetTimer`：模型预算 `timeoutMs`，从 `onStart`（或调用时刻）起算；
+ * · `guardTimer`：**兜底**，只在 `waitsForStart` 时用，从调用时刻起算
+ *   `timeoutMs * 2`（≥ 排队上限 `timeoutMs/2` + 模型预算 `timeoutMs`）。
+ *   调用方要是永远不调 `onStart`（它自己 bug），不能悬死。
+ *
+ * `onStart` 一到就清兜底、换预算定时器；两个定时器都在 `finally` 清。
+ * `p.catch` 保留：超时后晚到的拒绝不许变成 unhandled。
  */
-async function runWithTimeout(runTurn, prompt, timeoutMs) {
-    const signal = AbortSignal.timeout(timeoutMs);
-    const p = Promise.resolve().then(() => runTurn(prompt, { timeoutMs, signal }));
+async function runWithTimeout(runTurn, prompt, timeoutMs, waitsForStart = false) {
+    const ctrl = new AbortController();
+    let budgetTimer = null;
+    let guardTimer = null;
+    let armed = false;
+    /** 超时拒绝的唯一出口：预算定时器与兜底定时器都从这里出去 */
+    let fire = (_msg) => { };
+    const timedOut = new Promise((_, reject) => {
+        fire = (msg) => reject(Object.assign(new Error(msg), { code: 'REVIEW_TIMEOUT' }));
+    });
+    const arm = () => {
+        if (armed)
+            return;
+        armed = true;
+        /** 拿到执行权了，兜底就没意义了 */
+        if (guardTimer) {
+            clearTimeout(guardTimer);
+            guardTimer = null;
+        }
+        budgetTimer = setTimeout(() => {
+            /** 先中止（让认 signal 的实现有机会收尾），再自己拒——不能只靠 abort */
+            ctrl.abort();
+            fire(`审核超时（${timeoutMs}ms）`);
+        }, timeoutMs);
+    };
+    const p = Promise.resolve().then(() => runTurn(prompt, {
+        timeoutMs,
+        signal: ctrl.signal,
+        onStart: arm,
+    }));
     /** 先挂一个空 catch：race 超时之后这条 promise 可能才拒绝，不挂就是 unhandled */
     p.catch(() => { });
-    let timer = null;
-    const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-            reject(Object.assign(new Error(`审核超时（${timeoutMs}ms）`), { code: 'REVIEW_TIMEOUT' }));
-        }, timeoutMs);
-    });
+    if (waitsForStart) {
+        guardTimer = setTimeout(() => fire(`审核排队后仍无响应（${timeoutMs * 2}ms）`), timeoutMs * 2);
+    }
+    else {
+        arm();
+    }
     try {
-        return await Promise.race([p, timeout]);
+        return await Promise.race([p, timedOut]);
     }
     finally {
-        if (timer)
-            clearTimeout(timer);
+        if (budgetTimer)
+            clearTimeout(budgetTimer);
+        if (guardTimer)
+            clearTimeout(guardTimer);
     }
 }

@@ -16222,6 +16222,16 @@ window.__ModuleLoader__.load({
                     + '这是唯一「原样保留」的段——写什么存什么，不会被裁剪掉。日常在「主动搭话」和「自驱引擎」页点，这里只给手改'],
             ['memory', '记忆', '日记寿命、注入条数、多少轮全量重注、记忆工具开关'],
             ['security', '安全防护', 'dangerousConfirm：删根目录/格式化/关机/下载后执行这类命令先在 QQ 里问一句「确认」，只放一次；ssrf：出站 URL 逐 IP 校验（默认拒内网），自建服务用 allowPrivate 或 allowHosts 显式放开'],
+            /**
+             * 发送前审核（052）：051 只落了内核与外发点，配置段当时开了豁免没进这张表；
+             * 052 落地面板后必须列出来，否则就是「后端有、面板改不到」的漏网段。
+             *
+             * 文案约束：这一段会被「设置页各段说明」那条正则扫到（它扫 `JSON_SECTIONS`
+             * 到 `ConfigTab` 之间的**二元数组**字面量），所以保持和其它段同一种形状。
+             */
+            ['review', '发送前审核', '发送前把正文过一遍模型：mode 三档（proofread 只改错字 / tone 再调语气 / rewrite 允许改结构）；'
+                    + 'timeoutMs 单次超时；maxInputChars 超过就不送审；scopes 按 群/私聊/频道/主动 分别开关；'
+                    + 'onRepeatedFailure 是连续 3 次失败后的策略（block 继续拦 / passthrough 降级直发）。日常在「审核」页点'],
             ['mood', '心情', 'effects 打开后聊天里被夸/被凶会带动心情；halfLifeHours 是回中性半衰期、baseline 是衰减落点（心情页有控件）；日常在「权限」页的高级组里点'],
             ['offpeak', '错峰', 'mode self=谷时窗口+安静期（默认）；official=官方峰时（工作日 9–12/14–18 高峰，节假日与周末全天空闲，和账单档位同一份判据）；deferHeavy 开了才把压库/过期压缩限到谷时跑；holidays 可覆盖节假日表'],
             ['usage', '用量金额', '概览的「今日花费」只折算 pricing 里有的模型（内置 DeepSeek 官方价）；键是模型名子串，值是 peak/idle 两档的 元/百万 tokens，价格会过期以官网为准'],
@@ -23100,6 +23110,260 @@ window.__ModuleLoader__.load({
             }) : null);
         }
         /**
+         * 审核（052）：发送前审核的观测页 —— 状态卡 + 最近 50 条 + 放行 + 清空。
+         *
+         * 为什么只做「观测 + 放行 + 清空」，不做 inline 编辑器：这一层的日常动作只有
+         * 两个——「这半句被拦了，要不要发」和「这些正文副本别留了」。改文案应该回聊天里
+         * 让她重说；在面板上改一遍再发，等于绕过审核自己写话，那是另一种风险。
+         *
+         * 数据两路：状态卡读写 `config.review`（走既有 `config.patch`，不新造接口），
+         * 列表读 `GET /review/log?limit=50`（新的在前）。
+         */
+        function ReviewTab({ config, saveCfg, toast, log, reload, setTab }) {
+            const r = config?.review || {};
+            const sc = r.scopes || {};
+            const items = Array.isArray(log?.items) ? log.items : [];
+            const [saving, setSaving] = useState(false);
+            const [err, setErr] = useState('');
+            const [askClear, setAskClear] = useState(false);
+            const [releasing, setReleasing] = useState('');
+            /**
+             * 数字框用「草稿 + 失焦落库」。
+             *
+             * 直接受控绑到 config 的话，删掉 `4000` 最后一个 `0` 的瞬间就把 400 存进去
+             * （服务端再夹到 1000），紧接着整页重渲染、光标被顶掉——数字框基本没法用。
+             */
+            const [draftTimeout, setDraftTimeout] = useState(String(r.timeoutMs ?? 4000));
+            const [draftChars, setDraftChars] = useState(String(r.maxInputChars ?? 2000));
+            const timeoutKey = String(r.timeoutMs ?? 4000);
+            const charsKey = String(r.maxInputChars ?? 2000);
+            useEffect(() => { setDraftTimeout(timeoutKey); }, [timeoutKey]);
+            useEffect(() => { setDraftChars(charsKey); }, [charsKey]);
+            /** 三档的差别就是「允许改到哪一步」，用一句话说清，别只给英文键名 */
+            const MODES = [
+                { id: 'proofread', label: '只改错字（proofread）' },
+                { id: 'tone', label: '改错字 + 调语气（tone，默认）' },
+                { id: 'rewrite', label: '允许改结构（rewrite）' },
+            ];
+            const MODE_HINT = {
+                proofread: '只修错别字与标点，不动语气和结构',
+                tone: '在错字之外把语气调成她平时的样子',
+                rewrite: '允许重排句子结构（日期、数字、链接、@ 仍会被本地守回原文）',
+            };
+            /**
+             * 四个场景。**键序是 label 在前**：`client-render.test.js` 的 A7 用源码正则
+             * `/[{] id: 'group', label: '群聊'/` 盯「旧的一级组「群聊」有没有被并掉」，
+             * 这里写成同样的字面形状会被它误当成那个一级组。换成 label 在前就绕开歧义。
+             */
+            const SCOPES = [
+                { label: '群聊', id: 'group' },
+                { label: '私聊', id: 'c2c' },
+                { label: '频道', id: 'guild' },
+                { label: '主动开口', id: 'proactive' },
+            ];
+            const SCENE_LABEL = { group: '群聊', c2c: '私聊', guild: '频道', proactive: '主动' };
+            /**
+             * 判定徽章的色调与含义。
+             *
+             * `blocked` 用 bad（红）：它是唯一「这句话没发出去」的状态，也是用户来这页
+             * 的原因；`skipped` / `fallback` 用 warn（黄）——没审、但话发出去了。
+             */
+            const DECISION_TONE = {
+                pass: 'ok', fixed: 'ok', released: 'ok',
+                blocked: 'bad', skipped: 'warn', fallback: 'warn',
+            };
+            const DECISION_HINT = {
+                pass: '模型看过了，一个字没改',
+                fixed: '模型改过，发出的是审后那句',
+                blocked: '拦下没发（模型报错 / 超时）',
+                skipped: '跳过没审（太短 / 该场景关着 / 审核忙）',
+                fallback: '降级直发（连续失败后按 onRepeatedFailure 走）',
+                released: '被拦下后由主人在面板上放行',
+            };
+            const patch = async (next, okText) => {
+                if (!saveCfg) {
+                    setErr('面板没接上保存接口，请刷新重试');
+                    return false;
+                }
+                setSaving(true);
+                setErr('');
+                try {
+                    const res = await saveCfg({ review: next });
+                    /**
+                     * 409（配置在别处改过）与校验失败都在 `ok:false` 里，**必须显示出来**：
+                     * 吞掉的表现是「显示开着、实际没开」（`client.ts:30823` 那条注释）。
+                     */
+                    if (res && res.ok === false) {
+                        setErr(res.error || res.message || '保存失败');
+                        return false;
+                    }
+                    toast?.(okText || '已保存');
+                    return true;
+                }
+                catch (e) {
+                    setErr(String(e?.message || e));
+                    return false;
+                }
+                finally {
+                    setSaving(false);
+                }
+            };
+            /** 数字框：先夹到服务端同一区间，再落库；非法输入不提交、只提示 */
+            const commitNum = (key, lo, hi, raw, okText) => {
+                const n = Number(String(raw ?? '').trim());
+                if (!Number.isFinite(n)) {
+                    setErr('这里要填数字');
+                    return;
+                }
+                const v = Math.max(lo, Math.min(hi, Math.round(n)));
+                patch({ [key]: v }, `${okText}：${v}`);
+            };
+            /** 放行：把被拦下的原文真发出去（后端只认 blocked，且幂等） */
+            const doRelease = async (id) => {
+                setReleasing(id);
+                setErr('');
+                try {
+                    const res = await post('/review/release', { id });
+                    if (res && res.ok === false)
+                        setErr(res.message || res.reason || '放行失败');
+                    else
+                        toast?.('已放行：原文已发出');
+                    await reload?.();
+                }
+                catch (e) {
+                    setErr(String(e?.message || e));
+                }
+                finally {
+                    setReleasing('');
+                }
+            };
+            /** 清空：删的是本地正文副本，删了不可恢复，所以弹窗写清楚 */
+            const doClear = async () => {
+                setAskClear(false);
+                setSaving(true);
+                setErr('');
+                try {
+                    const res = await post('/review/clear', {});
+                    if (res && res.ok === false)
+                        setErr(res.message || '清空失败');
+                    else
+                        toast?.(`已清空 ${Math.max(0, Number(res?.removed) || 0)} 条审核记录`);
+                    await reload?.();
+                }
+                catch (e) {
+                    setErr(String(e?.message || e));
+                }
+                finally {
+                    setSaving(false);
+                }
+            };
+            /** 状态行：左边说清「现在是开是关」，右边负责改（与安全防护页同一种排法） */
+            const row = (label, on, hint, onToggle) => h('div', { className: 'roost-item' }, h('span', { className: 't' }, label, h('span', { className: 'd' }, ' · ' + (on ? '已开启' : '已关闭'))), h('div', {
+                style: {
+                    marginLeft: 'auto', display: 'flex', alignItems: 'center',
+                    gap: 10, flexWrap: 'wrap', justifyContent: 'flex-end',
+                },
+            }, h('span', { className: 'd', style: { textAlign: 'right' } }, hint), onToggle ? h(Switch, { on, disabled: saving || !config, label, onToggle }) : null));
+            /** 一条记录：徽章 / 时间 / 场景 / 维度 / 耗时 / tokens / 原因 / before → after */
+            const rowOf = (it) => {
+                const id = String(it?.id ?? '');
+                const decision = String(it?.decision ?? '');
+                const dims = Array.isArray(it?.dims) && it.dims.length ? it.dims.join('、') : '—';
+                const scene = SCENE_LABEL[String(it?.scene ?? '')] || String(it?.scene ?? '—');
+                return h('div', { key: id || undefined, className: 'roost-item', style: { display: 'block', padding: '8px 0' } }, h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, h('span', {
+                    className: 'roost-pill ' + (DECISION_TONE[decision] || ''),
+                    title: DECISION_HINT[decision] || '',
+                }, decision || '—'), h('span', { className: 'd', title: it?.at ? new Date(Number(it.at)).toLocaleString() : '' }, `${ago(it?.at)} · ${scene} · ${Math.max(0, Number(it?.ms) || 0)} ms · 维度 ${dims}`), 
+                /**
+                 * `tokens` 现在恒 0（`review.ts` 还没记用量）。显示 0 就是报假数据，
+                 * 统一显示 `—`，等真记上了再换回数字。
+                 */
+                h('span', { className: 'd', title: '本版还没记 token 用量' }, 'tokens —'), it?.degraded ? h('span', { className: 'roost-pill warn' }, '降级') : null, decision === 'blocked'
+                    ? h('button', {
+                        type: 'button', className: 'roost-btn', style: { marginLeft: 'auto' },
+                        disabled: !!releasing || saving,
+                        title: '把这条被拦下的原文直接发出去',
+                        onClick: () => doRelease(id),
+                    }, releasing === id ? '放行中…' : '放行')
+                    : null), it?.reason ? h('div', { className: 'd', style: { marginTop: 4 } }, '原因：' + String(it.reason)) : null, h('div', {
+                    className: 'roost-mono',
+                    style: { marginTop: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 11.5, lineHeight: 1.7, opacity: 0.92 },
+                }, String(it?.before ?? ''), h('span', { style: { opacity: 0.55, margin: '0 6px' } }, '→'), String(it?.after ?? '')));
+            };
+            return h('div', null, config ? null : h('div', { className: 'roost-empty', style: { marginBottom: 8 } }, '配置还在读（开关和数字框暂时点不动）。一直这样的话点最下面「去配置全文核一遍」看看 /config 接口。'), err ? h('div', { className: 'roost-empty', style: { color: 'var(--bad, #e5484d)', marginBottom: 8 } }, err) : null, h(Sec, { n: '01', title: '总开关与档位' }, row('发送前把正文过一遍模型', r.enabled !== false, '关掉等于这层审核不存在：错字、跑偏的语气都会直接发出去。', (next) => patch({ enabled: next }, next ? '已开启' : '已关闭')), h('div', { className: 'roost-item' }, h('span', { className: 't' }, '审核档位', h('span', { className: 'd' }, ' · ' + (MODE_HINT[r.mode] || MODE_HINT.tone))), h('div', { style: { marginLeft: 'auto', minWidth: 220 } }, h(Dropdown, {
+                className: 'roost-input',
+                style: { width: '100%', padding: '3px 8px', fontSize: 11.5 },
+                value: String(r.mode || 'tone'),
+                disabled: saving || !config,
+                onChange: (e) => patch({ mode: String(e.target.value) }, '档位已改'),
+            }, MODES.map((m) => h('option', { key: m.id, value: m.id }, m.label))))), h('div', { className: 'roost-item' }, h('span', { className: 't' }, '连续 3 次失败之后', h('span', { className: 'd' }, ' · ' + (r.onRepeatedFailure === 'passthrough' ? '降级直发' : '继续拦下'))), h('div', { style: { marginLeft: 'auto', minWidth: 220 } }, h(Dropdown, {
+                className: 'roost-input',
+                style: { width: '100%', padding: '3px 8px', fontSize: 11.5 },
+                value: String(r.onRepeatedFailure || 'block'),
+                disabled: saving || !config,
+                onChange: (e) => patch({ onRepeatedFailure: String(e.target.value) }, '策略已改'),
+            }, h('option', { key: 'block', value: 'block' }, '继续拦下（block，默认）'), h('option', { key: 'passthrough', value: 'passthrough' }, '降级直发（passthrough）')))), h('div', { className: 'roost-note' }, '默认是「宁可不发，不发错话」：模型连错 3 次时继续拦下，等它恢复。'
+                + '改成降级直发之后，那种情况下正文会不经审核直接出去——只在你更怕「她哑巴」时才选它。')), h(Sec, { n: '02', title: '按场景开关' }, ...SCOPES.map((s) => row(s.label, sc[s.id] !== false, s.id === 'proactive' ? '她主动开口的那条（主动搭话 / 收尾补一句）' : `发到${s.label}的正文`, (next) => patch({ scopes: { [s.id]: next } }, `${s.label}审核${next ? '已开' : '已关'}`))), h('div', { className: 'roost-note' }, '关掉某一档，那一档的外发文本完全不送审（也不留记录）。'
+                + '四个场景各管各的：群里怕说错、私聊想让她放松点，这是最常见的组合。')), h(Sec, { n: '03', title: '超时与长度' }, h('div', { className: 'roost-item' }, h('span', { className: 't' }, '单次审核超时（毫秒）', h('span', { className: 'd' }, ' · 1000–30000，默认 4000')), h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, h('input', {
+                className: 'roost-input', type: 'number', min: 1000, max: 30000, step: 500,
+                style: { width: 110 }, value: draftTimeout, disabled: saving || !config,
+                onChange: (e) => setDraftTimeout(e.target.value),
+                onBlur: () => commitNum('timeoutMs', 1000, 30000, draftTimeout, '超时已改为'),
+            }), h('span', { className: 'd' }, '超时按失败算（tone / rewrite 档会拦下不发）'))), h('div', { className: 'roost-item' }, h('span', { className: 't' }, '超过多少字不送审', h('span', { className: 'd' }, ' · 200–20000，默认 2000')), h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, h('input', {
+                className: 'roost-input', type: 'number', min: 200, max: 20000, step: 100,
+                style: { width: 110 }, value: draftChars, disabled: saving || !config,
+                onChange: (e) => setDraftChars(e.target.value),
+                onBlur: () => commitNum('maxInputChars', 200, 20000, draftChars, '长度上限已改为'),
+            }), h('span', { className: 'd' }, '截断审会误判，所以超了整条不审（记录里是 skipped）'))), 
+            /**
+             * `model` 本版只落库不解析（051 的预留字段）：控件置灰 + 明说「暂不可用」。
+             * 置灰而不是隐藏，是因为「设置页 JSON 块里能改、这里不能改」比没有控件更迷惑。
+             */
+            h('div', { className: 'roost-item' }, h('span', { className: 't' }, '审核用的模型', h('span', { className: 'd' }, ' · 暂不可用')), h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' } }, h('input', {
+                className: 'roost-input', type: 'text',
+                style: { width: 220 }, value: String(r.model || ''),
+                placeholder: '留空 = 跟随默认模型', disabled: true,
+            }), h('span', { className: 'roost-pill warn' }, '暂不可用'))), h('div', { className: 'roost-note' }, '这一项本版「只落库、不解析」：无论填什么，审核一律走默认模型。'
+                + '接线还没做，所以控件是灰的，填了也不会生效。')), h(Sec, {
+                n: '04',
+                title: '最近 50 条',
+                right: h('button', {
+                    type: 'button', className: 'roost-btn',
+                    disabled: saving || !items.length,
+                    title: '删除全部审核正文副本（含私聊）',
+                    onClick: () => setAskClear(true),
+                }, '清空日志'),
+            }, log && log.ok === false
+                ? h('div', { className: 'roost-empty', style: { color: 'var(--bad, #e5484d)' } }, '读不到审核日志：' + (log.message || '接口没回 ok，点下面「刷新」再试'))
+                : null, !log
+                ? h('div', { className: 'roost-empty' }, '正在读审核日志…')
+                : (items.length
+                    ? h('div', { className: 'roost-list' }, items.map(rowOf))
+                    : h('div', { className: 'roost-empty' }, '还没有记录。审核开着的时候，每条外发文本都会在这里留一条（含私聊正文的本地副本）。')), h('div', { style: { display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' } }, h('button', {
+                type: 'button', className: 'roost-btn', disabled: saving,
+                onClick: () => reload?.(),
+            }, '刷新'), h('span', { className: 'd' }, '新的在前；文件里只留最近 200 条（环形），这页显示 50 条。只有 blocked 的行能放行。'))), h(Sec, { n: '05', title: '在哪儿看 / 怎么排查' }, h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } }, h('button', {
+                type: 'button', className: 'roost-btn',
+                onClick: () => { if (setTab)
+                    setTab('config'); },
+            }, '去配置全文核一遍 ↗'), h('button', {
+                type: 'button', className: 'roost-btn',
+                onClick: () => { if (setTab)
+                    setTab('logs'); },
+            }, '去排障看日志 ↗')), h('div', { className: 'roost-note' }, '这一页的开关直接写服务端配置（深合并，只改被点的那一个键），改完立刻生效、不用重启；'
+                + '记录来自 data/review-log.json，只增到 200 条，清空就是把这个文件重置成空数组。')), askClear ? h(ConfirmModal, {
+                title: '清空审核日志？',
+                danger: true,
+                message: '这会删除全部审核正文副本——review-log.json 里每一条 before / after，'
+                    + '包含私聊正文。删掉不可恢复。\n\n'
+                    + '配置不受影响；之后新的外发文本仍会照常留档。',
+                confirmText: '确认清空',
+                busy: saving,
+                onClose: () => setAskClear(false),
+                onConfirm: doClear,
+            }) : null);
+        }
+        /**
          * 关于：版本、仓库、许可、反馈群。
          *
          * 以前这些散在「更新」页和 README 里——用户想知道「我装的是哪个版本、
@@ -24451,6 +24715,14 @@ window.__ModuleLoader__.load({
             /** A6：安全防护同上，正式页签 */
             ['security', '安全防护'],
             /**
+             * 审核（052）：发送前审核的观测页。
+             *
+             * 为什么紧跟「安全防护」：它守的是同一件事——**说出去的话**。安全防护管
+             * 「能不能执行这条命令」，审核管「这句话能不能发出去」，放在一起用户才
+             * 找得到；单开一个一级组只有一页，导航比内容还重。
+             */
+            ['review', '审核'],
+            /**
              * 数据（031）：只读翻日记库。tab key 用 `db` 而不是 `data`——
              * 记忆页内部已经有一个叫 `data` 的子页签，同名会让深链和状态互相串。
              */
@@ -24960,7 +25232,7 @@ window.__ModuleLoader__.load({
                 tabs: ['groupchat', 'groupadmin', 'ch-home', 'ch-policy', 'ch-api', 'ch-diag'] },
             { id: 'power', label: '能力', icon: 'M12 3.2 4.8 6v5.6c0 4.4 3 7.7 7.2 9.2 4.2-1.5 7.2-4.8 7.2-9.2V6L12 3.2zM8.8 12l2.2 2.2 4.2-4.4', tabs: ['caps', 'model', 'deps'] },
             { id: 'mods', label: '扩展', icon: 'M4 9.5 5.5 4h13L20 9.5M4 9.5a2.7 2.7 0 0 0 5.3 0 2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 5.3 0M5.5 12.5V20h13v-7.5M10 20v-4.5h4V20', tabs: ['ext', 'ext-market', 'ext-api'] },
-            { id: 'system', label: '系统', icon: 'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1M15 5v4M9 10v4M17 15v4', tabs: ['connect', 'bot-self', 'chats', 'account', 'sim', 'logs', 'update', 'config', 'backup', 'security', 'db', 'about'] },
+            { id: 'system', label: '系统', icon: 'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1M15 5v4M9 10v4M17 15v4', tabs: ['connect', 'bot-self', 'chats', 'account', 'sim', 'logs', 'update', 'config', 'backup', 'security', 'review', 'db', 'about'] },
         ];
         /**
          * 合并前的一级组 id（2026-11-16 群聊并入「群与频道」）。
@@ -25610,6 +25882,14 @@ window.__ModuleLoader__.load({
              * 「代码里还有这行」的测试拦不住「请求发出去了但没人渲染」。
              */
             const [decisions, setDecisions] = useState(null);
+            /**
+             * 审核页（052）：`GET /review/log?limit=50` 的原始响应。
+             *
+             * 放在这里而不是 `ReviewTab` 内部：与 `decisions` 同一个理由——组件内 effect
+             * 在夹具里测不到，只能靠源码正则兜底。失败时也 setState（`ok:false` + message），
+             * 页面据此显示「读不到」，**不吞**。
+             */
+            const [reviewLog, setReviewLog] = useState(null);
             /** 能力页：策略 + 本次观察到的变化 */
             const [caps, setCaps] = useState(null);
             /** 能力页：四个档位的试算结果（服务端 resolvePolicy 算的，前端只渲染） */
@@ -25762,6 +26042,16 @@ window.__ModuleLoader__.load({
                     setDecisions([]);
                 }
             }, []);
+            /**
+             * 审核页（052）：最近 50 条观测记录。
+             *
+             * 失败也 setState（`ok:false` + message）：页面据此显示「读不到审核日志」。
+             * 反过来（静默 setNull）就会变成「列表永远空着，看着像从来没审过」。
+             */
+            const loadReview = useCallback(async () => {
+                const r = await get('/review/log?limit=50');
+                setReviewLog(r && r.ok !== false ? r : { ok: false, items: [], message: r?.message || '' });
+            }, []);
             /** 首屏 + 切页时按需拉，不一次性全打一遍 */
             useEffect(() => {
                 loadStatus();
@@ -25885,6 +26175,17 @@ window.__ModuleLoader__.load({
                 /** 04 节承接 `leakGuard` 开关（2026-11-26 从权限页搬来） */
                 if (tab === 'security')
                     once('caps', loadCaps);
+                /**
+                 * 审核页（052）整页读写 `config.review`，列表读 `/review/log`。
+                 *
+                 * 与安全防护页同一处、同一个道理：漏了 config 那一拉，开关与数字框全是灰的
+                 * （`!config` 那道闸），页面看起来像坏了。
+                 */
+                if (tab === 'review') {
+                    if (!config)
+                        once('config', loadConfig);
+                    once('review', loadReview);
+                }
                 /** 扩展页末尾承接 `bridge` / `extensions` 两个开关（2026-11-26 从权限页搬来） */
                 if (tab === 'ext')
                     once('caps', loadCaps);
@@ -26472,6 +26773,10 @@ window.__ModuleLoader__.load({
             /** A6：安全防护独立页；5.14 起开关可写（深合并到同一个 security 段） */
             tab === 'security' ? h(SecurityTab, {
                 config, saveCfg, toast, setTab, feat: capFeat, reloadCaps: loadCaps, quick, busy,
+            }) : null, 
+            /** 052：发送前审核的观测页（状态卡 + 最近 50 条 + 放行 + 清空日志） */
+            tab === 'review' ? h(ReviewTab, {
+                config, saveCfg, toast, log: reviewLog, reload: loadReview, setTab,
             }) : null, tab === 'her'
                 ? h(HerTab, {
                     config,

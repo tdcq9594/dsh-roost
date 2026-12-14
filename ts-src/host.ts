@@ -1452,7 +1452,7 @@ export function apply(ctx) {
    * 会话固定为 `system:review`：`agentFor` 按 chatId 复用，所以侧栏只会建
    * 一个窗口；**不要按调用点换 name**，否则侧栏会攒一堆「发出去之前」。
    */
-  async function reviewTurn(prompt, { timeoutMs = 4000 }: any = {}) {
+  async function reviewTurn(prompt, { timeoutMs = 4000, onStart = null }: any = {}) {
     /**
      * 排队**有上限**：`timeoutMs / 2`（至少 200 ms）。
      *
@@ -1490,6 +1490,12 @@ export function apply(ctx) {
         if (String(e?.message || '').startsWith('审核轮还留着')) throw e;
         /** `schemas()` 本身读不出来不算致命：`restrict` 已经把工具收走了 */
       }
+      /**
+       * **预算从这里起算**（051c）：上面那几步（排队、`agentFor`、工具收口）
+       * 都不是模型时间，不该吃掉 `timeoutMs`。放在 `turns.run` **紧前**是最
+       * 干净的位置——再往前挪就把非模型耗时算进去了。
+       */
+      onStart?.();
       return await turns.run(agent, String(prompt ?? ''), {
         source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
         timeoutMs,
@@ -1510,6 +1516,11 @@ export function apply(ctx) {
     quota: { charge: (o) => quota.charge(o) },
     log,
     store: reviewLog,
+    /**
+     * `reviewTurn` 会先排 `reviewQueue` 再跑模型 → 超时预算必须从**拿到执行权**
+     * 那刻起算，否则排队时间白吃模型预算（051c）。
+     */
+    waitsForStart: true,
   });
 
   /** 两条只读/放行路由的纯逻辑（抽出去是为了能单测，见 `test/review.test.js` T17） */
@@ -13919,7 +13930,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /**
        * 发送前审核的观测出口（B2a 数据层，052 面板直接消费）。
        *
-       * 两条都在 `route()` 里注册 → 自动过 `fence()` 那道令牌栅栏，
+       * 三条都在 `route()` 里注册 → 自动过 `fence()` 那道令牌栅栏，
        * 与其余面板接口同一套鉴权，不新造。
        *
        * 第一条只读：不写盘、不改状态，`limit` 默认 50、夹在 1–200。
@@ -13938,6 +13949,18 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       route('/review/release', async (req, res) => {
         const body = await bodyOf(req);
         const r = await reviewRoutes.release({ id: body?.id });
+        return send(res, r.status || 200, r);
+      }),
+
+      /**
+       * 清空审核日志（052 面板页头「清空日志」，二次确认在前端）。
+       *
+       * `review-log.json` 里是**全部外发正文的本地副本，含私聊**，所以面板必须
+       * 给一个明确的删除口。幂等：空日志也回 `{ ok:true, removed:0 }`。
+       * 同样只在 `route()` 里注册（自动过 `fence()`），不另开 `if (url === …)` 分支。
+       */
+      route('/review/clear', async (req, res) => {
+        const r: any = await reviewRoutes.clear();
         return send(res, r.status || 200, r);
       }),
 
