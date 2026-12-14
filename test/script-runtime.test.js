@@ -118,3 +118,97 @@ test('T18 源码文本红线：安装写 runtime / 列表带形态 / 预取用 l
     assert.ok(seg.includes('runtime: scriptRuntimeOf(s)'), '脚本调用点必须传 scriptRuntimeOf(s)');
   }
 });
+
+/** 剥掉块注释与行注释（保留字符串字面量里的内容），防「加了注释就过」 */
+function stripComments(src) {
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    const d = src[i + 1];
+    if (c === '/' && d === '*') {
+      const end = src.indexOf('*/', i + 2);
+      if (end < 0) break;
+      i = end + 2;
+      out += ' ';
+      continue;
+    }
+    if (c === '/' && d === '/') {
+      const end = src.indexOf('\n', i + 2);
+      if (end < 0) break;
+      i = end;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      const quote = c;
+      out += c;
+      i += 1;
+      while (i < n) {
+        const ch = src[i];
+        out += ch;
+        i += 1;
+        if (ch === '\\' && i < n) {
+          out += src[i];
+          i += 1;
+          continue;
+        }
+        if (ch === quote) break;
+      }
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+test('T19 S1 主链路连接段：scriptAt 透出 runtime / scriptRuntimeOf 读 one?.runtime / warmScript 传形态', () => {
+  const host = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
+
+  /** 切片终点：下一个顶层缩进 2 格的 function 或 JSDoc 注释块，不用固定字符数 */
+  const sliceUntil = (src, start) => {
+    const candidates = [];
+    for (const marker of ['\n  function ', '\n  /**']) {
+      const i = src.indexOf(marker, start + 1);
+      if (i >= 0) candidates.push(i);
+    }
+    assert.ok(candidates.length > 0, `找不到起始于 ${start} 的切片终点`);
+    return src.slice(start, Math.min(...candidates));
+  };
+
+  /** 1) scriptAt 段：必须透出 .source.json 的 runtime */
+  const scriptAtStart = host.indexOf('function scriptAt(');
+  assert.ok(scriptAtStart >= 0, '必须找得到 function scriptAt(');
+  const scriptAtRaw = sliceUntil(host, scriptAtStart);
+  const scriptAtSrc = stripComments(scriptAtRaw);
+  assert.ok(
+    scriptAtSrc.includes('runtime: src.runtime'),
+    'scriptAt 必须透出 runtime: src.runtime（.source.json 形态到达 scriptRuntimeOf 的唯一通道）',
+  );
+  /** 反向断言：runtime: 必须在 return { 之后（不是只写在注释或函数外） */
+  const retIdx = scriptAtSrc.indexOf('return {');
+  assert.ok(retIdx >= 0, 'scriptAt 段必须包含 return {');
+  const runtimeIdx = scriptAtSrc.indexOf('runtime:');
+  assert.ok(runtimeIdx > retIdx, 'scriptAt 段里 runtime: 必须出现在 return { 之后');
+  assert.ok(
+    scriptAtRaw.includes('runtime: src.runtime'),
+    'scriptAt 段（原文）必须包含 runtime: src.runtime',
+  );
+
+  /** 2) scriptRuntimeOf 段：第二档读 one?.runtime，且必须调 resolveScriptRuntime( */
+  const rtStart = host.indexOf('const scriptRuntimeOf =');
+  assert.ok(rtStart >= 0, '必须找得到 const scriptRuntimeOf =');
+  const rtSrc = stripComments(sliceUntil(host, rtStart));
+  assert.ok(rtSrc.includes('one?.runtime'), 'scriptRuntimeOf 必须读 one?.runtime（第二档来源）');
+  assert.ok(rtSrc.includes('resolveScriptRuntime('), 'scriptRuntimeOf 必须调 resolveScriptRuntime(');
+
+  /** 3) warmScript 段：必须传 runtime: scriptRuntimeOf(s) */
+  const warmStart = host.indexOf('function warmScript(');
+  assert.ok(warmStart >= 0, '必须找得到 function warmScript(');
+  const warmSrc = stripComments(sliceUntil(host, warmStart));
+  assert.ok(
+    warmSrc.includes('runtime: scriptRuntimeOf(s)'),
+    'warmScript 必须传 runtime: scriptRuntimeOf(s)',
+  );
+});
