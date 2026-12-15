@@ -23460,6 +23460,104 @@ window.__ModuleLoader__.load({
             }) : null);
         }
         /**
+         * 订阅中心（065 · S3）：只读看板 —— 来源 / 功能 / 投递目标。
+         *
+         * 为什么只读：订阅的增删改都在聊天里完成，面板只负责「现在订阅了什么、
+         * 会发到哪儿」。数据两路：`GET /subscriptions/board` 给主体，
+         * `GET /subscriptions/targets` 只用来把 roomKey 补成会话名；
+         * targets 失败就按空映射降级，不阻塞主体显示。
+         */
+        function SubscriptionsTab() {
+            const [board, setBoard] = useState(null);
+            const [targets, setTargets] = useState({});
+            const [loading, setLoading] = useState(true);
+            const [error, setError] = useState('');
+            const load = useCallback(async () => {
+                setLoading(true);
+                setError('');
+                try {
+                    const [b, t] = await Promise.all([
+                        get('/subscriptions/board'),
+                        get('/subscriptions/targets').catch(() => null),
+                    ]);
+                    if (!b || b.ok === false) {
+                        setBoard(null);
+                        setError(String(b?.message || '读取订阅看板失败'));
+                        return;
+                    }
+                    const map = {};
+                    if (t && t.ok !== false && Array.isArray(t.targets)) {
+                        for (const it of t.targets) {
+                            if (it && typeof it.roomKey === 'string' && typeof it.label === 'string' && it.label) {
+                                map[it.roomKey] = it.label;
+                            }
+                        }
+                    }
+                    setBoard(b);
+                    setTargets(map);
+                }
+                catch (e) {
+                    setBoard(null);
+                    setError(String(e?.message || e || '读取订阅看板失败'));
+                }
+                finally {
+                    setLoading(false);
+                }
+            }, []);
+            useEffect(() => { load(); }, [load]);
+            /** 目标显示名：targets 的 label 非空优先，否则退回 roomKey 尾部（JSON 数组最后一项）或原串 */
+            const targetLabel = (roomKey) => {
+                const key = String(roomKey ?? '');
+                const hit = targets[key];
+                if (hit)
+                    return hit;
+                try {
+                    const arr = JSON.parse(key);
+                    if (Array.isArray(arr) && arr.length)
+                        return String(arr[arr.length - 1] ?? key);
+                }
+                catch { }
+                const tail = key.split(/[:/]/).filter(Boolean).pop();
+                return tail || key;
+            };
+            const summary = board?.summary || {};
+            const sources = Array.isArray(board?.sources) ? board.sources : [];
+            const featureCard = (f, fi) => {
+                const mode = f?.mode === 'one' ? 'one' : 'all';
+                const list = Array.isArray(f?.targets) ? f.targets : [];
+                return h('div', { key: String(f?.id ?? fi), className: 'roost-item', style: { display: 'block', padding: '8px 0' } }, h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, h('span', { className: 't' }, String(f?.name ?? f?.id ?? '')), h('span', { className: 'roost-pill' }, mode === 'one' ? '随机选一' : '每次推送'), f?.paused ? h('span', { className: 'roost-pill warn' }, '已暂停') : null, h('span', { className: 'roost-pill' }, f?.source === 'plan' ? '定制' : '来源默认')), f?.description ? h('div', { className: 'd', style: { marginTop: 4 } }, String(f.description)) : null, h('div', { className: 'd', style: { marginTop: 4 } }, '投递目标：', list.length
+                    ? list.map((k) => h('span', { key: String(k), className: 'roost-pill', style: { marginRight: 4 } }, targetLabel(k)))
+                    : '—'));
+            };
+            const sourceCard = (s, si) => {
+                const name = String(s?.name ?? s?.id ?? '');
+                const hint = String(s?.emptyHint ?? '');
+                const features = Array.isArray(s?.features) ? s.features : [];
+                return h('div', { key: String(s?.id ?? si), className: 'roost-item', style: { display: 'block', padding: '8px 0' } }, h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, h('span', { className: 't' }, name || String(s?.id ?? '')), h('span', { className: 'roost-pill' }, `${features.length} 个功能`)), hint ? h('div', { className: 'd', style: { marginTop: 4 } }, hint) : null, features.length
+                    ? h('div', { className: 'roost-list' }, features.map(featureCard))
+                    : h('div', { className: 'roost-empty' }, hint || '还没有功能'));
+            };
+            return h('div', null, h(Sec, {
+                n: '01',
+                title: '订阅看板',
+                right: h('button', {
+                    type: 'button', className: 'roost-btn', disabled: loading,
+                    onClick: () => load(),
+                }, loading ? '刷新中…' : '刷新'),
+            }, h('div', { className: 'roost-note' }, '只读看板：订阅的增删改在聊天里完成。这里只展示当前接入的来源、功能与投递目标。'), error
+                ? h('div', { className: 'roost-empty', style: { color: 'var(--bad, #e5484d)' } }, '读不到订阅看板：' + error, h('button', {
+                    type: 'button', className: 'roost-btn', style: { marginLeft: 8 },
+                    disabled: loading, onClick: () => load(),
+                }, '重试'))
+                : loading && !board
+                    ? h('div', { className: 'roost-empty' }, '正在读订阅看板…')
+                    : !board
+                        ? h('div', { className: 'roost-empty' }, '还没有来源接入')
+                        : h('div', null, h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', margin: '6px 0 10px' } }, h('span', { className: 'roost-pill' }, `来源 ${Math.max(0, Number(summary.sources) || 0)}`), h('span', { className: 'roost-pill' }, `功能 ${Math.max(0, Number(summary.features) || 0)}`), h('span', { className: 'roost-pill' }, `播报 ${Math.max(0, Number(summary.reports) || 0)} 条`), h('span', { className: 'roost-pill' }, '最近播报 ' + (summary.lastReportAt ? ago(summary.lastReportAt) : '—'))), sources.length
+                            ? h('div', { className: 'roost-list' }, sources.map(sourceCard))
+                            : h('div', { className: 'roost-empty' }, '还没有来源接入'))));
+        }
+        /**
          * 关于：版本、仓库、许可、反馈群。
          *
          * 以前这些散在「更新」页和 README 里——用户想知道「我装的是哪个版本、
@@ -24819,6 +24917,11 @@ window.__ModuleLoader__.load({
              */
             ['review', '审核'],
             /**
+             * 订阅（065 · S3）：订阅中心的只读看板（来源 / 功能 / 投递目标）。
+             * 增删改在聊天里由订阅工具完成，面板只看现状；归入「系统」组。
+             */
+            ['subscriptions', '订阅'],
+            /**
              * 数据（031）：只读翻日记库。tab key 用 `db` 而不是 `data`——
              * 记忆页内部已经有一个叫 `data` 的子页签，同名会让深链和状态互相串。
              */
@@ -25328,7 +25431,7 @@ window.__ModuleLoader__.load({
                 tabs: ['groupchat', 'groupadmin', 'ch-home', 'ch-policy', 'ch-api', 'ch-diag'] },
             { id: 'power', label: '能力', icon: 'M12 3.2 4.8 6v5.6c0 4.4 3 7.7 7.2 9.2 4.2-1.5 7.2-4.8 7.2-9.2V6L12 3.2zM8.8 12l2.2 2.2 4.2-4.4', tabs: ['caps', 'model', 'deps'] },
             { id: 'mods', label: '扩展', icon: 'M4 9.5 5.5 4h13L20 9.5M4 9.5a2.7 2.7 0 0 0 5.3 0 2.7 2.7 0 0 0 5.4 0 2.7 2.7 0 0 0 5.3 0M5.5 12.5V20h13v-7.5M10 20v-4.5h4V20', tabs: ['ext', 'ext-market', 'ext-api'] },
-            { id: 'system', label: '系统', icon: 'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1M15 5v4M9 10v4M17 15v4', tabs: ['connect', 'bot-self', 'chats', 'account', 'sim', 'logs', 'update', 'config', 'backup', 'security', 'review', 'db', 'about'] },
+            { id: 'system', label: '系统', icon: 'M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1M15 5v4M9 10v4M17 15v4', tabs: ['connect', 'bot-self', 'chats', 'account', 'sim', 'logs', 'update', 'config', 'backup', 'security', 'review', 'subscriptions', 'db', 'about'] },
         ];
         /**
          * 合并前的一级组 id（2026-11-16 群聊并入「群与频道」）。
@@ -26873,7 +26976,9 @@ window.__ModuleLoader__.load({
             /** 052：发送前审核的观测页（状态卡 + 最近 50 条 + 放行 + 清空日志） */
             tab === 'review' ? h(ReviewTab, {
                 config, saveCfg, toast, log: reviewLog, reload: loadReview, setTab,
-            }) : null, tab === 'her'
+            }) : null, 
+            /** 065 · S3：订阅中心只读看板（来源 / 功能 / 投递目标） */
+            tab === 'subscriptions' ? h(SubscriptionsTab, {}) : null, tab === 'her'
                 ? h(HerTab, {
                     config,
                     personas: her?.personas ?? null,
