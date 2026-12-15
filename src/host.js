@@ -353,6 +353,9 @@ import { applyWeights, createGptSovits, shouldAutoStartGpt, startOptsFromConfig,
 import { probeGptFeatures } from './tts-providers.js';
 import { applyPendingRestore, cancelRestore, createBackup, failedRestore, isFullBackupName, listBackups, pendingRestore, restoreRetentionRows, stageRestore, versionGapText, } from './backup.js';
 import { pushBackup, scheduleDue } from './backup-remote.js';
+import { createSubscriptionHub, isValidOrigin } from './subscriptions.js';
+import { createSubscriptionStore } from './subscriptions-store.js';
+import { boardView, targetsView } from './subscriptions-view.js';
 /**
  * 归到「翻记忆」这一项配额的工具名。
  *
@@ -7361,6 +7364,44 @@ export function apply(ctx) {
             return r;
         };
         /**
+         * 订阅中心 S2a（061）：三份持久化文件 + 常驻 hub。
+         *
+         * 建在 `sendOut` 之后（send 复用它，必须先定义）；文件全部走 `dataDir()`
+         * （per-bot 由 058 的 dataDir 自动跟随，不用 sharedDir）。
+         * S2a 只建实例与两个只读接口，不注册三工具（S2b）、不接面板页签（S3）。
+         */
+        const subscriptionStore = createSubscriptionStore({ dirOf: dataDir, log: (m) => log.warn(m) });
+        const subInitial = subscriptionStore.read();
+        const subscriptionHub = createSubscriptionHub({
+            initial: subInitial,
+            now: () => Date.now(),
+            canDeliver: (t) => !masterOff() && isValidOrigin(t),
+            send: async (target, content) => {
+                try {
+                    const type = target?.type;
+                    const scene = type === 'group' ? 'group' : type === 'channel' ? 'guild' : 'c2c';
+                    const text = typeof content?.text === 'string'
+                        ? content.text
+                        : (typeof content === 'string' ? content : '');
+                    const r = await sendOut({
+                        scene,
+                        /** 频道必须带 `kind:'guild'`，否则会被当成群消息打到错的官方接口 */
+                        kind: scene === 'guild' ? 'guild' : '',
+                        target: String(target?.id ?? ''),
+                        text,
+                    });
+                    const mid = r?.id ?? r?.messageId;
+                    return { ok: Boolean(r?.ok), ids: r?.ok && mid ? [String(mid)] : [] };
+                }
+                catch (e) {
+                    log.warn(`订阅投递失败：${e?.message ?? e}`);
+                    return { ok: false, ids: [] };
+                }
+            },
+            onSave: (name, data) => { subscriptionStore.write(name, data); },
+            log: (m) => log.warn(m),
+        });
+        /**
          * 觉醒（第 5 期）：只决定"要不要说、说什么"，排期仍归 speakup。
          *
          * `contextOf` 是唯一的上下文入口——决策层不自己去翻文件，
@@ -13150,6 +13191,8 @@ export function apply(ctx) {
                  */
                 turnQueue?.dispose();
                 turns.dispose();
+                /** 订阅 hub：只排空在途投递链，不写盘、不发消息 */
+                void subscriptionHub.dispose();
                 /**
                  * 顺手把自己起的 GPT-SoVITS 带走。
                  *
@@ -14350,6 +14393,72 @@ export function apply(ctx) {
                 route('/review/clear', async (req, res) => {
                     const r = await reviewRoutes.clear();
                     return send(res, r.status || 200, r);
+                }),
+                /**
+                 * 订阅中心看板（061 · S2a 只读接口）。
+                 *
+                 * 只读：来源 features 逐个 try/catch（单个来源坏了跳过并记日志，
+                 * 不整接口 500）；routes/reports 取 hub 快照，不直接读文件。
+                 */
+                route('/subscriptions/board', async (req, res) => {
+                    if (req.method !== 'GET')
+                        return send(res, 405, { ok: false, message: '只读接口' });
+                    const sources = [];
+                    for (const id of subscriptionHub.sourceIds()) {
+                        const src = subscriptionHub.sourceOf(id);
+                        if (!src)
+                            continue;
+                        try {
+                            const feats = await src.features();
+                            sources.push({
+                                id: src.id || id,
+                                name: src.name,
+                                emptyHint: src.emptyHint,
+                                features: Array.isArray(feats) ? feats : [],
+                            });
+                        }
+                        catch (e) {
+                            log.warn(`订阅看板：来源 ${id} 读取失败，已跳过：${e?.message ?? e}`);
+                        }
+                    }
+                    const view = boardView({
+                        sources,
+                        routes: subscriptionHub.routesSnapshot(),
+                        reports: subscriptionHub.reportsSnapshot(),
+                        now: Date.now(),
+                    });
+                    return send(res, 200, { ok: true, ...view });
+                }),
+                /**
+                 * 订阅目标候选（061 · S2a 只读接口）：把已出现过的会话 roomKey 去重列出。
+                 * 来源 = 路由计划里的 targets + 播报台账的 room + 已注册来源的 origins。
+                 */
+                route('/subscriptions/targets', async (req, res) => {
+                    if (req.method !== 'GET')
+                        return send(res, 405, { ok: false, message: '只读接口' });
+                    const origins = [];
+                    for (const id of subscriptionHub.sourceIds()) {
+                        const src = subscriptionHub.sourceOf(id);
+                        if (!src)
+                            continue;
+                        try {
+                            const feats = await src.features();
+                            for (const f of Array.isArray(feats) ? feats : []) {
+                                if (Array.isArray(f?.origins))
+                                    origins.push(...f.origins);
+                            }
+                        }
+                        catch (e) {
+                            log.warn(`订阅目标：来源 ${id} 读取失败，已跳过：${e?.message ?? e}`);
+                        }
+                    }
+                    const view = targetsView({
+                        routes: subscriptionHub.routesSnapshot(),
+                        reports: subscriptionHub.reportsSnapshot(),
+                        origins,
+                        labels: {},
+                    });
+                    return send(res, 200, view);
                 }),
                 /** A3：面板「听语音」卡的只读数据来源；不落盘、不进记忆 */
                 route('/asr/recent', (req, res) => send(res, 200, { ok: true, items: asrRecent.list() })),
