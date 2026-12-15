@@ -16,7 +16,7 @@
 import { basename, dirname, join, resolve, extname, relative, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { mkdirSync, statSync, writeFileSync, existsSync, renameSync, createReadStream, createWriteStream, readFileSync, rmSync, realpathSync } from 'node:fs';
-import { loadConfig, saveConfig, patchConfig, publicConfig, dataDir, setActiveBotId, sharedDir, readRawConfig, configRevision, collectSecrets, restoreMaskedSecrets, invalidatedSecrets, DEFAULTS, longTaskSettings, formatSpan } from './config.js';
+import { loadConfig, saveConfig, patchConfig, publicConfig, dataDir, setActiveBotId, sharedDir, readRawConfig, configRevision, collectSecrets, restoreMaskedSecrets, invalidatedSecrets, DEFAULTS, longTaskSettings, formatSpan, currentBotId } from './config.js';
 import { callStatus } from './provider-health.js';
 import { redactText, redactValue, addSecretProvider } from './redact.js';
 import { configBundleNote } from './support-config.js';
@@ -378,9 +378,10 @@ import {
   pendingRestore, restoreRetentionRows, stageRestore, versionGapText,
 } from './backup.js';
 import { pushBackup, scheduleDue } from './backup-remote.js';
-import { createSubscriptionHub, isValidOrigin } from './subscriptions.js';
+import { createSubscriptionHub, isValidOrigin, roomKeyOf, normalizeOrigin } from './subscriptions.js';
 import { createSubscriptionStore } from './subscriptions-store.js';
 import { boardView, targetsView } from './subscriptions-view.js';
+import { SUBSCRIPTION_TOOLS, subscriptionAudit, canManageSubscriptions, registerSubscriptionTools } from './subscription-tools.js';
 
 /**
  * 归到「翻记忆」这一项配额的工具名。
@@ -786,7 +787,7 @@ export function apply(ctx) {
    *
    * @returns {{ok:true, off:Function, names:string[]}|{ok:false, nothing?:boolean, reason:string}|null}
    */
-  function planByCapabilities(agent, { bucket, chatId, personaTools, denyExtra = [] }) {
+  function planByCapabilities(agent, { bucket, chatId, personaTools, denyExtra = [], extraAllow = [] }) {
     try {
       if (!capStore.enabled()) return null;
 
@@ -806,6 +807,16 @@ export function apply(ctx) {
 
       // 顺手观察池子变化（新增/失效）。禁用时 observe 自己会跳过，这里不必再判。
       capStore.observe(pool);
+      const poolSet = new Set(pool);
+
+      /**
+       * 订阅中心 S2b：三工具默认不在 allow 里（进 deny），只有本轮 `extraAllow`
+       * 点名（触发条件成立）才从默认 deny 里摘出来。`extraAllow` 不绕过任何硬边界：
+       * 它只走 `forceAllow` 补进 allow，后续 `chatOnly` / 人格收窄 / deny-first
+       * （含 `capNow.forceDeny` 与这里的默认 deny）仍会把它挡回去。
+       */
+      const subExtra = (Array.isArray(extraAllow) ? extraAllow : []).filter((n) => poolSet.has(n));
+      const subDefaultDeny = SUBSCRIPTION_TOOLS.filter((n) => !subExtra.includes(n));
 
       /**
        * 功能关掉的工具在这一步强制收走。
@@ -826,7 +837,7 @@ export function apply(ctx) {
        * 判定标准不同，但结果都落在 `PINNED_KEEP` 的输出通道硬保证上，
        * 不是权限放大。别把通配硬否决理解成能收走发言工具。
        */
-      const forced = [...new Set([...forcedDenyTools(cfg, capNow, pool), ...(capNow.forceDeny || [])])];
+      const forced = [...new Set([...forcedDenyTools(cfg, capNow, pool), ...(capNow.forceDeny || []), ...subDefaultDeny])];
 
       /**
        * 20:42「群友能否用 chat_look 做成能力页开关，默认关」：
@@ -834,6 +845,9 @@ export function apply(ctx) {
        * 调用方再补一次 restrict，是为了让 chatOnly 硬承诺、人格 tools 收窄、
        * 群级 deny、功能开关强制收走这些更硬的边界仍然能盖过它。
        * 严格判 `=== true`：这是放宽权限的开关，缺配置一律当关。
+       *
+       * S2b：`extraAllow` 与 chat_look 同一路并入 `forceAllow`（只补档位白名单，
+       * 硬边界仍能盖过它——见 `resolvePolicy` ②.5/③/④/⑤.5）。
        */
       const allowMemberLook = memberLookAllowed(cfg, bucket);
       const r = resolvePolicy({
@@ -843,7 +857,7 @@ export function apply(ctx) {
         store: capStore.get(),
         personaTools,
         forceDeny: forced,
-        forceAllow: allowMemberLook ? ['chat_look'] : [],
+        forceAllow: [...(allowMemberLook ? ['chat_look'] : []), ...subExtra],
       });
       if (!r.ok) {
         log.warn(`能力页：${r.reason}，这一轮按旧规则收`);
@@ -872,7 +886,6 @@ export function apply(ctx) {
 
       // 额外要收的（主动搭话的 qq 工具）叠加在策略之上，且只收池子里真有的
       const denySet = new Set(r.deny);
-      const poolSet = new Set(pool);
       for (const n of denyExtra) if (poolSet.has(n)) denySet.add(n);
 
       /**
@@ -914,7 +927,7 @@ export function apply(ctx) {
     }
   }
 
-  function restrictTurnTools(agent, { mode, bucket, chatId, personaTools, denyExtra = [], noTools = false }: { mode?: any; bucket?: any; chatId?: any; personaTools?: any; denyExtra?: any[]; noTools?: boolean; [key: string]: any }): any {
+  function restrictTurnTools(agent, { mode, bucket, chatId, personaTools, denyExtra = [], noTools = false, extraAllow = [] }: { mode?: any; bucket?: any; chatId?: any; personaTools?: any; denyExtra?: any[]; noTools?: boolean; extraAllow?: string[]; [key: string]: any }): any {
     const t = agent?.ctx?.tools;
     if (!t || typeof t.restrict !== 'function') {
       return { ok: false, reason: '这个 agent 的 tools 服务没有 restrict（版本差异）' };
@@ -954,7 +967,7 @@ export function apply(ctx) {
      * 位置放在这里而不是调用方，是因为四个调用点（普通回话 / 主动搭话 ×2 /
      * 凌晨巩固）都需要同一套语义，漏一个就是"某条路上权限静默失效"。
      */
-    const capPlan = planByCapabilities(agent, { bucket, chatId, personaTools, denyExtra });
+    const capPlan = planByCapabilities(agent, { bucket, chatId, personaTools, denyExtra, extraAllow });
     if (capPlan) return capPlan;
 
     /**
@@ -987,7 +1000,14 @@ export function apply(ctx) {
      * 是最坏的一种不一致。
      */
     const forced = (forcedDenyTools as (cfg: any, store: any, pool?: any) => string[])(cfg, capStore.get());
-    const extra = planDenyTools(t, [...denyExtra, ...forced]);
+    /**
+     * 订阅中心 S2b（旧路，能力策略没启用时）：三工具默认收走，只有本轮
+     * `extraAllow` 显式点名才从默认 deny 里摘出来；但 `denyExtra` / `forced` /
+     * 档位白名单 / 人格收窄仍会盖过它（后面统一并进 deny）。
+     */
+    const subExtra = new Set((Array.isArray(extraAllow) ? extraAllow : []).filter((n) => (SUBSCRIPTION_TOOLS as readonly string[]).includes(n)));
+    const subDefaultDeny = SUBSCRIPTION_TOOLS.filter((n) => !subExtra.has(n));
+    const extra = planDenyTools(t, [...denyExtra, ...forced, ...subDefaultDeny]);
     /** 输出通道硬保证：能力策略没启用时这条旧路同样要保住发言出口 */
     const deny = protectOutputTools(
       [...new Set([...base, ...(extra.ok ? extra.deny : [])])],
@@ -6507,6 +6527,12 @@ export function apply(ctx) {
     const merged = { ...last, attachments: batch.attachments, elements: batch.elements };
     const payload = await buildFromRoost(merged, { send });
     /**
+     * 订阅中心 S2b：入站引用消息 ID 透传到 payload（`roost-payload` 不产这个字段）。
+     * 供本轮触发判定（引用播报 → 挂三工具）与系统提示里的「引用来源提示」读取；
+     * 只加在宿主侧的 payload 对象上，不改用户原文。
+     */
+    (payload as any).replyTo = String(last?.replyTo ?? '');
+    /**
      * 主人别名提升。
      *
      * 框架的 `owners` 里通常是群/私聊 openid，而频道侧用的是 `author.id`
@@ -7327,7 +7353,7 @@ export function apply(ctx) {
           text,
         });
         const mid = r?.id ?? r?.messageId;
-        return { ok: Boolean(r?.ok), ids: r?.ok && mid ? [String(mid)] : [] };
+        return { ok: !r?.pending && !!r?.ok, ids: !r?.pending && r?.ok && mid ? [String(mid)] : [] };
       } catch (e: any) {
         log.warn(`订阅投递失败：${e?.message ?? e}`);
         return { ok: false, ids: [] };
@@ -7336,6 +7362,61 @@ export function apply(ctx) {
     onSave: (name, data) => { subscriptionStore.write(name as any, data); },
     log: (m) => log.warn(m),
   });
+
+  /**
+   * 订阅中心 S2b：当前会话的 roomKey 与「本轮要不要挂三工具」的触发判定。
+   *
+   * roomKey 五元组口径与 `subscriptions.ts` 的 `roomKeyOf` 完全一致：
+   * `[platform, botId, selfId, type, id]`。前两个身份字段取自框架 `system.hello`
+   * 的 `bot.id` / `bot.appId`（拿不到时退回 `currentBotId()`）；type 按任务书
+   * 口径 `c2c → private`、其余 → `group`；id 用会话 chatId。
+   * 先用 `normalizeOrigin` 走一遍 trim/默认值，再 `roomKeyOf`，避免空格导致不匹配。
+   */
+  const subscriptionRoomOf = (kind: any, chatId: any): string => {
+    let b: any = null;
+    try {
+      b = roost.status?.()?.bot || null;
+    } catch {
+      b = null;
+    }
+    const fallback = String(currentBotId() || '').trim();
+    const botId = String(b?.id || fallback || b?.appId || '').trim();
+    const selfId = String(b?.appId || b?.id || fallback || '').trim();
+    const origin = normalizeOrigin({
+      platform: 'qq',
+      botId,
+      selfId,
+      type: String(kind ?? '') === 'c2c' ? 'private' : 'group',
+      id: String(chatId ?? '').trim(),
+    });
+    return roomKeyOf(origin);
+  };
+
+  /**
+   * 本轮是否命中订阅管理触发条件（任一成立 → 挂三工具）：
+   *   ① 本轮入站引用的消息 ID 能在 `subscriptionHub.matchReport` 命中且属于当前 room；
+   *   ② 本轮入站文本命中 `mentionsSubscription && (wantsCancel || 梳理/清单/列出/有哪些/查看/本群/整理)`。
+   * 默认返回空数组：三工具**默认被收走**，只有这里显式补进 `extraAllow` 才放行。
+   */
+  const subscriptionTurnExtraAllow = (chat: any, payload: any): string[] => {
+    try {
+      const room = subscriptionRoomOf(chat?.kind, chat?.chatId);
+      const replyTo = String(payload?.replyTo ?? '').trim();
+      if (replyTo) {
+        const row = subscriptionHub.matchReport(replyTo);
+        if (row && row.room === room) return [...SUBSCRIPTION_TOOLS];
+      }
+      const text = String(payload?.text ?? '');
+      const audit = subscriptionAudit(text);
+      if (audit.mentionsSubscription
+        && (audit.wantsCancel || /梳理|清单|列出|有哪些|查看|本群|整理/.test(text))) {
+        return [...SUBSCRIPTION_TOOLS];
+      }
+    } catch (e: any) {
+      log.warn(`订阅工具触发判定失败：${e?.message ?? e}`);
+    }
+    return [];
+  };
 
   /**
    * 觉醒（第 5 期）：只决定"要不要说、说什么"，排期仍归 speakup。
@@ -10704,11 +10785,47 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         stateOf: () => qqTurn.get(sidFor()) || { parts: 0 },
         log: (m) => log.warn(m),
       })
-        .then((r) => {
+        .then(async (r) => {
           qqToolRegistry.setMounted(agent, chat, r);
           if (r.ok) log.info(`QQ 工具已挂上：${r.names.join('、')}（${r.mode}）`);
           else log.warn(`QQ 工具没挂上：${r.reason}`);
           if (r.off) mountOffs.push(r.off);
+          /**
+           * 订阅中心 S2b：三工具与 QQ 工具同一处注册到同一 agent。
+           * 默认由逐轮工具收窄（restrictTurnTools / planByCapabilities）收走，
+           * 只有本轮触发条件成立（引用播报 / 文本命中订阅管理意图）才通过 extraAllow 放行；
+           * 权限与文本守卫在工具执行层再校验一次。
+           */
+          try {
+            const sub = await registerSubscriptionTools({
+              agent,
+              deps: {
+                hub: subscriptionHub,
+                currentRoom: () => {
+                  const c = cur();
+                  return subscriptionRoomOf(c.kind || chat.kind, c.chatId || chat.chatId);
+                },
+                currentText: () => cur().said,
+                permission: () => {
+                  const c = cur();
+                  const ok = canManageSubscriptions({
+                    kind: c.kind || chat.kind,
+                    bucket: c.bucket,
+                    senderId: c.senderId,
+                    ownerIds: [ownerId()],
+                  });
+                  return ok ? { ok: true } : { ok: false, message: '只有群主/管理员或本人在私聊里可以管理订阅' };
+                },
+                log: (m) => log.warn(m),
+              },
+              log: (m) => log.warn(m),
+            });
+            if (sub.ok) log.info(`订阅工具已挂上：${sub.names.join('、')}（${sub.mode}）`);
+            else log.warn(`订阅工具没挂上：${sub.reason}`);
+            if (sub.off) mountOffs.push(sub.off);
+          } catch (e) {
+            log.warn(`订阅工具挂载异常：${e?.message ?? String(e)}`);
+          }
         })
         .catch((e) => {
           const reason = e?.message ?? String(e);
@@ -11389,7 +11506,24 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                 return '';
               }
             })();
-            return [describeSpeaker(cur.payload, cur.bucket), affinityLine, rulesFor(cur.bucket)]
+            /**
+             * 订阅中心 S2b：本轮消息引用了某条播报时，追加一行系统说明（不改用户原文）。
+             * 命中条件与按轮加载一致：replyTo 能在 `matchReport` 命中且属于当前 room。
+             */
+            const subscriptionQuoteLine = (() => {
+              const rt = String(cur.payload?.replyTo ?? '').trim();
+              if (!rt) return '';
+              try {
+                const row = subscriptionHub.matchReport(rt);
+                const room = subscriptionRoomOf(chat.kind, chat.chatId);
+                if (!row || row.room !== room) return '';
+                return `本轮消息引用了一条订阅播报（来源 ${row.source}/${row.feature}，ref=${row.ref}）。`
+                  + '要停止该来源在本会话的推送，请调用 subscription_cancel，messageId 传本轮引用消息的 ID。';
+              } catch {
+                return '';
+              }
+            })();
+            return [describeSpeaker(cur.payload, cur.bucket), affinityLine, rulesFor(cur.bucket), subscriptionQuoteLine]
               .filter(Boolean)
               .join('\n');
           },
@@ -11772,9 +11906,27 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        * 这条 `if` 直接不进，策略一次都没跑，面板上配的东西全是摆设。
        * 启用策略之后 `permissions` 只当迁移种子用，不再决定要不要收。
        */
-      if (capStore.enabled() || mode === 'chat' || personaTools) {
+      /**
+       * 订阅中心 S2b：按轮加载。默认 `[]`（三工具被收走）；本轮引用播报或
+       * 文本命中订阅管理意图时给 `[...SUBSCRIPTION_TOOLS]`，由 restrictTurnTools
+       * 补进 allow（仍受 forceDeny / chatOnly / 人格 / 档位白名单约束）。
+       */
+      const subExtraAllow = subscriptionTurnExtraAllow(chat, payload);
+      /**
+       * 三工具已注册到池子里时，即使旧路 `mode === 'all'` 也必须走一次
+       * restrictTurnTools 把默认的订阅工具收走；没注册时保持原行为不变。
+       */
+      const subToolsRegistered = (() => {
         try {
-          const r = restrictTurnTools(agent, { mode, bucket, chatId: chat.chatId, personaTools });
+          const names = registeredToolNames(agent);
+          return Boolean(names && SUBSCRIPTION_TOOLS.some((n) => names.has(n)));
+        } catch {
+          return false;
+        }
+      })();
+      if (capStore.enabled() || mode === 'chat' || personaTools || subExtraAllow.length > 0 || subToolsRegistered) {
+        try {
+          const r = restrictTurnTools(agent, { mode, bucket, chatId: chat.chatId, personaTools, extraAllow: subExtraAllow });
           if (r.ok) restore = r.off;
           else if (!r.nothing) {
             log.warn(`收走本地工具失败：${r.reason}。这一轮会拿到比预期更多的工具`);
