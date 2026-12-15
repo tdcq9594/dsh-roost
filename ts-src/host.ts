@@ -9092,6 +9092,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       try { forgetInProcess(id); } catch { /* 清缓存失败不该让这一轮挂掉 */ }
       /** 失败计时也一起清：同名重装时不该继承上一次的退避窗口 */
       try { warmFailedAt.delete(id); } catch { /* 同上 */ }
+      /** 068：监督记账同步清掉（否则 ids() 只增不减，重装还会继承旧计数与停用幂等标记） */
+      try { scriptSupervisor.reset(id); } catch { /* 旁路 */ }
     }
 
     return out.sort((a, b) => a.id.localeCompare(b.id));
@@ -14490,6 +14492,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             for (const id of ids) {
               const st = scriptSupervisor.stateOf(id);
               out[id] = { disabled: per[id]?.disabled === true, reason: String(per[id]?.disabledReason ?? ''),
+                disabledAt: Number(per[id]?.disabledAt ?? 0) || 0,
                 crashStreak: st.crashStreak, hangStreak: st.hangStreak, nextWarmAt: st.nextWarmAt };
             }
             return out;

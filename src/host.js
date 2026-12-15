@@ -9220,6 +9220,11 @@ export function apply(ctx) {
                     warmFailedAt.delete(id);
                 }
                 catch { /* 同上 */ }
+                /** 068：监督记账同步清掉（否则 ids() 只增不减，重装还会继承旧计数与停用幂等标记） */
+                try {
+                    scriptSupervisor.reset(id);
+                }
+                catch { /* 旁路 */ }
             }
             return out.sort((a, b) => a.id.localeCompare(b.id));
         }
@@ -14803,6 +14808,7 @@ export function apply(ctx) {
                             for (const id of ids) {
                                 const st = scriptSupervisor.stateOf(id);
                                 out[id] = { disabled: per[id]?.disabled === true, reason: String(per[id]?.disabledReason ?? ''),
+                                    disabledAt: Number(per[id]?.disabledAt ?? 0) || 0,
                                     crashStreak: st.crashStreak, hangStreak: st.hangStreak, nextWarmAt: st.nextWarmAt };
                             }
                             return out;
