@@ -16,7 +16,7 @@
 import { basename, dirname, join, resolve, extname, relative, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { mkdirSync, statSync, writeFileSync, existsSync, renameSync, createReadStream, createWriteStream, readFileSync, rmSync, realpathSync } from 'node:fs';
-import { loadConfig, saveConfig, patchConfig, publicConfig, dataDir, readRawConfig, configRevision, collectSecrets, restoreMaskedSecrets, invalidatedSecrets, DEFAULTS, longTaskSettings, formatSpan } from './config.js';
+import { loadConfig, saveConfig, patchConfig, publicConfig, dataDir, setActiveBotId, sharedDir, readRawConfig, configRevision, collectSecrets, restoreMaskedSecrets, invalidatedSecrets, DEFAULTS, longTaskSettings, formatSpan } from './config.js';
 import { callStatus } from './provider-health.js';
 import { redactText, redactValue, addSecretProvider } from './redact.js';
 import { configBundleNote } from './support-config.js';
@@ -596,6 +596,8 @@ export function apply(ctx) {
    * 不改变 DSH 对激活失败的处理。
    */
   try {
+  /** 058：进程级身份——只认 env，不猜（DSH 无实例标识）。未设 = 空 = 老行为 */
+  setActiveBotId(process.env.DSH_ROOST_BOT ?? '');
   /**
    * 最近的动静，面板「日志」页读它。
    *
@@ -1191,7 +1193,7 @@ export function apply(ctx) {
   ctx.effect(() => addSecretProvider(() => collectSecrets(cfg)));
   const tts = createTts({
     cfgOf: () => cfg,
-    dataDir,
+    dataDir: sharedDir,
     log: (m) => log.warn(m),
   });
   /** 试听任务：内存态，重启即丢；结果 TTL 后自清，不写配置、不占 quota */
@@ -1203,7 +1205,7 @@ export function apply(ctx) {
    * 混在一起会让「合成路径」里挂着一堆下载状态。
    */
   const ttsInstaller = createTtsInstaller({
-    dataDir,
+    dataDir: sharedDir,
     log: (m) => log.info(m),
     /**
      * 直链下载走哪个 npm 源。配置里 `update.registry` 空着就交给
@@ -1223,7 +1225,7 @@ export function apply(ctx) {
    * 同样落到数据目录 `onnx-runtime/`，插件更新不会覆盖。
    */
   const onnxInstaller = createOnnxInstaller({
-    dataDir,
+    dataDir: sharedDir,
     log: (m) => log.info(m),
     registry: () => cfg.update?.registry || '',
   });
@@ -1235,7 +1237,7 @@ export function apply(ctx) {
    * 两套源、两个按钮、两个状态机——混在一起一个失败就拖另一个。
    */
   const onnxModelInstaller = createModelInstaller({
-    dataDir,
+    dataDir: sharedDir,
     log: (m) => log.info(m),
   });
 
@@ -1244,14 +1246,14 @@ export function apply(ctx) {
    * 各自状态机。运行时复用 onnx-runtime，只多下 160MB 模型 + 34MB tokenizer。
    */
   const rerankModelInstaller = createModelInstaller({
-    dataDir,
+    dataDir: sharedDir,
     log: (m) => log.info(m),
     modelId: RERANK_MODEL_ID,
     dirName: 'hs-rerank-1',
     files: RERANK_FILES,
     label: '本地 rerank 模型（hs-rerank-1）',
   });
-  const localReranker = createLocalReranker({ dataDir, log: (m) => log.warn(m) });
+  const localReranker = createLocalReranker({ dataDir: sharedDir, log: (m) => log.warn(m) });
 
   /**
    * GPT-SoVITS 的一键启动。
@@ -1409,7 +1411,7 @@ export function apply(ctx) {
    */
   const capStore = createCapabilityStore({ dir: dataDir(), log });
   /** 影子权限组：只在能力页未启用时存声明，启用时由下面的 handler 合进 seed。 */
-  const extGroups = createExtGroups({ dir: dataDir(), log });
+  const extGroups = createExtGroups({ dir: sharedDir(), log });
 
   /**
    * 次数配额。跟着数据目录走，和 `capabilities.json` 平级。
@@ -2790,7 +2792,7 @@ export function apply(ctx) {
    */
   const extClientStore = createClientStore({ dir: dataDir(), log });
   const extSecrets = createExtSecrets({ dir: dataDir(), log });
-  const extRegistry = createExtRegistry({ dir: dataDir(), log, secrets: extSecrets, clientStore: extClientStore });
+  const extRegistry = createExtRegistry({ dir: sharedDir(), stateDir: dataDir(), log, secrets: extSecrets, clientStore: extClientStore });
   /**
    * 四形态统一注册表（2026-11-14）：把内建能力与已装扩展聚合成一份视图。
    *
@@ -3123,7 +3125,7 @@ export function apply(ctx) {
     scriptCfg: () => cfg.scripts,
   });
   const extPanel = createExtPanel({
-    dir: dataDir(), registry: extRegistry, clientStore: extClientStore,
+    dir: dataDir(), extRoot: sharedDir(), registry: extRegistry, clientStore: extClientStore,
     capStore, secrets: extSecrets, rejections: extRejections, quota,
     cfg: () => cfg, log,
     /** 闭包在 /quick 调用时才求值：speaker / lastBucket 声明在下面，运行期已就绪。 */
@@ -4694,7 +4696,7 @@ export function apply(ctx) {
    * 装好但没开时 local.enabled() 仍可能为 true，所以这里用配置做总闸。
    */
   const localEmbedder = createLocalEmbedder({
-    dataDir,
+    dataDir: sharedDir,
     log: (m) => log.warn(m),
   });
 
@@ -14567,12 +14569,12 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                  * 装了什么」，动手还是回语音页。
                  */
                 runtimes: sharedDeps.runtimeScan([
-                  { id: 'tts', label: '语音引擎（原生，本地）', dir: join(dataDir(), 'tts-runtime') },
-                  { id: 'tts-edge', label: '语音（微软在线）', dir: join(dataDir(), 'tts-edge') },
+                  { id: 'tts', label: '语音引擎（原生，本地）', dir: join(sharedDir(), 'tts-runtime') },
+                  { id: 'tts-edge', label: '语音（微软在线）', dir: join(sharedDir(), 'tts-edge') },
                   /** 本地 ONNX 运行时（记忆增强前置），装/卸走 onnx.* 独立 op */
-                  { id: 'onnx', label: 'ONNX 运行时（本地记忆增强）', dir: join(dataDir(), 'onnx-runtime') },
+                  { id: 'onnx', label: 'ONNX 运行时（本地记忆增强）', dir: join(sharedDir(), 'onnx-runtime') },
                   /** embedding 模型权重，从 HuggingFace 下，装/卸走 onnx.model-* op */
-                  { id: 'onnx-model', label: '本地 embedding 模型（e5-small）', dir: join(dataDir(), 'onnx-models') },
+                  { id: 'onnx-model', label: '本地 embedding 模型（e5-small）', dir: join(sharedDir(), 'onnx-models') },
                 ]),
               });
             }
@@ -19126,7 +19128,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
          * 被下一次导出打进去**（进程半路被杀时残留的 zip 不该进包，几百 MB 的包
          * 套包会把用户的备份撑爆）。同一块盘也省得跨卷问题。
          */
-        const tmpDir = join(dataDir(), 'tmp');
+        const tmpDir = join(sharedDir(), 'tmp');
         const tmp = join(tmpDir, `.import-${Date.now()}.zip`);
         try {
           mkdirSync(tmpDir, { recursive: true });

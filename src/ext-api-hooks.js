@@ -24,6 +24,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, openSync, readSync, closeSync, } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shouldFire } from './speakup.js';
+import { currentBotId, sharedDir } from './config.js';
 import { chatOf, isPrivateKind, normalizeKind } from './inbound.js';
 import { historyRowOf } from './ledger-read.js';
 import { EXT_ID_RE } from './ext-registry.js';
@@ -171,14 +172,20 @@ lastChatOf = () => '', log = () => { }, } = {}) {
      *
      * @returns {{ok:true, file:string, bytes:number}|{ok:false, reason:string}}
      */
+    /**
+     * 058：共享根（extensions / deps）。设了 bot 身份后 dataDirOf() 是每鸟目录，
+     * 共享资产必须回 sharedDir()；未设身份时 dataDirOf() 就是根（单测只注入
+     * dataDirOf 的夹具也沿用它，保持既有隔离）。
+     */
+    const sharedRoot = () => {
+        const injected = String(dataDirOf() || '').trim();
+        return injected && !currentBotId() && !process.env.DSH_ROOST_BOT ? injected : sharedDir();
+    };
     const checkExtFile = (extId, input) => {
         const raw = String(input ?? '').trim();
         if (!raw)
             return { ok: false, reason: '文件路径是空的' };
-        const base = String(dataDirOf() || '').trim();
-        if (!base)
-            return { ok: false, reason: '宿主数据目录不可用', internal: true };
-        const rootRaw = join(base, 'extensions', extId);
+        const rootRaw = join(sharedRoot(), 'extensions', extId);
         if (!existsSync(rootRaw))
             return { ok: false, reason: `扩展 ${extId} 的目录不存在` };
         let root;
@@ -1114,7 +1121,7 @@ lastChatOf = () => '', log = () => { }, } = {}) {
                     id: extId,
                     dir: r.dir,
                     /** 共享依赖目录：原生二进制（vec0.dll 之类）从这里 loadExtension */
-                    depsDir: join(String(dataDirOf() || '').trim(), 'deps'),
+                    depsDir: join(sharedRoot(), 'deps'),
                     note: '这是你自己那一格：市场更新扩展不会动它，备份会带上它',
                 },
             };
