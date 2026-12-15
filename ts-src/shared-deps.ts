@@ -6,7 +6,7 @@
  * 以后的语音转码、图片处理用。让每个扩展各装一份 62 MB，是纯粹的浪费，
  * 而且用户点三次「一键安装」就得等三遍。
  *
- * 所以装在这里：`<dataDir>/deps/`，跟着宿主数据目录走——
+ * 所以装在这里：`<sharedDir>/deps/`，跟着宿主共享数据根走——
  *
  *   · 升级扩展不丢（扩展目录会被覆盖，宿主数据目录不会）；
  *   · 卸载扩展不删（别的扩展还要用）；
@@ -28,7 +28,7 @@ import { join, delimiter, dirname } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
-import { dataDir } from './config.js';
+import { sharedDir } from './config.js';
 import { registryArgs } from './npm-registry.js';
 import { installFromMirror } from './mirror-deps.js';
 
@@ -88,7 +88,7 @@ const FFMPEG = '@ffmpeg-installer/ffmpeg';
 
 /** 装在哪：跟着宿主数据目录，升级/卸载扩展都不动它 */
 export function depsDir() {
-  return join(dataDir(), 'deps');
+  return join(sharedDir(), 'deps');
 }
 
 /**
@@ -267,8 +267,8 @@ export async function load(name, { fresh = false }: any = {}) {
 /**
  * 扫「别的运行时目录」——**只读，不装不卸**。
  *
- * 宿主有些依赖不走白名单：语音引擎装在自己的 `dataDir/tts-runtime`、
- * 微软那套在线 TTS 装在自己的 `dataDir/tts-edge`，各有各的安装器与进度条
+ * 宿主有些依赖不走白名单：语音引擎装在自己的 `sharedDir/tts-runtime`、
+ * 微软那套在线 TTS 装在自己的 `sharedDir/tts-edge`，各有各的安装器与进度条
  * （`tts-install.js`）。把它们硬塞进这里的安装流程，等于两套 npm 逻辑
  * 互相踩，还会让「谁在装」有两个真相。
  *

@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
 
-import { dataDir } from './config.js';
+import { dataDir, sharedDir } from './config.js';
 import { normalizeUiSpec } from './ext-ui.js';
 import { normalizeConfigSpec } from './ext-config.js';
 /**
@@ -117,7 +117,7 @@ export function sensitiveScopesOf(manifest) {
 /** 官方 `dsh-credentials/lib/index.js:13` 的 REF_PATTERN，短横线必须规范化。 */
 const REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-export function extensionsDir(dir = dataDir()) {
+export function extensionsDir(dir = sharedDir()) {
   return join(dir, 'extensions');
 }
 
@@ -303,7 +303,9 @@ function pruneLeftoverDir(p) {
 }
 
 export function createExtRegistry({
-  dir = dataDir(), log = () => {}, secrets = null, clientStore = null,
+  dir = sharedDir(), log = () => {}, secrets = null, clientStore = null,
+  /** 058：每鸟数据根（secrets 清理走它；默认 = dir，保持老测试/老调用兼容） */
+  stateDir = dir,
   /** 只给 remove() 测试注入：模拟 Windows 上「内容删光但目录删不掉」的 IO 现场 */
   rmrfSync = rmrf,
 }: any = {}) {
@@ -703,7 +705,7 @@ export function createExtRegistry({
      * `rmrf(dest)` 删不到它。不清就等于「卸载了扩展，密钥还躺在盘上」。
      * 非敏感值在扩展目录里，随目录一起删。
      */
-    try { fs.rmSync(join(secretsDir(dir), `${id}.config.json`), { force: true }); }
+    try { fs.rmSync(join(secretsDir(stateDir), `${id}.config.json`), { force: true }); }
     catch (e) { log.warn?.(`扩展 ${id} 的配置密钥清理失败：${e?.message ?? e}`); }
     // 删 api.clients 记录 + secrets 文件 = 吊销。删记录失败必须报出来，
     // 否则「扩展已卸载、旧令牌却还能 verify」是静默的权限残留。

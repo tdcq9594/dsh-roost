@@ -168,11 +168,11 @@ export function createRejectionLog({ dir = dataDir(), now = () => Date.now(), ma
  * @param {object} [o.quota]        createQuota() 的实例（次数规则摘要）
  * @param {object} [o.extAcl]       覆盖默认 ACL（测试夹具用）
  */
-export function createExtPanel({ dir = dataDir(), registry, clientStore, capStore = null, secrets = null, rejections = null, cfg = {}, quota = null, extAcl = DEFAULT_EXT_ACL, fallbackProbe = null, now = () => Date.now(), log = () => { }, config = null, } = {}) {
+export function createExtPanel({ dir = dataDir(), extRoot = dir, registry, clientStore, capStore = null, secrets = null, rejections = null, cfg = {}, quota = null, extAcl = DEFAULT_EXT_ACL, fallbackProbe = null, now = () => Date.now(), log = () => { }, config = null, } = {}) {
     if (!registry || !clientStore)
         throw new Error('createExtPanel 需要 registry 与 clientStore');
     /** 配置读写落在 ext-config；没注入就自己建（同一个 dir，测试可传临时实例）。 */
-    const extCfg = config ?? createExtConfig({ dir, log });
+    const extCfg = config ?? createExtConfig({ dir, extRoot, log });
     const manifestPath = (id) => join(registry.pathOf(id), MANIFEST_FILE);
     const sourcePath = (id) => join(registry.pathOf(id), SOURCE_FILE);
     /** cfg 可传快照，也可传 getter（host.js 的 `let cfg` 会在 /config 保存时重读）。 */

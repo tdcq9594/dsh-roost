@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import { join } from 'node:path';
 
-import { dataDir } from './config.js';
+import { dataDir, sharedDir } from './config.js';
 import { writeFileAtomic } from './atomic.js';
 import { extensionsDir } from './ext-registry.js';
 
@@ -49,7 +49,7 @@ function exists(p) {
 const groupKey = (id) => `ext_${id}`;
 const groupRef = (id) => `group:ext_${id}`;
 
-export function createExtGroups({ dir = dataDir(), log = () => {} }: any = {}) {
+export function createExtGroups({ dir = sharedDir(), log = () => {} }: any = {}) {
   const root = extensionsDir(dir);
   const file = join(root, GROUPS_FILE);
   const lockFile = join(dir, LOCK_FILE);

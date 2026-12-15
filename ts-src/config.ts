@@ -25,11 +25,55 @@ import { isOff, isOn, isExplicitOn } from './toggle.js';
 import { levelsOf, validateLevels } from './affinity.js';
 
 
-/** 数据目录：默认 ~/.dsh/dsh-roost，可用 DSH_ROOST_DATA 覆盖 */
-export function dataDir() {
-  const d = process.env.DSH_ROOST_DATA || join(homedir(), '.dsh', 'dsh-roost');
+/** 数据根：默认 ~/.dsh/dsh-roost，可用 DSH_ROOST_DATA 覆盖（根目录本身，不受 botId 影响） */
+function dataRoot(): string {
+  return process.env.DSH_ROOST_DATA || join(homedir(), '.dsh', 'dsh-roost');
+}
+
+/**
+ * 058：botId 合法字符集。首字符必须字母数字，后面可带 `.` `_` `-`，最长 64。
+ * 不合规**直接抛错**（拒启动），不转义、不静默改路径——两个 id 撞同一目录 = 串数据。
+ */
+const BOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function safeSeg(v: any): string {
+  const s = String(v ?? '').trim();
+  if (!s) return '';
+  if (!BOT_ID_RE.test(s)) {
+    throw new Error(`botId 不合法：「${s}」——只能 [A-Za-z0-9._-]、首字符字母数字、最长 64`);
+  }
+  return s;
+}
+
+let activeBotId = '';
+
+/** 058：进程级「当前这只鸟」。未设 = 空 = 老行为（一切在根目录） */
+export function setActiveBotId(id: any) {
+  activeBotId = safeSeg(id);
+}
+
+/** 058：只读当前生效的 botId（面板/诊断用；未设返回空串） */
+export function currentBotId(): string {
+  return activeBotId;
+}
+
+/**
+ * 058：数据目录。传了 botId 或设过 DSH_ROOST_BOT → `<root>/bots/<id>`；
+ * 都没设 → `<root>`（逐字等于改前行为，206 处既有调用零改动）。
+ */
+export function dataDir(botId?: string) {
+  const root = dataRoot();
+  const id = botId === undefined ? activeBotId : safeSeg(botId);
+  const d = id ? join(root, 'bots', id) : root;
   if (!existsSync(d)) mkdirSync(d, { recursive: true });
   return d;
+}
+
+/** 058：共享资产目录（onnx / tts / deps / tmp / extensions 安装目录）——永远在根目录，不受 botId 影响 */
+export function sharedDir() {
+  const root = dataRoot();
+  if (!existsSync(root)) mkdirSync(root, { recursive: true });
+  return root;
 }
 
 const FILE = () => join(dataDir(), 'config.json');
