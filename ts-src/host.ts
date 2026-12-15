@@ -32,6 +32,7 @@ import { createTurnRunner } from './turn.js';
 import { createTurnQueue } from './turnqueue.js';
 import { createInboundShell } from './inbound-shell.js';
 import { createInboundServer, postReply } from './server.js';
+import { readJsonBody } from './http-body.js';
 import { renderInbound, chatOf, speakerTag, normalizeKind, sceneOfKind, isPrivateKind, isChannelChat, isChannelEvent, stripSystemCards } from './inbound.js';
 import { createAsrRecent } from './asr-recent.js';
 import { createAvatarCache } from './avatar-cache.js';
@@ -13008,17 +13009,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       } catch {}
     };
 
-    const readBody = async (req) => {
-      let s = '';
-      try {
-        for await (const c of req) s += c;
-      } catch {}
-      try {
-        return JSON.parse(s || '{}');
-      } catch {
-        return {};
-      }
-    };
+    /** 059：读流走 Buffer 拼接（`http-body.ts`），中文跨 chunk 不再乱码 */
+    const readBody = async (req) => readJsonBody(req);
 
     /**
      * 统一的请求体解析：**先看宿主有没有替我们读完**（`req.body`），
