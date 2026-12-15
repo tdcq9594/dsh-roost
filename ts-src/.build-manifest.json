@@ -229,6 +229,7 @@
     "sticker-sync.ts": "4966c7d2238a0c9849625224047509dbde4f24c6c9e7dafe5013299efd5098d9",
     "sticker-tools.ts": "d502345fb3f4563c3f89ec9b447f7daf01e8850db9e3c88bae167d579afbb476",
     "stickers.ts": "d413c3b40128a42ef694566d8f6fcdc5d7f8e74b1f59a7c26aa886fb60d06594",
+    "subscriptions.ts": "85e53a017c81c5f9ef6401a16843c9aabcae70c84c2867534b6214663d63e4e1",
     "support-config.ts": "abfe90b2d61343f1082dbc00079a555a0fc88b0a7daa057b6c7208397cd6a056",
     "support-reset.ts": "6171e3d540e06d4d23b753f3313fe7a7aa9b749cfd322a455c364b749e6adf7e",
     "support.ts": "d344f9c11d61989d094b8db3a6d138f25873ad2cae0b0c5e9485f9c8f53f99eb",
