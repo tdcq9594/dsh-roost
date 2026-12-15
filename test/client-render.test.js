@@ -122,7 +122,7 @@ globalThis.localStorage = {
 }
 
 /* 与 client.js 的 TABS 同序：频道 7 页收成 4 页 + 新增「资料」「自身设置」「设置总览」「聊天」等页签 */
-const TABS = ['overview', 'summary', 'personalize', 'her', 'talk', 'profile', 'mood', 'awake', 'memory', 'people', 'caps', 'express', 'stickers', 'memes', 'ch-post', 'model', 'ext', 'ext-market', 'ext-api', 'groupchat', 'groupadmin', 'ch-home', 'ch-policy', 'ch-api', 'ch-diag', 'connect', 'bot-self', 'chats', 'account', 'sim', 'logs', 'update', 'config', 'backup', 'security', 'review', 'db', 'about']
+const TABS = ['overview', 'summary', 'personalize', 'her', 'talk', 'profile', 'mood', 'awake', 'memory', 'people', 'caps', 'express', 'stickers', 'memes', 'ch-post', 'model', 'ext', 'ext-market', 'ext-api', 'groupchat', 'groupadmin', 'ch-home', 'ch-policy', 'ch-api', 'ch-diag', 'connect', 'bot-self', 'chats', 'account', 'sim', 'logs', 'update', 'config', 'backup', 'security', 'review', 'subscriptions', 'db', 'about']
 /* 隐藏页：老 localStorage 存着时仍要能正常渲染（chats / account 已提升为正式页） */
 const HIDDEN_TABS = ['context', 'setup']
 
@@ -152,7 +152,7 @@ const NAV = {
   channel: { label: '群与频道', tabs: ['groupchat', 'groupadmin', 'ch-home', 'ch-policy', 'ch-api', 'ch-diag'] },
   power: { label: '能力', tabs: ['caps', 'model'] },
   mods: { label: '扩展', tabs: ['ext', 'ext-market', 'ext-api'] },
-  system: { label: '系统', tabs: ['connect', 'bot-self', 'chats', 'account', 'sim', 'logs', 'update', 'config', 'backup', 'security', 'review', 'db', 'about'] },
+  system: { label: '系统', tabs: ['connect', 'bot-self', 'chats', 'account', 'sim', 'logs', 'update', 'config', 'backup', 'security', 'review', 'subscriptions', 'db', 'about'] },
 }
 const TAB_LABEL = {
   overview: '概览', summary: '设置总览', personalize: '个性化', her: '人格', talk: '聊天', mood: '心情', awake: '主动搭话', memory: '记忆', people: '人物',
@@ -162,7 +162,7 @@ const TAB_LABEL = {
   'ch-home': '频道总览', 'ch-policy': '频道策略', 'ch-api': '频道接口', 'ch-diag': '频道排障',
   'bot-self': '自身设置',
   chats: '会话', account: '账号迁移', sim: '模拟测试', logs: '排障', update: '更新', config: '设置', backup: '备份', about: '关于',
-  connect: '接入', security: '安全防护', review: '审核', db: '数据',
+  connect: '接入', security: '安全防护', review: '审核', subscriptions: '订阅', db: '数据',
 }
 const HIDDEN_LABEL = { context: '上下文', setup: '接入' }
 
