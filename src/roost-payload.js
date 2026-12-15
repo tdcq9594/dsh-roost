@@ -24,6 +24,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { textOf } from './roost-merge.js';
 import { clipQuote, describeQuoteAttachments } from './inbound.js';
+import { prepareInboundImage as defaultPrepareInboundImage } from './image-compress.js';
 /** 最多看几张。一张图几百到几千 token，不设上限能把上下文撑爆 */
 /** 没传配置时的兜底；真实上限由 `roostHost.maxImages` 热读 */
 const DEFAULT_MAX_IMAGES = 4;
@@ -330,8 +331,16 @@ onImageSaved = null,
  */
 shrinkImage = null, 
 /**
+ * 入站图片统一预处理入口（GIF 抽帧 / 长图分段 / 超限压缩）。
+ *
+ * 默认用 `image-compress.js` 的 `prepareInboundImage`；旧注入点 `shrinkImage`
+ * 仍当作内部「超限压缩器」委托传下去（宿主靠它守 `compressImages` 开关，
+ * 既有测试也直接注入它）。测试可整体注入本函数替换预处理行为。
+ */
+prepareInboundImage = null, 
+/**
  * 单张图片的大小上限（**MB**，配置热读）。默认 5MB，面板可改。
- * 超过就先用 `shrinkImage` 压一轮，压不下来才如实告诉模型「图太大」。
+ * 超过就先用预处理压一轮，压不下来才如实告诉模型「图太大」。
  */
 maxImageMB = MAX_BYTES / 1024 / 1024, } = {}) {
     /** 通道到底走不走 Markdown：@ 标签、图文同条、按钮都跟着它变 */
@@ -473,11 +482,26 @@ maxImageMB = MAX_BYTES / 1024 / 1024, } = {}) {
         const cap = wantMaxBytes();
         const capKB = Math.round(cap / 1024);
         let failed = 0;
+        const runPrepare = async (args) => {
+            if (typeof prepareInboundImage === 'function')
+                return await prepareInboundImage(args);
+            /**
+             * 默认走统一入口；宿主经 `shrinkImage` 注入的旧压缩器继续当内部压缩委托
+             * （`compressImages` 开关写在宿主那个包装里，不能绕过）。
+             */
+            return await defaultPrepareInboundImage({
+                ...args,
+                ...(typeof shrinkImage === 'function' ? { shrink: shrinkImage } : {}),
+            });
+        };
         for (let i = 0; i < cands.length; i++) {
             const cand = cands[i];
             const url = cand.url;
             let saved = false;
-            for (let attempt = 1; attempt <= IMAGE_TRIES && !saved; attempt += 1) {
+            let buf = null;
+            let declared = '';
+            let downloaded = false;
+            for (let attempt = 1; attempt <= IMAGE_TRIES && !downloaded; attempt += 1) {
                 const again = () => attempt < IMAGE_TRIES;
                 const wait = () => {
                     const ms = typeof retryDelayMs === 'function'
@@ -498,110 +522,9 @@ maxImageMB = MAX_BYTES / 1024 / 1024, } = {}) {
                         await wait();
                         continue;
                     }
-                    let buf = Buffer.from(await res.arrayBuffer());
-                    let shrunkMime = '';
-                    if (buf.length > cap) {
-                        const sizeKB = Math.round(buf.length / 1024);
-                        let shrunk = null;
-                        if (typeof shrinkImage === 'function') {
-                            try {
-                                /**
-                                 * 用**嗅探出来的**类型判断 gif，别用声明的 content-type：
-                                 * QQ 网关会把所有图统一标成 image/png（见下方 BMP 那段的老坑），
-                                 * 拿声明判断等于永远认不出动图，压成静态 jpeg 就把动画丢了。
-                                 */
-                                shrunk = await shrinkImage({
-                                    buf,
-                                    mime: sniffImageType(buf) || res.headers.get('content-type') || '',
-                                    maxBytes: cap,
-                                });
-                            }
-                            catch (e) {
-                                log(`图片压缩失败（${e?.message ?? e}），按超限处理`);
-                            }
-                        }
-                        if (shrunk?.buf?.length) {
-                            log(`图片太大（${sizeKB}KB），已压到 ${Math.round(shrunk.buf.length / 1024)}KB`);
-                            buf = shrunk.buf;
-                            shrunkMime = shrunk.mediaType || 'image/jpeg';
-                        }
-                        else {
-                            /** 确定性失败：不重试，但要留一条带原因的占位给面板说明，模型才知道是「太大」不是「没发」 */
-                            log(`图片太大（${sizeKB}KB，上限 ${capKB}KB），跳过${typeof shrinkImage === 'function' ? '（压缩没成功）' : '（没装图片压缩能力）'}`);
-                            out.push({ index: cand.index, from: cand.from, url, failed: true, reason: 'too-large', sizeKB, limitKB: capKB });
-                            break;
-                        }
-                    }
-                    /**
-                     * 文件名只用「消息 id + 序号」。不拿 URL 里的东西拼——那串是外部输入，
-                     * 带 `../` 或盘符就能写到目录外面去。
-                     */
-                    const safeId = String(evt?.msgId || evt?.eventId || 'img').replace(/[^A-Za-z0-9-]/g, '').slice(0, 40) || 'img';
-                    const declared = res.headers.get('content-type') || '';
-                    /**
-                     * BMP 单独走：认得出、按 `.bmp` 落盘，但**不喂给模型**。
-                     *
-                     * 模型侧只收 png/jpeg/gif/webp（同事的 `inspectImageFormat` 白名单、
-                     * 本文件 `OK_MIME` 都是这四种）。以前 bmp 的文件头认不出 → 退回 QQ
-                     * 网关统一标的 `image/png` → 按 `.png` 落盘、把 bmp 字节当 png 喂模型，
-                     * 结果是「图存错了 + 模型读图报错」。现在明确告诉模型这个格式看不了，
-                     * 让它请对方重发，落盘文件后缀也对得上。
-                     *
-                     * `data` 留空：下游 `turn.js` 的 `if (!img?.data) continue` 和
-                     * `ext-llm.js` 的 `data.length > 100` 过滤都会自然跳过，不会把
-                     * `image/bmp` 带进请求；`index` 照样占位，describeAttachments 的
-                     * 配对不会错位。
-                     */
-                    if (sniffImageType(buf) === 'image/bmp') {
-                        const name = `qq-${safeId}-${i + 1}.bmp`;
-                        let path = '';
-                        try {
-                            path = join(imgDir, name);
-                            writeFileSync(path, buf);
-                        }
-                        catch (e) {
-                            log(`BMP 落盘失败（${e?.message ?? e}），这一轮只给文字说明`);
-                            path = '';
-                        }
-                        out.push({ data: '', mediaType: 'image/bmp', name, path, index: cand.index, from: cand.from, url, unsupported: true });
-                        log('发来一张 BMP：模型看不了这个格式，已落盘并请对方转 PNG/JPG 重发');
-                        saved = true;
-                        break;
-                    }
-                    const mime = shrunkMime || guessMime(buf, declared);
-                    if (!mime) {
-                        log('不是认识的图片格式，跳过');
-                        break;
-                    }
-                    const name = `qq-${safeId}-${i + 1}${extOf(mime)}`;
-                    let path = '';
-                    try {
-                        path = join(imgDir, name);
-                        writeFileSync(path, buf);
-                    }
-                    catch (e) {
-                        log(`图片落盘失败（${e?.message ?? e}），这一轮只走内存`);
-                        path = '';
-                    }
-                    out.push({ data: buf.toString('base64'), mediaType: mime, name, path, index: cand.index, from: cand.from, url });
-                    /**
-                     * 落盘成功 → 告诉宿主「有这么一张图」。
-                     *
-                     * 放在 `out.push` 之后：先保证这一轮模型能正常看到图，再看要不要偷。
-                     * `path` 为空（落盘失败）就不叫了——那种图没有文件可复制。
-                     */
-                    if (path && typeof onImageSaved === 'function') {
-                        try {
-                            const maybe = onImageSaved({ path, name, mime, evt, kind: String(evt?.chat?.kind || '') });
-                            if (maybe && typeof maybe.then === 'function') {
-                                maybe.catch((e) => log(`收图回调失败（不影响这一轮）：${e?.message ?? e}`));
-                            }
-                        }
-                        catch (e) {
-                            log(`收图回调抛错（不影响这一轮）：${e?.message ?? e}`);
-                        }
-                    }
-                    saved = true;
+                    buf = Buffer.from(await res.arrayBuffer());
+                    declared = res.headers.get('content-type') || '';
+                    downloaded = true;
                 }
                 catch (e) {
                     /** fetch 抛错 / arrayBuffer 中途断流，都算可恢复的网络问题 */
@@ -611,13 +534,142 @@ maxImageMB = MAX_BYTES / 1024 / 1024, } = {}) {
                     await wait();
                 }
             }
+            if (!downloaded || !buf) {
+                failed += 1;
+                continue;
+            }
+            /**
+             * 单张图的预处理（统一入口 / 嗅探 / 落盘 / 回调）单独包一层：
+             * 任一步抛异常只把这一张记成失败，继续下一张，不中断整轮取图。
+             * 下载失败仍在上面的重试环里（网络可恢复），别混在一起重试。
+             */
+            try {
+                /**
+                 * 文件名只用「消息 id + 序号」。不拿 URL 里的东西拼——那串是外部输入，
+                 * 带 `../` 或盘符就能写到目录外面去。
+                 */
+                const safeId = String(evt?.msgId || evt?.eventId || 'img').replace(/[^A-Za-z0-9-]/g, '').slice(0, 40) || 'img';
+                const sniffed = sniffImageType(buf);
+                const isGif = sniffed === 'image/gif';
+                let pieces = null;
+                let prepShrunk = false;
+                if (buf.length > cap || isGif) {
+                    const r = await runPrepare({
+                        buf,
+                        /** 用嗅探出来的类型判断 gif，别信网关统一标的 image/png */
+                        mime: sniffed || declared || '',
+                        maxBytes: cap,
+                    });
+                    if (!r || r.ok === false) {
+                        const sizeKB = Math.round(buf.length / 1024);
+                        log(`图片太大（${sizeKB}KB，上限 ${capKB}KB），跳过（预处理没成功）`);
+                        /** 确定性失败：不重试，留带原因的占位给面板说明 */
+                        out.push({ index: cand.index, from: cand.from, url, failed: true, reason: 'too-large', sizeKB, limitKB: capKB });
+                    }
+                    else if (!Array.isArray(r.parts) || !r.parts.length) {
+                        log('图片预处理没有产出可用分段，跳过这一张');
+                        out.push({ index: cand.index, from: cand.from, url, failed: true, reason: 'error' });
+                    }
+                    else {
+                        pieces = r.parts;
+                        prepShrunk = Boolean(r.shrunk);
+                    }
+                }
+                else {
+                    /** 普通图未超限且不是 GIF：零开销直通，不碰 ffmpeg */
+                    pieces = [{ buf, mediaType: '', kind: 'whole' }];
+                }
+                if (pieces) {
+                    const multi = pieces.length > 1;
+                    const totalOut = pieces.reduce((n, p) => n + (p?.buf?.length || 0), 0);
+                    if (!multi && prepShrunk) {
+                        log(`图片太大（${Math.round(buf.length / 1024)}KB），已压到 ${Math.round(totalOut / 1024)}KB`);
+                    }
+                    else if (multi && pieces[0]?.kind === 'long-part') {
+                        log(`长图已分段为 ${pieces.length} 段（原 ${Math.round(buf.length / 1024)}KB）`);
+                    }
+                    else if (multi && pieces[0]?.kind === 'gif-frames') {
+                        log(`GIF 已抽帧（${pieces.length} 张，原 ${Math.round(buf.length / 1024)}KB）`);
+                    }
+                    let allOk = true;
+                    for (let p = 0; p < pieces.length; p++) {
+                        const piece = pieces[p];
+                        const pbuf = piece?.buf;
+                        if (!Buffer.isBuffer(pbuf) || !pbuf.length) {
+                            allOk = false;
+                            break;
+                        }
+                        /**
+                         * BMP 单独走：认得出、按 `.bmp` 落盘，但**不喂给模型**（见文件头长注释）。
+                         * 预处理产出的分段不会是 BMP；只有原样直通的单张原图可能走到这。
+                         */
+                        if (!multi && sniffImageType(pbuf) === 'image/bmp') {
+                            const name = `qq-${safeId}-${i + 1}.bmp`;
+                            let path = '';
+                            try {
+                                path = join(imgDir, name);
+                                writeFileSync(path, pbuf);
+                            }
+                            catch (e) {
+                                log(`BMP 落盘失败（${e?.message ?? e}），这一轮只给文字说明`);
+                                path = '';
+                            }
+                            out.push({ data: '', mediaType: 'image/bmp', name, path, index: cand.index, from: cand.from, url, unsupported: true });
+                            log('发来一张 BMP：模型看不了这个格式，已落盘并请对方转 PNG/JPG 重发');
+                            saved = true;
+                            continue;
+                        }
+                        const mime = String(piece?.mediaType || '') || guessMime(pbuf, declared);
+                        if (!mime) {
+                            log('不是认识的图片格式，跳过');
+                            allOk = false;
+                            break;
+                        }
+                        const suffix = multi ? `-p${p + 1}` : '';
+                        const name = `qq-${safeId}-${i + 1}${suffix}${extOf(mime)}`;
+                        let path = '';
+                        try {
+                            path = join(imgDir, name);
+                            writeFileSync(path, pbuf);
+                        }
+                        catch (e) {
+                            log(`图片落盘失败（${e?.message ?? e}），这一轮只走内存`);
+                            path = '';
+                        }
+                        out.push({ data: pbuf.toString('base64'), mediaType: mime, name, path, index: cand.index, from: cand.from, url });
+                        /**
+                         * 落盘成功 → 告诉宿主「有这么一张图」（多段时每段各回调一次）。
+                         * 放在 `out.push` 之后：先保证这一轮模型能正常看到图，再看要不要偷。
+                         */
+                        if (path && typeof onImageSaved === 'function') {
+                            try {
+                                const maybe = onImageSaved({ path, name, mime, evt, kind: String(evt?.chat?.kind || '') });
+                                if (maybe && typeof maybe.then === 'function') {
+                                    maybe.catch((e) => log(`收图回调失败（不影响这一轮）：${e?.message ?? e}`));
+                                }
+                            }
+                            catch (e) {
+                                log(`收图回调抛错（不影响这一轮）：${e?.message ?? e}`);
+                            }
+                        }
+                    }
+                    if (allOk)
+                        saved = true;
+                }
+            }
+            catch (e) {
+                log(`图片预处理出错（${e?.message ?? e}），跳过这一张`);
+                out.push({ index: cand.index, from: cand.from, url, failed: true, reason: 'error' });
+            }
             if (!saved)
                 failed += 1;
         }
         if (failed) {
             const tooLarge = out.filter((x) => x.failed && x.reason === 'too-large');
+            /** 预处理异常（单图隔离）同样不是「下载重试 3 次」，别混算 */
+            const errored = out.filter((x) => x.failed && x.reason === 'error');
             /** 超限是确定性失败、一次都没重试；别在日志里把它算进「已重试 3 次」 */
-            const retried = failed - tooLarge.length;
+            const retried = failed - tooLarge.length - errored.length;
             const reasons = tooLarge.map((x) => `第 ${x.index + 1} 张 ${x.sizeKB}KB 超限（上限 ${x.limitKB}KB）`);
             log(`这一轮 ${failed}/${cands.length} 张图没取到`
                 + (retried > 0 ? `（其中 ${retried} 张已重试 ${IMAGE_TRIES} 次）` : '')
@@ -646,9 +698,9 @@ maxImageMB = MAX_BYTES / 1024 / 1024, } = {}) {
         const images = await collectImages(evt);
         const id = String(evt?.eventId || evt?.msgId || '');
         /** 已成功下载的引用图 url：文案据此说「已附上」；BMP/超限/失败仍说看不到 */
-        const quotedUrls = (Array.isArray(images) ? images : [])
-            .filter((x) => x?.from === 'quote' && x?.data && !x?.failed && !x?.unsupported)
-            .map((x) => x.url);
+        const quotedUrls = [...new Set((Array.isArray(images) ? images : [])
+                .filter((x) => x?.from === 'quote' && x?.data && !x?.failed && !x?.unsupported)
+                .map((x) => x.url))];
         return {
             /**
              * 用 `eventId` 而不是随机 UUID：dsh-roost 会把它当 `source.msgId` 存进

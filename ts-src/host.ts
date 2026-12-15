@@ -110,6 +110,7 @@ import { createSubscriptionApiHooks } from './ext-subscriptions-hooks.js';
 import { createExtPatch } from './ext-patch.js';
 import { createExtMarket, marketGuardOpts } from './ext-market.js';
 import { pickModelFor, pickReasoningEffort, pickEffortFor } from './model-pick.js';
+import { createModelAvailability, ModelUnavailable } from './model-availability.js';
 import { createModelCatalog, pingModel } from './model-catalog.js';
 import { searchWithShortContext, recallRow } from './recall.js';
 import { projectRecallPreview } from './recall-preview.js';
@@ -1527,6 +1528,8 @@ export function apply(ctx) {
         kind: 'system', name: '发出去之前',
       };
       const { agent, sessionId: reviewSid } = await agentFor(chat);
+      /** U03：审核轮实际用的 provider，失败时归因给模型可用性 */
+      let reviewProvider = String(modelStateOf(chat.chatId, chat.kind).effective?.provider ?? '');
       /**
        * 063：审核模型。配了 `cfg.review.model` 就切到它；清空后把之前套过覆盖的
        * 会话按默认模型重新套一次（否则 modelApplied 会让它永远停在旧覆盖上）。
@@ -1540,6 +1543,7 @@ export function apply(ctx) {
           const provider = parsedModel.provider || String(cur?.provider ?? '').trim();
           if (provider && typeof agent?.model?.select === 'function') {
             await agent.model.select({ provider, model: parsedModel.model });
+            reviewProvider = provider;
             reviewModelApplied = wantModel;
           } else if (!provider) {
             log.warn(`review.model「${wantModel}」没写 provider 且取不到当前 provider，按默认模型审`);
@@ -1583,10 +1587,16 @@ export function apply(ctx) {
        * 干净的位置——再往前挪就把非模型耗时算进去了。
        */
       onStart?.();
-      return await turns.run(agent, String(prompt ?? ''), {
-        source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
-        timeoutMs,
-      });
+      try {
+        return await turns.run(agent, String(prompt ?? ''), {
+          source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
+          timeoutMs,
+        });
+      } catch (e: any) {
+        /** U03：模型真错归因（凭据失效会转成 ModelUnavailable 并记 5 分钟冷却） */
+        const mapped = modelAvailability.modelFailure(reviewProvider, e);
+        throw mapped instanceof ModelUnavailable ? mapped : e;
+      }
     } finally {
       /** 无论成败都要放门，否则后面每一轮都堵在这条链上 */
       release();
@@ -1634,6 +1644,15 @@ export function apply(ctx) {
    * 提前抓成常量会拿到 null，然后面板永远「宿主没暴露模型清单」。
    */
   const modelCatalog = createModelCatalog({
+    getLlm: () => ctx.get?.('llm'),
+    log: (m) => log.warn(m),
+  });
+
+  /**
+   * U03：模型可用性探测（catalog 30s 缓存 + 凭据失败 block 5 分钟）。
+   * 状态按本 host 闭包隔离、不落盘；`getLlm` 现取，与 modelCatalog 同一个坑。
+   */
+  const modelAvailability = createModelAvailability({
     getLlm: () => ctx.get?.('llm'),
     log: (m) => log.warn(m),
   });
@@ -2190,6 +2209,11 @@ export function apply(ctx) {
           return await withOwnerSpeaker(agent, () =>
             turns.run(agent, prompt, { source: { kind: 'roost-speakup' } }),
           );
+        } catch (e: any) {
+          const mapped = modelAvailability.modelFailure(
+            String(modelStateOf(chat.chatId, chat.kind).effective?.provider ?? ''), e,
+          );
+          throw mapped instanceof ModelUnavailable ? mapped : e;
         } finally {
           try {
             cut.off?.();
@@ -2393,6 +2417,11 @@ export function apply(ctx) {
           text: lb.text, quietMs: now - lb.at, owner: cfg.ownerName || '主人', recentLines,
         }), { source: { kind: 'roost-nudge' } }));
         return 'sent';
+      } catch (e: any) {
+        const mapped = modelAvailability.modelFailure(
+          String(modelStateOf(chat.chatId, chat.kind).effective?.provider ?? ''), e,
+        );
+        throw mapped instanceof ModelUnavailable ? mapped : e;
       } finally { try { cut.off?.(); } catch {} }
     })().then((state) => {
       if (state === 'sent') {
@@ -2632,7 +2661,13 @@ export function apply(ctx) {
               if (!sent?.ok) return { ok: false, why: sent?.message || '没发出去', code: sent?.code, unclear: true };
               return { ok: true, sent: true };
             } finally { try { cut.off?.(); } catch {} }
-          } catch (e) { return { ok: false, why: e?.message || String(e), unclear: armed }; }
+          } catch (e: any) {
+            const mapped = modelAvailability.modelFailure(
+              String(modelStateOf(target, 'c2c').effective?.provider ?? ''), e,
+            );
+            const err = mapped instanceof ModelUnavailable ? mapped : e;
+            return { ok: false, why: err?.message || String(err), unclear: armed };
+          }
         })(),
         timeout,
       ]);
@@ -3290,10 +3325,18 @@ export function apply(ctx) {
           log.warn?.(`独立会话 ${sid} 拿不到活 agent，退回创建句柄：${e?.message ?? e}`);
         }
       }
-      const out = await turns.run(agent, text, {
-        source: { kind: 'roost-ext-agent', speaker: { role: 'none' } },
-        flush: false,
-      });
+      let out;
+      try {
+        out = await turns.run(agent, text, {
+          source: { kind: 'roost-ext-agent', speaker: { role: 'none' } },
+          flush: false,
+        });
+      } catch (e: any) {
+        const mapped = modelAvailability.modelFailure(
+          String(modelStateOf('', 'agent').effective?.provider ?? ''), e,
+        );
+        throw mapped instanceof ModelUnavailable ? mapped : e;
+      }
       onChunk(out);
       return out;
     },
@@ -5161,9 +5204,16 @@ export function apply(ctx) {
       });
       if (!cut.ok && !cut.nothing) log.warn(`巩固收工具失败：${cut.reason}`);
       try {
-        return await withOwnerSpeaker(agent, () =>
-          turns.run(agent, prompt, { source: { kind: opts.source || 'roost-consolidate' } }),
-        );
+        try {
+          return await withOwnerSpeaker(agent, () =>
+            turns.run(agent, prompt, { source: { kind: opts.source || 'roost-consolidate' } }),
+          );
+        } catch (e: any) {
+          const mapped = modelAvailability.modelFailure(
+            String(modelStateOf(consolidateChat, 'c2c').effective?.provider ?? ''), e,
+          );
+          throw mapped instanceof ModelUnavailable ? mapped : e;
+        }
       } finally {
         try {
           cut.off?.();
@@ -7560,9 +7610,16 @@ export function apply(ctx) {
       });
       if (!cut.ok && !cut.nothing) log.warn(`主动搭话收工具失败：${cut.reason}`);
       try {
-        return await withOwnerSpeaker(agent, () =>
-          turns.run(agent, prompt, { source: { kind: 'roost-awake' } }),
-        );
+        try {
+          return await withOwnerSpeaker(agent, () =>
+            turns.run(agent, prompt, { source: { kind: 'roost-awake' } }),
+          );
+        } catch (e: any) {
+          const mapped = modelAvailability.modelFailure(
+            String(modelStateOf(chat.chatId, chat.kind).effective?.provider ?? ''), e,
+          );
+          throw mapped instanceof ModelUnavailable ? mapped : e;
+        }
       } finally {
         try {
           cut.off?.();
@@ -8662,6 +8719,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /** 所有会话下一轮重新套（effort 只有套模型那一刻才用得上） */
       modelApplied.clear();
       modelFailed.clear();
+      modelAvailability.reset();
       return { ok: true, effort };
     }
     if (arg && Object.prototype.hasOwnProperty.call(arg, 'default')) {
@@ -8684,6 +8742,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       cfg = saveConfig(curDefault);
       modelApplied.clear();
       modelFailed.clear();
+      modelAvailability.reset();
       return { ok: true, default: next.default || null };
     }
 
@@ -8714,6 +8773,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       cfg = saveConfig(curKind);
       modelApplied.clear();
       modelFailed.clear();
+      modelAvailability.reset();
       return { ok: true, kind, byKind: byKind[kind] || null };
     }
 
@@ -8743,6 +8803,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       modelApplied.delete(sid);
       modelFailed.delete(sid);
     }
+    modelAvailability.reset();
     return { ok: true, chatId: cid, override: next[cid] || null };
   }
 
@@ -8759,6 +8820,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
   async function applyDefaultModel(sessionId, chatId = '', kind = '', { force = false }: any = {}) {
     if (!sessionId || (modelApplied.has(sessionId) && !force)) return;
     if (force) modelApplied.delete(sessionId);
+    let selProvider = '';
     try {
       const dm = ctx.get?.('agentDefaultModel');
       const sel = pickModelFor({
@@ -8770,6 +8832,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         kind,
         globalSel: dm?.currentSelection?.(),
       });
+      if (sel?.provider) selProvider = String(sel.provider);
       if (!sel) {
         modelFailed.add(sessionId);
         warnOnce('no-default', 'DSH 没有默认模型（或宿主没暴露 agentDefaultModel），新会话可能拿不到模型');
@@ -8812,9 +8875,13 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       }
       modelApplied.add(sessionId);
       modelFailed.delete(sessionId);
-    } catch (e) {
+      modelAvailability.reset();
+    } catch (e: any) {
       modelFailed.add(sessionId);
-      warnOnce(`fail:${e.message}`, `套用模型失败：${e.message}`);
+      /** 凭据失效翻译成 ModelUnavailable 记冷却；其余原样告警 */
+      const mapped = modelAvailability.modelFailure(selProvider, e);
+      const msg = mapped instanceof ModelUnavailable ? mapped.message : (e?.message ?? String(e));
+      warnOnce(`fail:${msg}`, `套用模型失败：${msg}`);
     }
   }
 
@@ -8833,6 +8900,19 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
     if (!chat.sessionKey) {
       warnOnce('chat-no-key', '有会话既没有 sessionKey 也没有 chatId，这一轮不建会话');
       throw new Error('会话缺 sessionKey / chatId');
+    }
+    /**
+     * U03：模型可用性预检——必须在 `sessions.get` / `controller().create` **之前**。
+     * 没有可用模型 / 凭据失效时直接抛 ModelUnavailable，不建会话、不发模型请求。
+     */
+    const effSel = modelStateOf(chat.chatId, chat.kind).effective;
+    try {
+      await modelAvailability.requireModel(effSel);
+    } catch (e: any) {
+      if (e instanceof ModelUnavailable) {
+        warnOnce(`model-unavailable:${e.message}`, `模型不可用，暂停调用：${e.message}`);
+      }
+      throw e;
     }
     /** 绑定了号码但没做一键改写时，也靠别名接回旧会话上下文（审计 §3 P2） */
     /** 频道会话按 guild 聚合，且不要接群/单聊的旧别名，避免读回别的会话 */
@@ -8911,10 +8991,17 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       kind: 'system', name: String(windowName || `刷 ${key}`),
     };
     const { agent } = await agentFor(chat);
-    return turns.run(agent, String(text ?? ''), {
-      source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
-      timeoutMs,
-    });
+    try {
+      return await turns.run(agent, String(text ?? ''), {
+        source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
+        timeoutMs,
+      });
+    } catch (e: any) {
+      const mapped = modelAvailability.modelFailure(
+        String(modelStateOf(chat.chatId, chat.kind).effective?.provider ?? ''), e,
+      );
+      throw mapped instanceof ModelUnavailable ? mapped : e;
+    }
   }
 
   /** 记忆工具的注册结果（面板要能看见"装上了没"，别静默失败） */
@@ -11788,8 +11875,11 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
      * 面板上就只剩一句「Cannot access 'trace' before initialization」。
      */
     let trace = '';
+    /** U03：这一轮用的 provider（agentFor 前就会用到；失败时归因给模型可用性） */
+    let modelProvider = '';
 
     try {
+      modelProvider = String(modelStateOf(chat.chatId, chat.kind).effective?.provider ?? '');
       const { agent, sessionId } = await agentFor(chat);
       sid = sessionId;
       mount(agent, chat);
@@ -12507,7 +12597,10 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         `${trace ? `[trace:${trace}] ` : ''}${chat.chatId.slice(0, 8)} 会话 ${sessionId.slice(-8)} [${bucket}/${mode}] 回了 ${reply.length} 字 · ${Date.now() - started}ms`
         + ` · 段(排队/准备/生成) ${segTxt}`,
       );
-    } catch (e) {
+    } catch (e: any) {
+      /** U03：凭据失效翻译成 ModelUnavailable（下一次 agentFor 会直接拦住） */
+      const mapped = modelAvailability.modelFailure(modelProvider, e);
+      if (mapped instanceof ModelUnavailable) e = mapped;
       lastTurn = {
         at: Date.now(),
         trace,
@@ -12523,12 +12616,18 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        * 上游错误的原始 reason 是一坨 `{"kind":"error","error":{...}}`，
        * 打出来占一行又看不懂。日志只留状态码和一句人话，
        * 完整 reason 要看就去 DSH 自己的日志里查。
+       *
+       * 模型不可用（U03）走 warnOnce：每轮都拦是预期行为，不能每轮刷一行日志。
        */
-      log.warn(
-        e?.kind === 'upstream'
-          ? `处理 ${chat.chatId.slice(0, 8)} 失败：模型服务不可用（${e.status || '?'}）`
-          : `处理 ${chat.chatId.slice(0, 8)} 失败：${e?.message ?? e}`,
-      );
+      if (e?.code === 'MODEL_UNAVAILABLE') {
+        warnOnce(`model-unavailable:${e.message}`, `处理 ${chat.chatId.slice(0, 8)} 暂停：${e.message}`);
+      } else {
+        log.warn(
+          e?.kind === 'upstream'
+            ? `处理 ${chat.chatId.slice(0, 8)} 失败：模型服务不可用（${e.status || '?'}）`
+            : `处理 ${chat.chatId.slice(0, 8)} 失败：${e?.message ?? e}`,
+        );
+      }
 
       /**
        * **会话被归档了要自动恢复。**
@@ -14362,7 +14461,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       route('/asr/recent', (req, res) =>
         send(res, 200, { ok: true, items: asrRecent.list() })),
 
-      route('/status', (req, res) => {
+      route('/status', async (req, res) => {
         /**
          * 逐块容错（2026-11-29）。
          *
@@ -14386,9 +14485,20 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             return fallback;
           }
         };
+        /** U03：`?refresh=1` 清掉模型可用性缓存与冷却，立刻重新探测 */
+        const statusUrl = new URL(req.url || '/', 'http://x');
+        if (String(statusUrl.searchParams.get('refresh') ?? '') === '1') modelAvailability.reset();
+        let modelIssue = '';
+        try {
+          modelIssue = await modelAvailability.modelIssue(modelStateOf('', '').effective);
+        } catch (e: any) {
+          log.warn(`/status 的 modelIssue 取值失败：${e?.message ?? e}`);
+        }
         return send(res, 200, {
           ok: true,
           statusErrors,
+          /** U03：当前默认模型不可用的原因（空串 = 可用 / 无判定依据） */
+          modelIssue,
           /**
            * 这里 `server` 是 createInboundServer 返回的**包装对象**，
            * 不是 net.Server——真正的 server 在 `server.server` 里。
@@ -22672,9 +22782,13 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           }
           addLog('info', 'selftest', `自测通过：${reply.slice(0, 80)}`);
           return send(res, 200, { ok: true, reply, ms: Date.now() - started });
-        } catch (e) {
-          addLog('error', 'selftest', `自测失败：${e?.message ?? e}`);
-          return send(res, 500, { ok: false, message: e?.message ?? String(e), ms: Date.now() - started });
+        } catch (e: any) {
+          const mapped = modelAvailability.modelFailure(
+            String(modelStateOf('selftest', 'c2c').effective?.provider ?? ''), e,
+          );
+          const err = mapped instanceof ModelUnavailable ? mapped : e;
+          addLog('error', 'selftest', `自测失败：${err?.message ?? err}`);
+          return send(res, 500, { ok: false, message: err?.message ?? String(err), ms: Date.now() - started });
         }
       }),
 
