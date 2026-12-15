@@ -77,6 +77,19 @@ export function pickEffortFor({
   return s(own) || s(byType) || s(globalEffort) || recommend || s(modelEffort);
 }
 
+/** 062：标准思考强度 7 档（顺序 = 从弱到强；与 aurabot V1 b9f96d1 同口径） */
+export const EFFORT_TIERS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+/** 中文/大小写别名归一：未知值原样返回（不擅自清空，保持 E8「未知保持原值」） */
+export function normalizeEffort(v: any): string {
+  const raw = String(v ?? '').trim();
+  if (!raw) return '';
+  const k = raw.toLowerCase();
+  if ((EFFORT_TIERS as readonly string[]).includes(k)) return k;
+  const zh: Record<string, string> = { 关: 'off', 最低: 'minimal', 低: 'low', 中: 'medium', 高: 'high', 很高: 'xhigh', 最高: 'max' };
+  return zh[raw] || raw;
+}
+
 /**
  * E8：这个模型支不支持当前配的思考强度。
  *
@@ -86,7 +99,7 @@ export function pickEffortFor({
  * @returns {Promise<string>} 可以安全传给宿主的值；空串 = 不传、用 adapter 默认
  */
 export async function pickReasoningEffort(sel, resolveModelInfo) {
-  const want = String(sel?.reasoningEffort ?? '').trim();
+  const want = normalizeEffort(sel?.reasoningEffort);
   if (!want) return '';
   if (typeof resolveModelInfo !== 'function') return want;
   try {

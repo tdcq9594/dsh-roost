@@ -19620,7 +19620,7 @@ window.__ModuleLoader__.load({
         + 'disabled 按英文命令名单条关（model / silent / reset…），中文别名跟着主名一起关。改完要重连一次才重新上报'],
       ['model', '模型', '三层回退：byChat[chatId] > byKind.c2c / byKind.group > default > DSH 全局默认模型。'
         + 'default 是「所有聊天都用它」（面板「聊天用的模型」那张卡）。'
-        + 'effort 是全局思考强度（low / high / max，空 = 不传）：哪一级显式写了 reasoningEffort 就以它为准。'
+        + 'effort 是全局思考强度（off / minimal / low / medium / high / xhigh / max，空 = 不传）：哪一级显式写了 reasoningEffort 就以它为准。'
         + '真正下传前会先问 DSH 这个模型支持哪几档，不支持就不传，避免整轮直接报错'],
       ['persona', '人格', '当前用哪个人格、按群指定；换人格去「人格」页点「用这个」'
         + '（name / text 是 0.10.0 之前的旧字段，只在人格文件读不出正文时才兜底）'],
@@ -23074,8 +23074,12 @@ window.__ModuleLoader__.load({
        */
       const efforts = [
         { value: '', label: '不指定' },
+        { value: 'off', label: '关' },
+        { value: 'minimal', label: '最低' },
         { value: 'low', label: '低' },
+        { value: 'medium', label: '中' },
         { value: 'high', label: '高' },
+        { value: 'xhigh', label: '很高' },
         { value: 'max', label: '最高' },
       ]
       const noReasoning = Boolean(effCap && effCap.reasoning === null)
