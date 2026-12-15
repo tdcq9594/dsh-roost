@@ -86,8 +86,11 @@ const RULES = [
       /**
        * 第 4 条是「落盘再跑」：`-o` 之后的下一条命令。这里**不加 `node`**——
        * 加了会把 `curl -o data.json https://x && node build.js` 判成危险（T22 误报守卫）。
+       * 066：脚本型解释器（python / perl / php）也从这条扁平规则移出，改由深检按
+       * 「落盘路径 = 解释器脚本路径」同路径判定——`wget -O out.txt url && python proc.py`
+       * 是正常用法（R9），只有跑下载下来的那个文件才算下载-执行（R6/R7）。
        */
-      /(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n]{0,200}(?:-o|--output|-OutFile)\s+\S+[^\n]{0,200}\b(?:sh|bash|zsh|powershell|pwsh|cmd|iex|Invoke-Expression|python[\d.]*|perl|php)\b/i,
+      /(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n]{0,200}(?:-o|--output|-OutFile)\s+\S+[^\n]{0,200}\b(?:sh|bash|zsh|powershell|pwsh|cmd|iex|Invoke-Expression)\b/i,
     ] },
   { id: 'decode-exec', reason: '解码后直接执行（base64 / xxd / openssl）',
     /**
@@ -281,6 +284,166 @@ function skipFlags(args: string[], start: number, argFlags?: Set<string>): numbe
   return i;
 }
 
+/** ---------- 066：U04 深检残余（xargs 占位 / 下载-执行同路径 / 扁平误报） ---------- */
+
+/** xargs 里带参数的开关（`-I`/`-i`/`--replace` 单独处理，它们决定替换串） */
+const XARGS_ARG_FLAGS = new Set([
+  '-a', '-d', '-E', '-L', '-n', '-P', '-s',
+  '--arg-file', '--delimiter', '--eof', '--max-lines', '--max-args',
+  '--max-procs', '--max-chars', '--process-slot-var',
+]);
+
+/**
+ * 解析 xargs 的选项，返回 `{ repl, rest }`：
+ * `repl` 是替换串（`-I` / `-i` / `--replace`，GNU 默认 `{}`），`rest` 是选项之后的命令词。
+ * `-i` / `--replace` 的可选参数只认贴写形式（`-iX` / `--replace=X`），不吞下一个词——
+ * `xargs -i rm -f {}` 里的 `rm` 是命令不是替换串。
+ */
+function parseXargs(args: string[]): { repl: string; rest: string[] } {
+  let repl = '{}';
+  let i = 0;
+  for (; i < args.length; i++) {
+    const a = unquote(args[i]);
+    if (a === '--') { i++; break; }
+    if (!a.startsWith('-') || a === '-') break;
+    if (a === '-I') {
+      if (i + 1 < args.length) repl = unquote(args[++i]);
+      continue;
+    }
+    if (a.startsWith('-I') && a.length > 2) { repl = a.slice(2); continue; }
+    if (a === '-i') continue;
+    if (a.startsWith('-i') && a.length > 2 && !a.startsWith('--')) { repl = a.slice(2); continue; }
+    if (a === '--replace') continue;
+    if (a.startsWith('--replace=')) { repl = a.slice('--replace='.length); continue; }
+    if (XARGS_ARG_FLAGS.has(a)) { if (i + 1 < args.length) i++; continue; }
+    continue;
+  }
+  return { repl, rest: args.slice(i) };
+}
+
+/** 下载-执行同路径（066）：落盘参数解析 + 解释器脚本路径比对 */
+const DOWNLOAD_EXEC: DeepHit = { id: 'download-exec', reason: '下载后立刻执行（网络内容直接进 shell）' };
+const DOWNLOADERS = new Set(['curl', 'curl.exe', 'wget', 'wget.exe']);
+const CURL_ARG_FLAGS = new Set([
+  '-H', '--header', '-X', '--request', '-d', '--data', '--data-raw', '--data-binary',
+  '-F', '--form', '-u', '--user', '-A', '--user-agent', '-e', '--referer', '-b', '--cookie',
+  '-c', '--cookie-jar', '-x', '--proxy', '-m', '--max-time', '--connect-timeout',
+  '-T', '--upload-file', '--retry', '--resolve', '--output-dir',
+]);
+const WGET_ARG_FLAGS = new Set([
+  '-P', '--directory-prefix', '-U', '--user-agent', '--header', '-t', '--tries',
+  '-T', '--timeout', '--post-data', '--post-file',
+]);
+
+function urlBasename(u: string): string {
+  const raw = unquote(u).trim();
+  if (!raw) return '';
+  try {
+    const p = new URL(raw).pathname;
+    const b = p.replace(/\/+$/, '').split('/').pop() || '';
+    return decodeURIComponent(b);
+  } catch {
+    const clean = raw.split(/[?#]/)[0].replace(/\/+$/, '');
+    return clean.split('/').pop() || '';
+  }
+}
+
+/** 取一条下载器命令的落盘路径（`curl -o/-O`、`wget -O` 及 wget 默认按 URL basename 落盘） */
+function downloadTargets(cmd: string, args: string[]): string[] {
+  const toks = args.map(unquote);
+  const out: string[] = [];
+  let url = '';
+  if (cmd === 'curl' || cmd === 'curl.exe') {
+    let remoteName = false;
+    for (let i = 0; i < toks.length; i++) {
+      const t = toks[i];
+      if (t === '-o' || t === '--output') { if (i + 1 < toks.length) out.push(toks[++i]); continue; }
+      if (t.startsWith('--output=')) { out.push(t.slice('--output='.length)); continue; }
+      if (t.length > 2 && /^-[A-Za-z]*o$/.test(t)) { if (i + 1 < toks.length) out.push(toks[++i]); continue; }
+      if (t.length > 2 && t.startsWith('-o') && !t.startsWith('--')) { out.push(t.slice(2)); continue; }
+      if (t === '-O' || t === '--remote-name' || t === '--remote-name-all') { remoteName = true; continue; }
+      if (t.length > 2 && /^-[A-Za-z]*O$/.test(t)) { remoteName = true; continue; }
+      if (t.startsWith('-')) {
+        if (CURL_ARG_FLAGS.has(t) && i + 1 < toks.length) i++;
+        continue;
+      }
+      if (!url && /^[a-z][a-z0-9+.-]*:\/\//i.test(t)) url = t;
+    }
+    if (remoteName && url) { const b = urlBasename(url); if (b) out.push(b); }
+  } else if (cmd === 'wget' || cmd === 'wget.exe') {
+    let explicit = false;
+    for (let i = 0; i < toks.length; i++) {
+      const t = toks[i];
+      if (t === '-O' || t === '--output-document') {
+        explicit = true;
+        if (i + 1 < toks.length) { const v = toks[++i]; if (v && v !== '-') out.push(v); }
+        continue;
+      }
+      if (t.startsWith('--output-document=')) {
+        explicit = true;
+        const v = t.slice('--output-document='.length);
+        if (v && v !== '-') out.push(v);
+        continue;
+      }
+      if (t.length > 2 && t.startsWith('-O') && !t.startsWith('--')) {
+        explicit = true;
+        const v = t.slice(2);
+        if (v && v !== '-') out.push(v);
+        continue;
+      }
+      if (t.startsWith('-')) {
+        if (WGET_ARG_FLAGS.has(t) && i + 1 < toks.length) i++;
+        continue;
+      }
+      if (!url && /^[a-z][a-z0-9+.-]*:\/\//i.test(t)) url = t;
+    }
+    if (!explicit && url) { const b = urlBasename(url); if (b) out.push(b); }
+  }
+  return out.filter(Boolean);
+}
+
+/** 规范化路径：统一斜杠、去 `./`、折叠重复 `/` 与 `/./` */
+function normPath(p: string): string {
+  let s = unquote(p).trim().replace(/\\/g, '/');
+  while (s.startsWith('./')) s = s.slice(2);
+  return s.replace(/\/{2,}/g, '/').replace(/\/\.\//g, '/');
+}
+/** 同一文件判据：规范化后全等，或 basename 同形（`p.js` 与 `./p.js` / `/tmp/p.js`） */
+function samePath(a: string, b: string): boolean {
+  const na = normPath(a);
+  const nb = normPath(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const ba = na.replace(/^.*\//, '').toLowerCase();
+  const bb = nb.replace(/^.*\//, '').toLowerCase();
+  return Boolean(ba) && ba === bb;
+}
+
+const INTERPRETERS = new Set([
+  'node', 'node.exe', 'deno', 'bun', 'python', 'python2', 'python3',
+  'perl', 'php', 'sh', 'bash', 'zsh', 'dash', 'ksh',
+  'pwsh', 'powershell', 'powershell.exe',
+]);
+function isInterpreter(cmd: string): boolean {
+  return INTERPRETERS.has(cmd) || /^python\d+(?:\.\d+)*$/.test(cmd);
+}
+/** 解释器要执行的脚本文件；内联代码（`-c`/`-e`/`-m` 等）返回空串 */
+function scriptOperand(cmd: string, args: string[]): string {
+  const inline = new Set(['-c', '-e', '--eval', '-p', '--print', '-m']);
+  const argFlags = new Set(['-r', '--require', '--import', '--loader', '-W', '-X']);
+  for (let i = 0; i < args.length; i++) {
+    const a = unquote(args[i]);
+    if (a === '--') return i + 1 < args.length ? unquote(args[i + 1]) : '';
+    if (a.startsWith('-') && a !== '-') {
+      if (inline.has(a)) return '';
+      if (argFlags.has(a)) { i++; continue; }
+      continue;
+    }
+    return a;
+  }
+  return '';
+}
+
 /** 取命令替换 / 反引号里的内容（`$(...)` 与 `` `...` ``），供递归判 */
 function commandSubs(text: string): string[] {
   const out: string[] = [];
@@ -346,6 +509,8 @@ function deepScanOne(input: string, depth = 0): DeepHit | null {
 
   /** `cd /` 只对**后续段**生效；切段不重置（`cd / ; ls ; rm -rf *` 同一条链） */
   let cwdRoot = false;
+  /** 066：前面段里下载器落盘的文件，后续段的解释器若跑的是同一个文件就命中 */
+  const downloads: string[] = [];
   for (const seg of splitSegments(folded)) {
     const tokens = tokenize(seg);
     if (!tokens.length) continue;
@@ -358,6 +523,15 @@ function deepScanOne(input: string, depth = 0): DeepHit | null {
       const operands = args.filter((a) => !unquote(a).startsWith('-'));
       if (operands.length === 1 && rootish(operands[0]) === 'root') cwdRoot = true;
       continue;
+    }
+
+    if (DOWNLOADERS.has(cmd)) {
+      for (const p of downloadTargets(cmd, args)) downloads.push(p);
+      continue;
+    }
+    if (isInterpreter(cmd) && downloads.length) {
+      const script = scriptOperand(cmd, args);
+      if (script && downloads.some((d) => samePath(d, script))) return DOWNLOAD_EXEC;
     }
 
     if (RM_FAMILY.has(cmd)) {
@@ -388,11 +562,18 @@ function deepScanOne(input: string, depth = 0): DeepHit | null {
       /** 重定向之后是 stdin 的来源，不是 xargs 的操作数 */
       const cut = args.findIndex((a) => /^[<>]/.test(unquote(a)));
       const head = cut >= 0 ? args.slice(0, cut) : args;
-      const ci = cmdIndex(head);
-      if (ci < 0 || !RM_FAMILY.has(baseName(head[ci]))) continue;
-      const rest = head.slice(ci + 1);
-      /** 有显式目标（`xargs rm -f debug.log`）就交给扁平规则，这里不判 */
-      if (!rest.some((a) => !unquote(a).startsWith('-'))) {
+      const { repl, rest: tail } = parseXargs(head);
+      const ci = cmdIndex(tail);
+      if (ci < 0 || !RM_FAMILY.has(baseName(tail[ci]))) continue;
+      const rest = tail.slice(ci + 1);
+      const operands = rest.map(unquote).filter((t) => !t.startsWith('-'));
+      /**
+       * 066：`{}`（或 `-I` 指定的替换串）是 xargs 的运行期占位符，不是显式目标。
+       * 操作数为空（纯 stdin）或任一操作数含占位符（`{}` / `/tmp/x/{}`）都不可静态确认；
+       * 只有全是显式非占位目标（`xargs rm -f debug.log`）才放行。
+       */
+      const hasPlaceholder = operands.some((t) => Boolean(repl) && t.includes(repl));
+      if (!operands.length || hasPlaceholder) {
         return { id: 'xargs-delete', reason: '经 stdin 批量删除，目标无法静态确认' };
       }
       continue;
@@ -461,6 +642,81 @@ function deepScanAll(list: string[]): DeepHit | null {
   return null;
 }
 
+/** ---------- 066：扁平规则的误报收口（grep/rg 模式参数、echo/printf 纯字符串参数） ---------- */
+const GREP_FAMILY = new Set(['grep', 'egrep', 'fgrep', 'rg']);
+const ECHO_FAMILY = new Set(['echo', 'printf']);
+const GREP_PATTERN_FLAGS = new Set(['-e', '--regexp', '-f', '--file']);
+
+/** 按 shell 语义切段并保留分隔符，供「只清掉纯数据参数、保留命令结构」用 */
+function splitSegmentsKeepSep(text: string): Array<{ seg: string; sep: string }> {
+  const out: Array<{ seg: string; sep: string }> = [];
+  let cur = '';
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && quote === '"') { if (i + 1 < text.length) cur += text[++i]; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; cur += ch; continue; }
+    if ('\n;|&()'.includes(ch)) { out.push({ seg: cur, sep: ch }); cur = ''; continue; }
+    cur += ch;
+  }
+  out.push({ seg: cur, sep: '' });
+  return out;
+}
+
+/**
+ * 对单段命令：echo/printf 去掉全部字符串参数；grep/rg 类去掉模式参数（`-e`/`-f` 的参数
+ * 或第一个非开关操作数）。其余命令原样返回——`bash -c "rm -rf /"` 这种命令词是 shell 的
+ * 绝不能被清掉，否则就放过真危险命令了。
+ */
+function sanitizeSegment(seg: string): string {
+  const tokens = tokenize(seg);
+  if (!tokens.length) return seg;
+  const idx = cmdIndex(tokens);
+  if (idx < 0) return seg;
+  const cmd = baseName(tokens[idx]);
+  if (ECHO_FAMILY.has(cmd)) return tokens.slice(0, idx + 1).join(' ');
+  if (!GREP_FAMILY.has(cmd)) return seg;
+  const keep: string[] = tokens.slice(0, idx + 1);
+  const args = tokens.slice(idx + 1);
+  let patternSeen = false;
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i];
+    const a = unquote(raw);
+    if (a === '--') { keep.push(raw); continue; }
+    if (a.startsWith('-') && a !== '-') {
+      if (GREP_PATTERN_FLAGS.has(a)) { patternSeen = true; if (i + 1 < args.length) i++; continue; }
+      if (/^--(?:regexp|file)=/.test(a) || /^-[ef].+/.test(a)) { patternSeen = true; continue; }
+      keep.push(raw);
+      continue;
+    }
+    if (!patternSeen) { patternSeen = true; continue; }
+    keep.push(raw);
+  }
+  return keep.join(' ');
+}
+
+/** 扁平规则扫描前把「纯数据参数」里的字面串剔掉（深检仍看原文，不受影响） */
+function sanitizeScanText(text: string): string {
+  return splitSegmentsKeepSep(String(text ?? ''))
+    .map(({ seg, sep }) => sanitizeSegment(seg) + sep)
+    .join('');
+}
+function sanitizeScanValue(v: unknown): unknown {
+  if (typeof v === 'string') return sanitizeScanText(v);
+  if (Array.isArray(v)) return v.map(sanitizeScanValue);
+  if (v && typeof v === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) out[k] = sanitizeScanValue(x);
+    return out;
+  }
+  return v;
+}
+
 /**
  * 判断一次工具调用是不是危险命令。
  * @param {string} name 工具名
@@ -469,17 +725,25 @@ function deepScanAll(list: string[]): DeepHit | null {
  */
 export function isDangerousCommand(name, args) {
   let text;
+  let scanText;
   try {
-    text = `${String(name ?? '')} ${typeof args === 'string' ? args : JSON.stringify(args ?? '')}`;
+    if (typeof args === 'string') {
+      text = `${String(name ?? '')} ${args}`;
+      scanText = `${String(name ?? '')} ${sanitizeScanText(args)}`;
+    } else {
+      text = `${String(name ?? '')} ${JSON.stringify(args ?? '')}`;
+      scanText = `${String(name ?? '')} ${JSON.stringify(sanitizeScanValue(args ?? ''))}`;
+    }
   } catch {
     text = `${String(name ?? '')} ${String(args ?? '')}`;
+    scanText = text;
   }
   /** 同 key 不同目标不能共用一次批准：把命令本身规范化后当绑定指纹 */
   const fingerprint = text.replace(/\s+/g, ' ').trim().slice(0, 400);
   for (const r of RULES) {
-    if (r.guard && !r.guard.test(text)) continue;
+    if (r.guard && !r.guard.test(scanText)) continue;
     const patterns = r.res || [r.re];
-    if (patterns.some((p) => p.test(text))) {
+    if (patterns.some((p) => p.test(scanText))) {
       return { dangerous: true, key: r.id, reason: r.reason, matched: r.id, fingerprint };
     }
   }
