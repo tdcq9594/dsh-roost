@@ -56,6 +56,23 @@ export const LOCAL_DIM_BUSY = 'busy';
 /** 排队等不到执行权时抛的错误码（`host.ts` 的 `reviewTurn` 抛，这里认） */
 export const REVIEW_BUSY = 'REVIEW_BUSY';
 
+/**
+ * 063：审核模型规格。
+ *  · `provider/model`（第一个 `/` 切；`model` 可再含 `/`）
+ *  · `model`（provider 空，调用方用当前会话模型的 provider 补）
+ *  · 空 / 非法（`/m`、`p/`）→ null
+ */
+export function parseReviewModel(spec: any): { provider: string; model: string } | null {
+  const raw = String(spec ?? '').trim();
+  if (!raw) return null;
+  const i = raw.indexOf('/');
+  if (i < 0) return { provider: '', model: raw };
+  const provider = raw.slice(0, i).trim();
+  const model = raw.slice(i + 1).trim();
+  if (!provider || !model) return null;
+  return { provider, model };
+}
+
 /** 各档的行为说明，直接进提示词 */
 const MODE_RULES: Record<string, string> = {
   proofread: '只改错别字、标点、明显病句。语气、结构、信息量一律不动。',

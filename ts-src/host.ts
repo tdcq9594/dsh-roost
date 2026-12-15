@@ -104,7 +104,7 @@ import { createExtPersona } from './ext-persona.js';
 import { createExtConfigHooks } from './ext-config-hooks.js';
 import { createExtMemoryEdit } from './ext-memory-edit.js';
 import { createExtObserve } from './ext-observe.js';
-import { createReviewer, createReviewLog, createReviewRoutes, createReviewQueue } from './review.js';
+import { createReviewer, createReviewLog, createReviewRoutes, createReviewQueue, parseReviewModel } from './review.js';
 import { createExtAct } from './ext-act.js';
 import { createExtPatch } from './ext-patch.js';
 import { createExtMarket, marketGuardOpts } from './ext-market.js';
@@ -1471,6 +1471,9 @@ export function apply(ctx) {
    */
   const reviewQueue = createReviewQueue();
 
+  /** 063：上次套给 `system:review` 的审核模型原始规格串（清空配置后据此 force 重套默认） */
+  let reviewModelApplied = '';
+
   /**
    * 审核轮：**只准说话，一个工具都不给**。
    *
@@ -1502,7 +1505,38 @@ export function apply(ctx) {
         chatId: 'system:review', sessionKey: 'system:review',
         kind: 'system', name: '发出去之前',
       };
-      const { agent } = await agentFor(chat);
+      const { agent, sessionId: reviewSid } = await agentFor(chat);
+      /**
+       * 063：审核模型。配了 `cfg.review.model` 就切到它；清空后把之前套过覆盖的
+       * 会话按默认模型重新套一次（否则 modelApplied 会让它永远停在旧覆盖上）。
+       * 解析/套用失败只 warn，按当前模型继续（不改变 review.ts 的失败分档）。
+       */
+      const wantModel = String(cfg.review?.model ?? '').trim();
+      const parsedModel = parseReviewModel(wantModel);
+      try {
+        if (wantModel && parsedModel) {
+          const cur = typeof agent?.model?.current === 'function' ? agent.model.current() : null;
+          const provider = parsedModel.provider || String(cur?.provider ?? '').trim();
+          if (provider && typeof agent?.model?.select === 'function') {
+            await agent.model.select({ provider, model: parsedModel.model });
+            reviewModelApplied = wantModel;
+          } else if (!provider) {
+            log.warn(`review.model「${wantModel}」没写 provider 且取不到当前 provider，按默认模型审`);
+          } else {
+            log.warn('宿主没有 agent.model.select，review.model 不生效');
+          }
+        } else if (wantModel && !parsedModel) {
+          log.warn(`review.model「${wantModel}」格式不合法（应为 provider/model 或 model），按当前模型审`);
+        } else if (!wantModel && reviewModelApplied) {
+          reviewModelApplied = '';
+          await applyDefaultModel(
+            reviewSid || sessions.get(chat.sessionKey) || 'system:review',
+            chat.chatId, chat.kind, { force: true },
+          );
+        }
+      } catch (e) {
+        log.warn(`review.model 套用失败，按当前模型审：${e?.message ?? e}`);
+      }
       const cut = restrictTurnTools(agent, {
         mode: 'all', bucket: 'owner', chatId: chat.chatId, noTools: true,
       });
@@ -8627,8 +8661,9 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
    * 不支持就不传——官方文档明确「显式 effort 会在任何 provider I/O 之前校验，
    * 不支持直接失败」，不能拿别的模型的档位硬塞。
    */
-  async function applyDefaultModel(sessionId, chatId = '', kind = '') {
-    if (!sessionId || modelApplied.has(sessionId)) return;
+  async function applyDefaultModel(sessionId, chatId = '', kind = '', { force = false }: any = {}) {
+    if (!sessionId || (modelApplied.has(sessionId) && !force)) return;
+    if (force) modelApplied.delete(sessionId);
     try {
       const dm = ctx.get?.('agentDefaultModel');
       const sel = pickModelFor({
