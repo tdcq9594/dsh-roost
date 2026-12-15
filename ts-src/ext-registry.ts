@@ -74,6 +74,12 @@ export const EXT_ALLOWED_SCOPES = Object.freeze([
    */
   'history:read',
   /**
+   * 订阅中心扩展 API（S5）：`/v1/subscriptions/*`。
+   * `subscriptions:read` 只读自己注册的来源与播报摘要（不含正文）；
+   * `subscriptions:write` 可注册来源、向订阅会话投递播报——能往外发东西，敏感。
+   */
+  'subscriptions:read', 'subscriptions:write',
+  /**
    * 下面五个覆盖**面板 API（`/quick`）里的管理面**（2026-11-21）。
    *
    * 以前那 40 个 op 没有 scope 概念，扩展页面只要同源就能调——等于
@@ -99,6 +105,11 @@ export const EXT_SENSITIVE_SCOPES = Object.freeze([
    * 而是把「谁在哪天说过什么」原样交出去（含没叫过她的群聊）。
    */
   'history:read',
+  /**
+   * 订阅播报写权限（S5）：能注册来源并向订阅会话发播报，和主动发言同级，
+   * 安装时必须单独列出并二次确认——不因「只是推送」降级。
+   */
+  'subscriptions:write',
 ]);
 
 /** 去重 + 过滤未知项；结果为空时退回默认（绝不返回「无 scope 但令牌有效」这种半吊子态）。 */

@@ -97,6 +97,7 @@ import { createExtMemoryEdit } from './ext-memory-edit.js';
 import { createExtObserve } from './ext-observe.js';
 import { createReviewer, createReviewLog, createReviewRoutes, createReviewQueue, parseReviewModel } from './review.js';
 import { createExtAct } from './ext-act.js';
+import { createSubscriptionApiHooks } from './ext-subscriptions-hooks.js';
 import { createExtPatch } from './ext-patch.js';
 import { createExtMarket, marketGuardOpts } from './ext-market.js';
 import { pickModelFor, pickReasoningEffort, pickEffortFor } from './model-pick.js';
@@ -4310,6 +4311,16 @@ export function apply(ctx) {
             personaOf: () => personas.resolve('', cfg.persona),
             log: (m) => log.warn(m),
         });
+        /**
+         * 订阅中心 S5：`/v1/subscriptions/*` 的 hook。
+         *
+         * `subscriptionHub` 在本函数更后面才创建（与 `embedderOf` 同一口径），
+         * 这里只传闭包，请求真的到来时才求值；归属表与清理函数随 hook 实例走。
+         */
+        const subscriptionApi = createSubscriptionApiHooks({
+            hubOf: () => subscriptionHub,
+            log: (m) => log.warn(m),
+        });
         const apiV1 = createApiV1({
             dir: dataDir(), log, clientStore: extClientStore, onReject,
             hooks: {
@@ -4351,6 +4362,8 @@ export function apply(ctx) {
                 ...extObserveHooks,
                 /** 会改东西：资料提议 / 群管 / 语音（`ext-act.js`） */
                 ...extActHooks,
+                /** 订阅中心 S5：来源注册 / 播报投递 / 注销 / 只读列表（归属按令牌 extId） */
+                ...subscriptionApi.hooks,
             },
         });
         /** 队列自己每分钟消费一次：提交那一刻门闸没过，过点了要能补上 */
@@ -9207,6 +9220,11 @@ export function apply(ctx) {
                     warmFailedAt.delete(id);
                 }
                 catch { /* 同上 */ }
+                /** 068：监督记账同步清掉（否则 ids() 只增不减，重装还会继承旧计数与停用幂等标记） */
+                try {
+                    scriptSupervisor.reset(id);
+                }
+                catch { /* 旁路 */ }
             }
             return out.sort((a, b) => a.id.localeCompare(b.id));
         }
@@ -14790,6 +14808,7 @@ export function apply(ctx) {
                             for (const id of ids) {
                                 const st = scriptSupervisor.stateOf(id);
                                 out[id] = { disabled: per[id]?.disabled === true, reason: String(per[id]?.disabledReason ?? ''),
+                                    disabledAt: Number(per[id]?.disabledAt ?? 0) || 0,
                                     crashStreak: st.crashStreak, hangStreak: st.hangStreak, nextWarmAt: st.nextWarmAt };
                             }
                             return out;
@@ -15385,6 +15404,9 @@ export function apply(ctx) {
                                 /** 删掉之后「在那个扩展目录里找到过 jimp」的结论必须失效 */
                                 if (r.ok)
                                     syncSharedDepsDirs();
+                                /** 订阅中心 S5：扩展卸载后注销它名下的全部订阅来源 */
+                                if (r.ok)
+                                    subscriptionApi.cleanupExt(String(arg?.id ?? ''));
                                 return send(res, r.ok ? 200 : 400, r);
                             }
                             case 'extensions.market.updates': {
@@ -23142,13 +23164,23 @@ export function apply(ctx) {
                  * 好感度是低频变更的状态（一轮最多动一两个人），跟记忆快照一起重拉
                  * 等于每轮都白读 200 行。
                  */
-                route('/affinity', (req, res) => send(res, 200, {
-                    ok: true,
-                    /** 列表**不带 events**：200 人 × 100 条太大；因果链走 `/affinity/one` */
-                    rows: affinity.list(),
-                    /** 观测（最近 20 轮 / 预算拒了几次），与列表同一次请求带走，面板不用再打一次 */
-                    diag: affinity.diag(),
-                })),
+                route('/affinity', (req, res) => {
+                    const info = affinity.nextDecayInfo();
+                    return send(res, 200, {
+                        ok: true,
+                        /** 列表**不带 events**：200 人 × 100 条太大；因果链走 `/affinity/one` */
+                        rows: affinity.list(),
+                        /** 观测（最近 20 轮 / 预算拒了几次），与列表同一次请求带走，面板不用再打一次 */
+                        diag: affinity.diag(),
+                        /**
+                         * C6（069）：下次衰减倒计时。并进顶层而不是单开 `/affinity/decay-info`，
+                         * 面板拉列表那一次请求就带回来；口径由 `nextDecayInfo()` 与 `decayTick` 对齐。
+                         */
+                        decayEnabled: info.enabled,
+                        nextDecayAt: info.nextDecayAt,
+                        daysUntilNext: info.daysUntilNext,
+                    });
+                }),
                 route('/affinity/one', (req, res) => {
                     const u = new URL(req.url || '/', 'http://x');
                     const key = String(u.searchParams.get('key') ?? '').trim();
@@ -23181,6 +23213,26 @@ export function apply(ctx) {
                     return send(res, 200, { ok: true, changed: r?.changed ?? 0, mode: r?.mode ?? '' });
                 }),
                 route('/affinity/diag', (req, res) => send(res, 200, { ok: true, ...affinity.diag() })),
+                /**
+                 * 导出全量好感度 JSON（C6 / 069）。
+                 *
+                 * 只读、**不落服务端文件**：直接 `Content-Disposition: attachment` 下发，
+                 * 面板走与 `/db/export` 同一套「fetch → blob → `<a download>`」。
+                 */
+                route('/affinity/export', (req, res) => {
+                    const data = affinity.exportData();
+                    const t = new Date();
+                    const p2 = (n) => String(n).padStart(2, '0');
+                    const name = `affinity-${t.getFullYear()}${p2(t.getMonth() + 1)}${p2(t.getDate())}`
+                        + `-${p2(t.getHours())}${p2(t.getMinutes())}.json`;
+                    res.writeHead(200, {
+                        'content-type': 'application/json; charset=utf-8',
+                        'content-disposition': `attachment; filename="${name}"`,
+                        'cache-control': 'no-store',
+                    });
+                    res.end(JSON.stringify(data, null, 2));
+                    return undefined;
+                }),
             ];
             return () => {
                 /** 先立旗：在飞的异步回调回来时据此放弃（见 `disposed` 的注释） */

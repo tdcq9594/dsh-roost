@@ -84,6 +84,10 @@ const ROUTE_NOTES = {
     'GET /v1/agent.list': '列出当前开着的独立会话',
     'POST /v1/llm.vision': '把 1–4 张 base64 图 + 一段提示词交给当前模型，换回一段文字（图要先经附件服务登记，所以只能在宿主做）',
     'GET /v1/whoami': '回显令牌身份（不含 hash / 明文）',
+    'POST /v1/subscriptions/register': '注册 / 更新**这个扩展自己**的订阅来源：`{ id, name, emptyHint?, features:[{ id, name, description?, identity?, origins? }] }`；来源 id 按令牌 `extId` 归属（同名被占回 403），origins 必须是合法会话五元组。`callbacks`（cancel / deduplicate）暂不支持，传了回 `unsupported`。来源只存内存，重启后需重新注册',
+    'POST /v1/subscriptions/publish': '投递一条播报：`{ source, notice:{ feature, key, content, source, expiresAt?, distribution? } }`；`source` 必须是这个扩展自己注册的来源，`notice.source` 必须是合法会话五元组。返回 `{ ok, receipts:[{ target, ids }] }`（SubDelivery），不返回其他扩展的来源，也不落正文',
+    'POST /v1/subscriptions/unregister': '注销**这个扩展自己**的来源：`{ id }`（兼容 `source` 别名）；幂等，别人的来源一律 403',
+    'GET /v1/subscriptions/list': '只读返回**这个扩展自己**的来源 / feature / 目标 / 最近播报摘要（不含正文，每来源最多 20 条）；`?room=` 可按会话 roomKey 过滤目标与播报',
 };
 const errCodeRows = [
     ['401 `unauthorized`', '令牌无效、已吊销，或扩展的 `secrets/<id>.json` 缺失（宿主已记 `ext.auth_failed`）'],

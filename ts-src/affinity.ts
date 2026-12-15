@@ -549,6 +549,31 @@ export function createAffinity({
       };
     },
 
+    /**
+     * 导出全量好感度（C6 / 069，`GET /affinity/export`）。
+     *
+     * 返回 `{ exportedAt, count, people }`：`people` 是**全量**（每人带
+     * `score` / `label` / `lastAt` / `lastReason` / `hits` / `events`，口径与
+     * `detail()` 一致），排序同 `list()`（最近互动在前）。只读：不写盘、
+     * 不落服务端文件，直接由路由下发给浏览器。
+     */
+    exportData() {
+      const all = load();
+      const people = all
+        .map((r, i) => ({ r, i }))
+        .sort((a, b) => (b.r.lastAt - a.r.lastAt) || (b.i - a.i))
+        .map(({ r }) => ({
+          key: r.key,
+          score: clampScore(r.score),
+          label: nameOf(r.score),
+          lastAt: r.lastAt,
+          lastReason: r.lastReason,
+          hits: r.hits,
+          events: r.events.map((e) => ({ ...e })),
+        }));
+      return { exportedAt: new Date(now()).toISOString(), count: people.length, people };
+    },
+
     /** 清一个人（给 `key`）或清全部（不给）。清完全部也写盘，别留旧数据在盘上 */
     clear(key = '') {
       const all = load();
@@ -644,6 +669,51 @@ export function createAffinity({
         save();
       }
       return { ok: true, changed, mode };
+    },
+
+    /**
+     * 只读计算「下一次衰减什么时候到」（C6 / 069）。
+     *
+     * 口径与 `decayTick()` 逐行对齐：
+     *   · 开关、模式回退（tiers 规则用不了 → linear）与 `decayTick` 一致；
+     *   · 每个人的 `startAt = max(lastAt + idleDays * DAY, decayedAt)`，
+     *     要跨过 `startAt + 1 天` 才真正掉分（`t > startAt` 且 `days >= 1`）；
+     *   · 已经掉到 floor 及以下的人不会再掉，不参与下一次衰减时间的取值。
+     * 只读：不写盘、不动 `decayedAt`、不改任何行。
+     *
+     * 返回：
+     *   · `enabled`       —— 衰减是否开着（`decay.enabled === true`）；
+     *   · `mode`          —— 实际生效口径（`tiers` 规则非法时已回退 `linear`）；
+     *   · `nextDecayAt`   —— 下一次可衰减的时间戳（毫秒）；禁用 / 无记录 / 都已到底时为 `null`；
+     *   · `daysUntilNext` —— 距下一次衰减的剩余天数（向上取整；已到点或已过为 `0`），无下一次时为 `null`。
+     */
+    nextDecayInfo() {
+      const c = cfg();
+      const d = (c.decay && typeof c.decay === 'object' && !Array.isArray(c.decay)) ? c.decay : {};
+      if (d.enabled !== true) return { enabled: false, mode: '', nextDecayAt: null, daysUntilNext: null };
+      let mode = d.mode === 'tiers' ? 'tiers' : 'linear';
+      let tiers = null;
+      if (mode === 'tiers') {
+        tiers = tiersOf(d.rules);
+        if (!tiers) mode = 'linear';
+      }
+      const t = now();
+      let nextDecayAt = null;
+      for (const row of load()) {
+        const score = clampScore(row.score);
+        const rule = mode === 'tiers' ? matchTier(tiers, score) : null;
+        const idleDays = rule ? rule.idleDays : Math.max(1, num(d.idleDays, 30));
+        const step = rule ? rule.step : Math.max(0.1, num(d.step, 1));
+        const floor = rule ? rule.floor : clampScore(num(d.floor, 30));
+        /** 已经到 floor 的人再跑也不会掉分（`to < score` 不成立），不算下一次衰减 */
+        if (score <= floor || !(step > 0)) continue;
+        const startAt = Math.max(num(row.lastAt, 0) + idleDays * DAY, decayedAt);
+        const dueAt = startAt + DAY;
+        if (nextDecayAt === null || dueAt < nextDecayAt) nextDecayAt = dueAt;
+      }
+      if (nextDecayAt === null) return { enabled: true, mode, nextDecayAt: null, daysUntilNext: null };
+      const daysUntilNext = Math.max(0, Math.ceil((nextDecayAt - t) / DAY));
+      return { enabled: true, mode, nextDecayAt, daysUntilNext };
     },
 
     /**

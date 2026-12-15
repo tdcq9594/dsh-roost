@@ -49,7 +49,11 @@ export function createWorkerHost({ id, root, entry, dataDir = '', log = null, on
     let ctxPort = null;
     let warm = false;
     let closed = false;
-    /** 054：宿主主动击杀（心跳 / 动作超时 / 启动失败 / stop）标记，先置它再 terminate */
+    /**
+     * 054：宿主主动击杀（心跳 / 动作超时 / 启动失败 / stop）标记，先置它再 terminate。
+     * 068：host 一次性使用 —— kill / 非预期退出后 `killing` 保持为真，`start()` 会直接拒绝
+     * （不会重置后复用，避免旧 exit 回调误记新 worker 崩溃）。
+     */
     let killing = false;
     let pingSeq = 0;
     let pingSentAt = 0;
@@ -364,6 +368,9 @@ export function createWorkerHost({ id, root, entry, dataDir = '', log = null, on
     function start(opts = {}) {
         if (closed)
             return Promise.resolve({ ok: false, reason: 'worker 已关闭' });
+        /** 068：kill / 非预期退出后不复用（否则 killing 仍为真，新 worker 会静默跳过心跳与后续 kill） */
+        if (killing)
+            return Promise.resolve({ ok: false, reason: 'worker 已终止' });
         if (warm && worker)
             return Promise.resolve({ ok: true, actionNames, hasContext });
         if (startingPromise)
@@ -534,7 +541,12 @@ export function createWorkerHost({ id, root, entry, dataDir = '', log = null, on
     function isWarm() {
         return !closed && warm && Boolean(worker);
     }
-    /** 054：在途动作数（maxQueue 拒绝判据） */
+    /**
+     * 054：在途动作数（maxQueue 拒绝判据）。
+     * 068：口径保持「只算 pendingActions」—— pendingRpc 是动作内部 RPC 的副作用、
+     * inflightCtx 只在 drain 时递减（计入会漏槽位），两者各有自己的超时，不占队列槽位。
+     * 与心跳 busy 判据（三合一）刻意不同，勿合并。
+     */
     function pendingCount() {
         return pendingActions.size;
     }
