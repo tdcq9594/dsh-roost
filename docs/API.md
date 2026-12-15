@@ -113,6 +113,8 @@
 - `session:write`（**敏感**：面板发放要二次确认）
 - `prompt:write`（**敏感**：面板发放要二次确认）
 - `history:read`（**敏感**：面板发放要二次确认）
+- `subscriptions:read`
+- `subscriptions:write`（**敏感**：面板发放要二次确认）
 - `config:write`（**敏感**：面板发放要二次确认）
 - `rule:write`（**敏感**：面板发放要二次确认）
 - `groups:read`（**敏感**：面板发放要二次确认）
@@ -180,6 +182,10 @@
 | GET | `/v1/state` | `state:read` | ✅ 可用 | 读机器人与当前会话的状态（在线、绑定、档位） |
 | GET | `/v1/stickers` | `state:read` | ✅ 可用 | 表情库列表（`rel` = `分类/文件名`，**不给绝对路径**）；`?q=&category=&limit=` |
 | GET | `/v1/stickers/file` | `state:read` | ✅ 可用 | 取一张表情的字节（base64）：`?path=分类/文件名`；拿到的内容落一份到自己目录再用 `/v1/send` 发 |
+| GET | `/v1/subscriptions/list` | `subscriptions:read` | ✅ 可用 | 只读返回**这个扩展自己**的来源 / feature / 目标 / 最近播报摘要（不含正文，每来源最多 20 条）；`?room=` 可按会话 roomKey 过滤目标与播报 |
+| POST | `/v1/subscriptions/publish` | `subscriptions:write` | ✅ 可用 | 投递一条播报：`{ source, notice:{ feature, key, content, source, expiresAt?, distribution? } }`；`source` 必须是这个扩展自己注册的来源，`notice.source` 必须是合法会话五元组。返回 `{ ok, receipts:[{ target, ids }] }`（SubDelivery），不返回其他扩展的来源，也不落正文 |
+| POST | `/v1/subscriptions/register` | `subscriptions:write` | ✅ 可用 | 注册 / 更新**这个扩展自己**的订阅来源：`{ id, name, emptyHint?, features:[{ id, name, description?, identity?, origins? }] }`；来源 id 按令牌 `extId` 归属（同名被占回 403），origins 必须是合法会话五元组。`callbacks`（cancel / deduplicate）暂不支持，传了回 `unsupported`。来源只存内存，重启后需重新注册 |
+| POST | `/v1/subscriptions/unregister` | `subscriptions:write` | ✅ 可用 | 注销**这个扩展自己**的来源：`{ id }`（兼容 `source` 别名）；幂等，别人的来源一律 403 |
 | POST | `/v1/tts` | `say:write` | ✅ 可用 | 把一句话合成语音，**只返回字节不发出去**：`{ text }`（≤500 字）→ `{ audio(base64), contentType, bytes, provider, silk }` |
 | GET | `/v1/usage` | `state:read` | ✅ 可用 | 模型用量与花费，`?days=`（1–90，默认 7） |
 | GET | `/v1/whoami` | （任意有效令牌） | ✅ 可用 | 回显令牌身份（不含 hash / 明文） |

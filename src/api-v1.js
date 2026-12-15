@@ -44,6 +44,16 @@ export const V1_SCOPES = [
      */
     'history:read',
     /**
+     * 订阅中心扩展 API（S5）：`/v1/subscriptions/*`。
+     *
+     * 读（`subscriptions:read`）只返回**本扩展自己**注册的来源 / feature / 目标 /
+     * 最近播报摘要（不含正文）；写（`subscriptions:write`）可注册来源、投递播报、
+     * 注销来源。写权限能让播报发进订阅会话，属于敏感项（见 `EXT_SENSITIVE_SCOPES`），
+     * 安装时必须主人二次确认——不因「只是推送」降级。
+     */
+    'subscriptions:read',
+    'subscriptions:write',
+    /**
      * 改程序配置（`POST /v1/config`）。
      *
      * 为什么新开一个而不是复用 `prompt:write`：那个的语义是「改人格与模型选择」，
@@ -319,6 +329,19 @@ export const V1_ROUTES = {
     'POST /v1/agent.prompt': { scope: 'agent:write', hook: 'agent' },
     'POST /v1/agent.close': { scope: 'agent:write', hook: 'agent' },
     /**
+     * 订阅中心扩展 API（S5）。
+     *
+     * 来源归属一律按令牌里的 `extId`：请求体自报的扩展身份无效；来源 id 归属
+     * 当前扩展（内存注册表），别的扩展同名注册 / 投递 / 注销一律 403。
+     *
+     * `callbacks.cancel` / `callbacks.deduplicate` 本批不支持（宿主尚无「宿主→
+     * 扩展」回调通道），register 会明确回 `unsupported`；`SubSource` 不挂回调。
+     */
+    'POST /v1/subscriptions/register': { scope: 'subscriptions:write', hook: 'subscriptions.register' },
+    'POST /v1/subscriptions/publish': { scope: 'subscriptions:write', hook: 'subscriptions.publish' },
+    'POST /v1/subscriptions/unregister': { scope: 'subscriptions:write', hook: 'subscriptions.unregister' },
+    'GET /v1/subscriptions/list': { scope: 'subscriptions:read', hook: 'subscriptions.list' },
+    /**
      * 看一眼外部图片（扩展抽的视频帧）换一段文字。
      *
      * scope 复用 `agent:write`：对用户来说都是「让模型干活、烧额度」，
@@ -352,6 +375,7 @@ export const V1_IMPLEMENTED_HOOKS = Object.freeze([
     'config.read', 'config.patch',
     'ext-ui.actions', 'roost.capabilities', 'roost.call', 'roost.read',
     'ext.data.path', 'ext.data.read', 'ext.data.write', 'embed',
+    'subscriptions.register', 'subscriptions.publish', 'subscriptions.unregister', 'subscriptions.list',
 ]);
 /**
  * 「设计上不开放」清单 —— 2026-11-14 主人决定**全放开**后已清空。

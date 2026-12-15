@@ -193,15 +193,18 @@ test('G3-5 whoami 不回显 hash / 明文；未知路径 404；未接线 hook �
    *    + 2026-11-26 `rule:write`（`POST /v1/prompt.rule`，扩展加长期规则）
    *    + 2026-12-04 `state:write`（`POST /v1/ext.data.write`，扩展存自己那一格数据）。
    *    + 2026-12-13 `history:read`（`POST /v1/history`，读账本原文，045）。
+   *    + 2026-12-15 `subscriptions:read` / `subscriptions:write`（S5 订阅中心扩展 API）。
    * 那五个只给 `/quick` 的 op 判权用，`/v1` 还没有端点；
    * 但令牌是按这份表发放的，所以必须在这里。
    */
-  assert.equal(V1_SCOPES.length, 21, 'scope 表条数变了就回来对一遍（见上）');
+  assert.equal(V1_SCOPES.length, 23, 'scope 表条数变了就回来对一遍（见上）');
   assert.ok(V1_SCOPES.includes('core:write'), '最高等级能力要在 scope 表里才能被清单声明');
   assert.ok(V1_SCOPES.includes('config:write'), '改配置有专用 scope，别复用 prompt:write');
   assert.ok(V1_SCOPES.includes('group:write'), '踢人 / 禁言有专用 scope，别复用 message:write');
   assert.ok(V1_SCOPES.includes('rule:write'), '加规则有专用 scope：它每轮都在，影响面比改人格大');
   assert.ok(V1_SCOPES.includes('state:write'), '写自己的数据目录要单独声明，别复用 state:read');
+  assert.ok(V1_SCOPES.includes('subscriptions:write'), '订阅播报写权限要单独声明');
+  assert.ok(V1_SCOPES.includes('subscriptions:read'), '订阅来源只读权限要单独声明');
   assert.ok(V1_ROUTES['POST /v1/message']);
 });
 

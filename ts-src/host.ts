@@ -106,6 +106,7 @@ import { createExtMemoryEdit } from './ext-memory-edit.js';
 import { createExtObserve } from './ext-observe.js';
 import { createReviewer, createReviewLog, createReviewRoutes, createReviewQueue, parseReviewModel } from './review.js';
 import { createExtAct } from './ext-act.js';
+import { createSubscriptionApiHooks } from './ext-subscriptions-hooks.js';
 import { createExtPatch } from './ext-patch.js';
 import { createExtMarket, marketGuardOpts } from './ext-market.js';
 import { pickModelFor, pickReasoningEffort, pickEffortFor } from './model-pick.js';
@@ -4238,6 +4239,17 @@ export function apply(ctx) {
     log: (m) => log.warn(m),
   });
 
+  /**
+   * 订阅中心 S5：`/v1/subscriptions/*` 的 hook。
+   *
+   * `subscriptionHub` 在本函数更后面才创建（与 `embedderOf` 同一口径），
+   * 这里只传闭包，请求真的到来时才求值；归属表与清理函数随 hook 实例走。
+   */
+  const subscriptionApi = createSubscriptionApiHooks({
+    hubOf: () => subscriptionHub,
+    log: (m) => log.warn(m),
+  });
+
   const apiV1 = createApiV1({
     dir: dataDir(), log, clientStore: extClientStore, onReject,
     hooks: {
@@ -4279,6 +4291,8 @@ export function apply(ctx) {
       ...extObserveHooks,
       /** 会改东西：资料提议 / 群管 / 语音（`ext-act.js`） */
       ...extActHooks,
+      /** 订阅中心 S5：来源注册 / 播报投递 / 注销 / 只读列表（归属按令牌 extId） */
+      ...subscriptionApi.hooks,
     },
   });
   /** 队列自己每分钟消费一次：提交那一刻门闸没过，过点了要能补上 */
@@ -15063,6 +15077,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
               const r = extMarket.remove(arg?.id, { force: arg?.force === true });
               /** 删掉之后「在那个扩展目录里找到过 jimp」的结论必须失效 */
               if (r.ok) syncSharedDepsDirs();
+              /** 订阅中心 S5：扩展卸载后注销它名下的全部订阅来源 */
+              if (r.ok) subscriptionApi.cleanupExt(String(arg?.id ?? ''));
               return send(res, r.ok ? 200 : 400, r);
             }
             case 'extensions.market.updates': {

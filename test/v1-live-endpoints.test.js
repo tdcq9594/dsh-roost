@@ -30,6 +30,7 @@ import { createExtConfigHooks } from '../src/ext-config-hooks.js';
 import { createExtMemoryEdit } from '../src/ext-memory-edit.js';
 import { createExtObserve } from '../src/ext-observe.js';
 import { createExtAct } from '../src/ext-act.js';
+import { createSubscriptionApiHooks } from '../src/ext-subscriptions-hooks.js';
 
 function tmpHome() {
   const d = fs.mkdtempSync(join(os.tmpdir(), 'roost-v1-live-'));
@@ -141,6 +142,8 @@ test('全部端点：已实现的不是 501，未实现/不开放的才是 501',
       ...memoryEditHooks,
       ...observeHooks,
       ...actHooks,
+      /** 订阅中心 S5：探针令牌没绑 extId，会得到 403（不是 501）；这里不需要真 hub */
+      ...createSubscriptionApiHooks().hooks,
     },
   });
 
