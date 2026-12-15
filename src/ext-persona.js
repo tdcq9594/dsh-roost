@@ -83,9 +83,10 @@ export function normalizeModelSpec(raw) {
         out.provider = provider;
     if (model)
         out.model = model;
-    /** 只认这三档：传别的进去 DSH 也会忽略，不如在这里就挡住 */
-    if (effort && ['low', 'high', 'max'].includes(effort))
-        out.reasoningEffort = effort;
+    /** 062：标准 7 档（off/minimal/low/medium/high/xhigh/max）；别的值传进去 DSH 也会忽略，不如在这里就挡住 */
+    if (effort && ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort.toLowerCase())) {
+        out.reasoningEffort = effort.toLowerCase();
+    }
     return Object.keys(out).length ? out : null;
 }
 /** frontmatter 里的一行：值不能带换行（会把头撑断），也不能为空 */

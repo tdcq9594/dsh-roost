@@ -183,7 +183,7 @@ export function createChatCommands({ prefix = () => '/', api, log = () => { } } 
         const st = await api.modelState(chatId, kindOf(msg));
         const cur = String(st?.effort ?? '').trim();
         if (!arg)
-            return `现在思考强度：${cur || '跟随模型默认'}。改：${P()}effort 低|中|高，或 ${P()}effort 默认。`;
+            return `现在思考强度：${cur || '跟随模型默认'}。改：${P()}effort 关|最低|低|中|高|很高|最高（off|minimal|low|medium|high|xhigh|max），或 ${P()}effort 默认。`;
         if (arg === '默认' || arg.toLowerCase() === 'default') {
             await api.setEffort(chatId, '');
             return '好了，思考强度跟随模型默认了。';

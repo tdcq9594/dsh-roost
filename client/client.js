@@ -16231,7 +16231,8 @@ window.__ModuleLoader__.load({
              */
             ['review', '发送前审核', '发送前把正文过一遍模型：mode 三档（proofread 只改错字 / tone 再调语气 / rewrite 允许改结构）；'
                     + 'timeoutMs 单次超时；maxInputChars 超过就不送审；scopes 按 群/私聊/频道/主动 分别开关；'
-                    + 'onRepeatedFailure 是连续 3 次失败后的策略（block 继续拦 / passthrough 降级直发）。日常在「审核」页点'],
+                    + 'onRepeatedFailure 是连续 3 次失败后的策略（block 继续拦 / passthrough 降级直发）；'
+                    + 'model 可指定审核用的模型（留空跟随默认）。日常在「审核」页点'],
             ['mood', '心情', 'effects 打开后聊天里被夸/被凶会带动心情；halfLifeHours 是回中性半衰期、baseline 是衰减落点（心情页有控件）；日常在「权限」页的高级组里点'],
             ['offpeak', '错峰', 'mode self=谷时窗口+安静期（默认）；official=官方峰时（工作日 9–12/14–18 高峰，节假日与周末全天空闲，和账单档位同一份判据）；deferHeavy 开了才把压库/过期压缩限到谷时跑；holidays 可覆盖节假日表'],
             ['usage', '用量金额', '概览的「今日花费」只折算 pricing 里有的模型（内置 DeepSeek 官方价）；键是模型名子串，值是 peak/idle 两档的 元/百万 tokens，价格会过期以官网为准'],
@@ -16265,7 +16266,7 @@ window.__ModuleLoader__.load({
                     + 'disabled 按英文命令名单条关（model / silent / reset…），中文别名跟着主名一起关。改完要重连一次才重新上报'],
             ['model', '模型', '三层回退：byChat[chatId] > byKind.c2c / byKind.group > default > DSH 全局默认模型。'
                     + 'default 是「所有聊天都用它」（面板「聊天用的模型」那张卡）。'
-                    + 'effort 是全局思考强度（low / high / max，空 = 不传）：哪一级显式写了 reasoningEffort 就以它为准。'
+                    + 'effort 是全局思考强度（off / minimal / low / medium / high / xhigh / max，空 = 不传）：哪一级显式写了 reasoningEffort 就以它为准。'
                     + '真正下传前会先问 DSH 这个模型支持哪几档，不支持就不传，避免整轮直接报错'],
             ['persona', '人格', '当前用哪个人格、按群指定；换人格去「人格」页点「用这个」'
                     + '（name / text 是 0.10.0 之前的旧字段，只在人格文件读不出正文时才兜底）'],
@@ -19161,8 +19162,12 @@ window.__ModuleLoader__.load({
              */
             const efforts = [
                 { value: '', label: '不指定' },
+                { value: 'off', label: '关' },
+                { value: 'minimal', label: '最低' },
                 { value: 'low', label: '低' },
+                { value: 'medium', label: '中' },
                 { value: 'high', label: '高' },
+                { value: 'xhigh', label: '很高' },
                 { value: 'max', label: '最高' },
             ];
             const noReasoning = Boolean(effCap && effCap.reasoning === null);
@@ -23220,10 +23225,13 @@ window.__ModuleLoader__.load({
              */
             const [draftTimeout, setDraftTimeout] = useState(String(r.timeoutMs ?? 4000));
             const [draftChars, setDraftChars] = useState(String(r.maxInputChars ?? 2000));
+            const [draftModel, setDraftModel] = useState(String(r.model || ''));
             const timeoutKey = String(r.timeoutMs ?? 4000);
             const charsKey = String(r.maxInputChars ?? 2000);
+            const modelKey = String(r.model || '');
             useEffect(() => { setDraftTimeout(timeoutKey); }, [timeoutKey]);
             useEffect(() => { setDraftChars(charsKey); }, [charsKey]);
+            useEffect(() => { setDraftModel(modelKey); }, [modelKey]);
             /** 三档的差别就是「允许改到哪一步」，用一句话说清，别只给英文键名 */
             const MODES = [
                 { id: 'proofread', label: '只改错字（proofread）' },
@@ -23302,6 +23310,11 @@ window.__ModuleLoader__.load({
                 }
                 const v = Math.max(lo, Math.min(hi, Math.round(n)));
                 patch({ [key]: v }, `${okText}：${v}`);
+            };
+            /** 审核模型：失焦提交；与服务端同口径 trim 并截到 80 字符 */
+            const commitModel = () => {
+                const v = String(draftModel ?? '').trim().slice(0, 80);
+                patch({ model: v }, v ? `审核模型已改为：${v}` : '审核模型已清空，跟随默认模型');
             };
             /** 放行：把被拦下的原文真发出去（后端只认 blocked，且幂等） */
             const doRelease = async (id) => {
@@ -23400,16 +23413,14 @@ window.__ModuleLoader__.load({
                 onChange: (e) => setDraftChars(e.target.value),
                 onBlur: () => commitNum('maxInputChars', 200, 20000, draftChars, '长度上限已改为'),
             }), h('span', { className: 'd' }, '截断审会误判，所以超了整条不审（记录里是 skipped）'))), 
-            /**
-             * `model` 本版只落库不解析（051 的预留字段）：控件置灰 + 明说「暂不可用」。
-             * 置灰而不是隐藏，是因为「设置页 JSON 块里能改、这里不能改」比没有控件更迷惑。
-             */
-            h('div', { className: 'roost-item' }, h('span', { className: 't' }, '审核用的模型', h('span', { className: 'd' }, ' · 暂不可用')), h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' } }, h('input', {
+            /** 审核模型（063 U06 接线）：可编辑，失焦提交 `config.review.model` */
+            h('div', { className: 'roost-item' }, h('span', { className: 't' }, '审核用的模型', h('span', { className: 'd' }, ' · 可填 provider/model')), h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' } }, h('input', {
                 className: 'roost-input', type: 'text',
-                style: { width: 220 }, value: String(r.model || ''),
-                placeholder: '留空 = 跟随默认模型', disabled: true,
-            }), h('span', { className: 'roost-pill warn' }, '暂不可用'))), h('div', { className: 'roost-note' }, '这一项本版「只落库、不解析」：无论填什么，审核一律走默认模型。'
-                + '接线还没做，所以控件是灰的，填了也不会生效。')), h(Sec, {
+                style: { width: 220 }, value: draftModel, disabled: saving || !config,
+                placeholder: '留空 = 跟随默认模型；可填 provider/model',
+                onChange: (e) => setDraftModel(e.target.value),
+                onBlur: commitModel,
+            }))), h('div', { className: 'roost-note' }, '留空 = 审核跟随默认模型；填了就用指定模型审（没写 provider 时用当前会话模型的 provider）。改完下一轮生效。')), h(Sec, {
                 n: '04',
                 title: '最近 50 条',
                 right: h('button', {

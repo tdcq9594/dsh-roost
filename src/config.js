@@ -990,7 +990,7 @@ export const DEFAULTS = {
          * 情况下自行改成 `passthrough`——那等于让一次模型故障把整层审核悄悄关掉。
          */
         onRepeatedFailure: 'block',
-        /** 预留：本批**只落库不解析**，一律走 `systemTurn` 的默认模型（052 面板用） */
+        /** U06：审核用模型——`provider/model` 或 `model`（provider 缺省用当前会话模型）；空 = 跟随默认模型 */
         model: '',
     },
     /**
@@ -2581,7 +2581,7 @@ export function normalizeReview(review) {
     };
     /** 只认两个值；认不出的回 `block`——**绝不 fail-open 成 passthrough** */
     box.onRepeatedFailure = String(box.onRepeatedFailure ?? '').trim() === 'passthrough' ? 'passthrough' : 'block';
-    /** 预留字段：本批只落库不解析，长度夹一下免得被写成一大段 */
+    /** `provider/model` 或 `model`，最多 80 字符；空 = 跟随默认模型 */
     box.model = String(box.model ?? '').slice(0, 80);
     return box;
 }
