@@ -22688,13 +22688,23 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        * 好感度是低频变更的状态（一轮最多动一两个人），跟记忆快照一起重拉
        * 等于每轮都白读 200 行。
        */
-      route('/affinity', (req, res) => send(res, 200, {
-        ok: true,
-        /** 列表**不带 events**：200 人 × 100 条太大；因果链走 `/affinity/one` */
-        rows: affinity.list(),
-        /** 观测（最近 20 轮 / 预算拒了几次），与列表同一次请求带走，面板不用再打一次 */
-        diag: affinity.diag(),
-      })),
+      route('/affinity', (req, res) => {
+        const info = affinity.nextDecayInfo();
+        return send(res, 200, {
+          ok: true,
+          /** 列表**不带 events**：200 人 × 100 条太大；因果链走 `/affinity/one` */
+          rows: affinity.list(),
+          /** 观测（最近 20 轮 / 预算拒了几次），与列表同一次请求带走，面板不用再打一次 */
+          diag: affinity.diag(),
+          /**
+           * C6（069）：下次衰减倒计时。并进顶层而不是单开 `/affinity/decay-info`，
+           * 面板拉列表那一次请求就带回来；口径由 `nextDecayInfo()` 与 `decayTick` 对齐。
+           */
+          decayEnabled: info.enabled,
+          nextDecayAt: info.nextDecayAt,
+          daysUntilNext: info.daysUntilNext,
+        });
+      }),
 
       route('/affinity/one', (req, res) => {
         const u = new URL(req.url || '/', 'http://x');
@@ -22730,6 +22740,27 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       }),
 
       route('/affinity/diag', (req, res) => send(res, 200, { ok: true, ...affinity.diag() })),
+
+      /**
+       * 导出全量好感度 JSON（C6 / 069）。
+       *
+       * 只读、**不落服务端文件**：直接 `Content-Disposition: attachment` 下发，
+       * 面板走与 `/db/export` 同一套「fetch → blob → `<a download>`」。
+       */
+      route('/affinity/export', (req, res) => {
+        const data = affinity.exportData();
+        const t = new Date();
+        const p2 = (n) => String(n).padStart(2, '0');
+        const name = `affinity-${t.getFullYear()}${p2(t.getMonth() + 1)}${p2(t.getDate())}`
+          + `-${p2(t.getHours())}${p2(t.getMinutes())}.json`;
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'content-disposition': `attachment; filename="${name}"`,
+          'cache-control': 'no-store',
+        });
+        res.end(JSON.stringify(data, null, 2));
+        return undefined;
+      }),
     ];
 
     return () => {

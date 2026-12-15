@@ -9067,6 +9067,40 @@ window.__ModuleLoader__.load({
           setAffPick({ err: e.message })
         } finally { setAffBusy('') }
       }
+      /**
+       * 导出好感度（C6 / 069）：后端 `GET /affinity/export` 直接下发 JSON，
+       * 走与 `/db/export` 同一套 fetch → blob → `<a download>`；服务端不落文件。
+       */
+      const exportAffinity = async () => {
+        setAffBusy('export')
+        try {
+          const res = await fetch(API + '/affinity/export')
+          if (!res.ok) throw new Error('HTTP ' + res.status)
+          const blob = await res.blob()
+          const url = URL.createObjectURL(blob)
+          const a = document.createElement('a')
+          a.href = url
+          a.download = 'affinity-' + new Date().toISOString().slice(0, 10) + '.json'
+          document.body.appendChild(a)
+          a.click()
+          a.remove()
+          setTimeout(() => { try { URL.revokeObjectURL(url) } catch {} }, 1000)
+          toast('好感度已导出')
+        } catch (e) {
+          toast('导出失败：' + e.message)
+        } finally { setAffBusy('') }
+      }
+      /**
+       * 下次衰减倒计时（C6 / 069）：时间由后端 `nextDecayInfo()` 按与
+       * `decayTick` 相同的整日 / `decayedAt` 口径算好，前端只负责显示。
+       */
+      const decayInfoText = () => {
+        if (!aff) return '下次衰减：读取中…'
+        if (aff.decayEnabled !== true) return '下次衰减：未启用'
+        if (aff.nextDecayAt == null) return '下次衰减：暂无记录'
+        if (!(Number(aff.daysUntilNext) > 0)) return '下次衰减：已到点'
+        return `下次衰减：还有 ${aff.daysUntilNext} 天`
+      }
       const saveChatProfile = async (chatId) => {
         if (!chatEditForm) return
         setChatEditBusy(true)
@@ -9621,18 +9655,24 @@ window.__ModuleLoader__.load({
          */
         h(Sec, {
           title: `好感度（${affRows.length} 人）`,
-          right: h('button', {
-            type: 'button', className: 'roost-btn', disabled: affBusy === 'decay',
-            onClick: async () => {
-              setAffBusy('decay')
-              try {
-                const r = await post('/affinity/decay', { force: true })
-                toast(r?.ok === false ? (r.message || '没跑成') : `衰减完成：动了 ${r?.changed ?? 0} 人`,
-                  r?.ok === false ? 'err' : 'ok')
-                await loadAffinity()
-              } finally { setAffBusy('') }
-            },
-          }, affBusy === 'decay' ? '衰减中…' : '立即衰减'),
+          right: h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { className: 'roost-note', style: { margin: 0 } }, decayInfoText()),
+            h('button', {
+              type: 'button', className: 'roost-btn', disabled: affBusy === 'export',
+              onClick: exportAffinity,
+            }, affBusy === 'export' ? '导出中…' : '导出好感度'),
+            h('button', {
+              type: 'button', className: 'roost-btn', disabled: affBusy === 'decay',
+              onClick: async () => {
+                setAffBusy('decay')
+                try {
+                  const r = await post('/affinity/decay', { force: true })
+                  toast(r?.ok === false ? (r.message || '没跑成') : `衰减完成：动了 ${r?.changed ?? 0} 人`,
+                    r?.ok === false ? 'err' : 'ok')
+                  await loadAffinity()
+                } finally { setAffBusy('') }
+              },
+            }, affBusy === 'decay' ? '衰减中…' : '立即衰减')),
         },
           h('div', { className: 'roost-note', style: { marginTop: 0 } },
             '她是**分别**记得每个人的：模型写 `<<affinity: +2 原因>>` 才动分，下一轮把分数注进提示词。'
@@ -23465,6 +23505,11 @@ window.__ModuleLoader__.load({
        * 逐档写盘等于把「非法状态」落在盘上；整份提交才能一次校验一次落。
        */
       const [levelsDraft, setLevelsDraft] = useState(null)
+      /**
+       * tiers 分层规则草稿（C5 / 069）：与档位表同一条规矩——整份编辑、
+       * 保存前校验、一次落盘，不逐条即时写盘（单改一条时区间可能短暂不完整）。
+       */
+      const [tiersDraft, setTiersDraft] = useState(null)
 
       /**
        * 外部配置变了（比如上面刚保存了工作区）：没动过草稿就跟上，动过就保留。
@@ -23690,6 +23735,68 @@ window.__ModuleLoader__.load({
           }
         }
         return { ok: true, levels: list }
+      }
+      /**
+       * tiers 规则草稿的校验（C5 / 069）：与后端 `config.normalizeAffinity()`
+       * / `affinity.tiersOf()` 同一组字段约束——min/max 有限且 min ≤ max、
+       * idleDays 1–3650、step 1–20、floor -100–100，保存前就拦下来。
+       */
+      const checkTiers = (rows) => {
+        if (!Array.isArray(rows) || !rows.length) return { ok: false, issue: '至少要有 1 条规则（或改用 linear）' }
+        if (rows.length > 20) return { ok: false, issue: '最多 20 条规则' }
+        const out = []
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i] || {}
+          const min = Number(r.min)
+          const max = Number(r.max)
+          const idleDays = Number(r.idleDays)
+          const step = Number(r.step)
+          const floor = Number(r.floor)
+          if (![min, max, idleDays, step, floor].every(Number.isFinite)) {
+            return { ok: false, issue: `第 ${i + 1} 条有非数字字段` }
+          }
+          if (min < -100 || min > 100 || max < -100 || max > 100) {
+            return { ok: false, issue: `第 ${i + 1} 条的 min/max 要在 -100～100` }
+          }
+          if (min > max) return { ok: false, issue: `第 ${i + 1} 条的区间写反了（min > max）` }
+          if (idleDays < 1 || idleDays > 3650) return { ok: false, issue: `第 ${i + 1} 条的 idleDays 要在 1～3650` }
+          if (step < 1 || step > 20) return { ok: false, issue: `第 ${i + 1} 条的 step 要在 1～20` }
+          if (floor < -100 || floor > 100) return { ok: false, issue: `第 ${i + 1} 条的 floor 要在 -100～100` }
+          out.push({
+            min: Math.round(min),
+            max: Math.round(max),
+            idleDays: Math.round(idleDays),
+            step,
+            floor: Math.round(floor),
+          })
+        }
+        return { ok: true, rules: out }
+      }
+      /** tiers 逐条编辑器：草稿优先，没动过就显示已保存的规则 */
+      const savedTiers = Array.isArray(aff?.decay?.rules) ? aff.decay.rules : []
+      const tiersRows = tiersDraft ?? savedTiers
+      const patchTier = (i, key, val) => {
+        const base = (tiersDraft ?? savedTiers).map((r) => ({ ...r }))
+        while (base.length <= i) base.push({ min: 0, max: 60, idleDays: 30, step: 1, floor: 30 })
+        base[i] = { ...base[i], [key]: val }
+        setTiersDraft(base)
+      }
+      const addTier = () => {
+        const base = (tiersDraft ?? savedTiers).map((r) => ({ ...r }))
+        base.push({ min: 0, max: 60, idleDays: 30, step: 1, floor: 30 })
+        setTiersDraft(base)
+      }
+      const removeTier = (i) => {
+        const base = (tiersDraft ?? savedTiers).map((r) => ({ ...r }))
+        base.splice(i, 1)
+        setTiersDraft(base)
+      }
+      const saveTiers = () => {
+        const r = checkTiers(tiersDraft ?? savedTiers)
+        if (!r.ok) return toast('tiers 规则不合法：' + r.issue)
+        /** 整份保存：保留 `decay` 其它字段，只换 `rules`（`saveAff` 会合并整段 affinity） */
+        saveAff({ decay: { ...(aff?.decay || {}), rules: r.rules } })
+        setTiersDraft(null)
       }
 
       return h('div', null,
@@ -23923,8 +24030,33 @@ window.__ModuleLoader__.load({
               advNest('decay', 'step', '每天掉', 1, 20, '分'),
               advNest('decay', 'floor', '掉到', -100, 100, '停住')),
             h('div', { className: 'roost-muted', style: { fontSize: 11, marginTop: 4 } },
-              'tiers 的规则（每档各自的 idleDays / step / floor）在「编辑配置全文」里改；'
-              + '「立即衰减」在人物页。'),
+              'tiers 模式按当前分命中第一条规则（min～max）；「立即衰减」在人物页。'),
+            aff?.decay?.mode === 'tiers'
+              ? h('div', { style: { marginTop: 8, paddingTop: 6, borderTop: '1px solid var(--line-soft)' } },
+                  h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 4 } },
+                    'tiers 分层规则（逐条编辑，整份校验后保存）'),
+                  ...tiersRows.map((r, i) => h('div', {
+                    key: i, style: { display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', marginBottom: 4 },
+                  },
+                    h('span', { style: { fontSize: 11.5, minWidth: 42 } }, `第 ${i + 1} 条`),
+                    ['min', 'max', 'idleDays', 'step', 'floor'].map((k) => h('input', {
+                      key: k, className: 'roost-input', type: 'number', style: { width: 64 },
+                      title: k, placeholder: k, value: r?.[k] ?? '',
+                      onChange: (e) => patchTier(i, k, e.target.value),
+                    })),
+                    h('button', {
+                      type: 'button', className: 'roost-btn', style: { color: 'var(--bad)' },
+                      onClick: () => removeTier(i),
+                    }, '删除'))),
+                  h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 } },
+                    h('button', { type: 'button', className: 'roost-btn', onClick: addTier }, '添加一条规则'),
+                    h('button', {
+                      type: 'button', className: 'roost-btn roost-primary', disabled: !saveCfg, onClick: saveTiers,
+                    }, '保存规则'),
+                    h('button', { type: 'button', className: 'roost-btn', onClick: () => setTiersDraft(null) }, '还原为已保存的'),
+                    h('span', { className: 'roost-muted', style: { fontSize: 11 } },
+                      '字段：min / max / idleDays / step / floor；整份保存，不逐条写盘。')))
+              : null,
             h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 } },
               h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } },
                 h('input', {
