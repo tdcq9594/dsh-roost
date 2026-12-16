@@ -304,6 +304,7 @@ export const SELF_CONFIG_METHODS = new Map([
 ]);
 import { createMerger } from './roost-merge.js';
 import { createTurnControl } from './turn-control.js';
+import { parseInterruptibleTag } from './interrupt-policy.js';
 import { createInboundDedupe } from './inbound-dedupe.js';
 import { createDecider, guestQuietSkip, resolveGroupPolicy, responseModeOf } from './roost-decide.js';
 import { createChatCommands } from './chat-commands.js';
@@ -6386,6 +6387,12 @@ export function apply(ctx) {
     enabled: () => !isOff(cfg.chat?.interrupt?.enabled),
     hard: () => !isOff(cfg.chat?.interrupt?.hard),
   });
+  /**
+   * U34 批 3：每个活跃轮一个 AbortController（键同 `turnControl` 的 `chat.chatId`）。
+   * `handleTurn` 在 `turnControl.begin` 后 `set`，`onSteer` 命中且 `hardEnabled()`
+   * 时 `.abort()`（→ `turn.ts` 调 `agent.cancel({ kind: 'user' })`），`finally` 里删。
+   */
+  const turnAborts = new Map<string, AbortController>();
 
   /**
    * U34 批 2：新消息（打断判定用）的发送者档位。
@@ -6465,6 +6472,10 @@ export function apply(ctx) {
       });
       if (hit.interrupted) {
         log.debug(`新消息打断上一轮（${hit.reason}）`);
+        /** U34 批 3：真中止——hard 开才 abort（hard:false 退回路线 B 软丢弃） */
+        if (turnControl.hardEnabled()) {
+          try { turnAborts.get(String(chatId))?.abort(); } catch {}
+        }
         return false;
       }
       /** 会话的活 agent。拿不到（会话还没建/已销毁）就退回攒批，不硬建 */
@@ -12066,6 +12077,35 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       bucket,
       kind: chat.kind,
     });
+    /**
+     * U34 批 3：本轮真中止用的 AbortController（`onSteer` 命中时 `.abort()`，
+     * 经 `turns.run({ signal })` 落到 `agent.cancel({ kind: 'user' })`）。
+     * 放在 `try` 之前、`begin` 之后：`finally` 里要按同一引用清理。
+     */
+    const turnAbort = new AbortController();
+    turnAborts.set(tcKey, turnAbort);
+    /**
+     * U34 批 3：打断/中止路径下「已 qq_send 发出的段」只补记一次 bot 日记
+     * （用户确实看到了，不撤回）。丢弃分支（shouldDiscard）与 catch 静默分支
+     * （aborted 等）走同一口径；`sentJournalRecorded` 防重复记账。
+     */
+    let sentJournalRecorded = false;
+    const recordSentSegments = () => {
+      if (sentJournalRecorded) return;
+      const sent = sid ? qqTurn.get(sid) : null;
+      if (!(sent?.parts > 0)) return;
+      sentJournalRecorded = true;
+      try {
+        const sentText = sent.texts?.length ? sent.texts.join('\n') : '';
+        const sentFileNote = (sent.fileNames ?? []).length
+          ? `（发了文件：${sent.fileNames.join('、')}）`
+          : '';
+        const sentJournal = [sentText, sentFileNote].filter(Boolean).join('\n');
+        if (sentJournal) journalAdd(payload, chat, sentJournal, 'bot');
+      } catch (e) {
+        log.debug(`已发段记账失败（不影响打断）：${e?.message ?? e}`);
+      }
+    };
     let sid = '';
     let restore = null;
     /**
@@ -12556,6 +12596,19 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
          * 只给「有人在等回复」的普通消息轮；主动搭话/系统轮不开，见 `turn.js:EMPTY_THINKING_RETRY`。
          */
         retryEmptyThinking: true,
+        /** U34 批 3：真中止信号（onSteer 命中且 hard 开时由宿主 abort） */
+        signal: turnAbort.signal,
+        /**
+         * U34 批 3：标签读取——每条 assistant/message 拼 thinking + 正文解析
+         * `<interruptible>`；只有 `false` 收紧（`null` / `true` 不动：`true`
+         * 不能解锁宿主锁定，`markInterruptible` 也只收紧）。
+         */
+        onAssistantMessage: (info) => {
+          try {
+            const tag = parseInterruptibleTag(`${String(info?.thinking ?? '')}\n${String(info?.text ?? '')}`);
+            if (tag === false) turnControl.markInterruptible(tcKey, false);
+          } catch {}
+        },
       });
 
       /**
@@ -12851,6 +12904,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       if (turnControl.shouldDiscard(tcKey) || e?.kind === 'interrupted' || e?.kind === 'aborted') {
         log.debug('上一轮已被新消息打断，错误静默');
         try { turnControl.setStage(tcKey, 'done'); } catch {}
+        /** U34 批 3：abort 走 catch 静默时，abort 前已 qq_send 发出的段仍补记一次 */
+        recordSentSegments();
         return;
       }
       /** U03：凭据失效翻译成 ModelUnavailable（下一次 agentFor 会直接拦住） */
@@ -12988,6 +13043,10 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        */
       try {
         turnControl.finish(tcKey);
+      } catch {}
+      /** U34 批 3：清掉本轮 AbortController（同引用才删，避免误删下一轮） */
+      try {
+        if (turnAborts.get(tcKey) === turnAbort) turnAborts.delete(tcKey);
       } catch {}
       /**
        * 照 aurabot 的 release()：这一轮（含回话落盘）真的结束了，

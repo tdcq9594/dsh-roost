@@ -246,10 +246,18 @@ export function createTurnRunner({ ctx, log = () => { }, timeoutSec = 150, upstr
     function clearTurnTimers(w) {
         if (!w)
             return;
-        for (const k of ['timer', 'remindTimer', 'idleTimer', 'hardTimer']) {
+        for (const k of ['timer', 'remindTimer', 'idleTimer', 'hardTimer', 'abortTimer']) {
             if (w[k])
                 clearTimeout(w[k]);
             w[k] = null;
+        }
+        /** U34 批 3：正常收尾/销毁时解绑 abort 监听，避免旧轮监听误伤后续轮 */
+        if (w.signal && w.onAbort) {
+            try {
+                w.signal.removeEventListener('abort', w.onAbort);
+            }
+            catch { }
+            w.onAbort = null;
         }
     }
     /**
@@ -411,6 +419,18 @@ export function createTurnRunner({ ctx, log = () => { }, timeoutSec = 150, upstr
                     w.afterToolText = '';
                 }
                 const t = textOf(d.message);
+                /**
+                 * U34 批 3：每条 assistant/message（含只有工具调用、没有正文的那条）
+                 * 都通知宿主——模型可能把 `<interruptible value="false"/>` 写在工具调用
+                 * 前那段思考/正文里，所以必须在 `if (!t) return;` 之前调用。
+                 * 回调抛错必须吞掉：这个 observer 抛出去会变成 DSH fatal。
+                 */
+                try {
+                    w.onAssistantMessage?.({ turn: d.turn, step: d.step, thinking: th, text: t, toolCall });
+                }
+                catch (e) {
+                    logger.warn(`onAssistantMessage 回调异常（已吞掉）：${e?.message ?? e}`);
+                }
                 // 只有工具调用的消息没有正文：不算说话，但上面的 sawToolCall 已经记下
                 if (!t)
                     return;
@@ -430,6 +450,13 @@ export function createTurnRunner({ ctx, log = () => { }, timeoutSec = 150, upstr
                 const d = event.data || {};
                 const w = waiters.get(sid);
                 if (!w)
+                    return;
+                /**
+                 * U34 批 3 串轮守卫：旧轮迟到的 turn/end 不得 finish/reject 新 waiter。
+                 * `w.turn < 0`（新 waiter 还没见过 assistant/message）维持现状接受，
+                 * 避免无正文轮挂到超时。
+                 */
+                if (w.turn >= 0 && d.turn !== undefined && d.turn !== w.turn)
                     return;
                 /**
                  * 只认「这一轮」的文本，上一轮残留的不要。取哪一份要看这一轮的形态：
@@ -553,7 +580,13 @@ export function createTurnRunner({ ctx, log = () => { }, timeoutSec = 150, upstr
      *   模型这才「看得见」图，否则它只看到一行「（发了一张图）」。
      * @returns {Promise<string>} AI 的最终文本
      */
-    async function run(agent, text, { source = { kind: 'roost' }, images = [], timeoutMs = 0, flush = true, retryEmptyThinking = false } = {}) {
+    async function run(agent, text, { source = { kind: 'roost' }, images = [], timeoutMs = 0, flush = true, retryEmptyThinking = false, signal = null, onAssistantMessage = null } = {}) {
+        /**
+         * U34 批 3：signal 已经 aborted → 不创建 waiter、不投递 followup，直接拒。
+         */
+        if (signal?.aborted === true) {
+            throw Object.assign(new Error('这一轮已被新消息打断'), { kind: 'aborted' });
+        }
         /**
          * 单次尝试的超时。
          *
@@ -581,6 +614,10 @@ export function createTurnRunner({ ctx, log = () => { }, timeoutSec = 150, upstr
             const sid = String(agent?.session?.id ?? agent?.sessionId ?? '');
             if (!sid)
                 throw new Error('拿不到 DSH 会话 id，没法投递');
+            /** U34 批 3：重试等待期间被 abort → 不再投递下一轮 */
+            if (signal?.aborted === true) {
+                throw Object.assign(new Error('这一轮已被新消息打断'), { kind: 'aborted' });
+            }
             if (waiters.has(sid)) {
                 // 同一会话同时只跑一轮：DSH 那边也是一轮一轮来的，并发投递会乱
                 throw Object.assign(new Error('这个会话上一轮还没结束'), { kind: 'busy' });
@@ -590,6 +627,11 @@ export function createTurnRunner({ ctx, log = () => { }, timeoutSec = 150, upstr
                     turn: -1, text: '', merged: '', sawToolCall: false,
                     afterToolCount: 0, afterToolText: '', thinking: '', resolve, reject,
                     timer: null, remindTimer: null, idleTimer: null, hardTimer: null,
+                    abortTimer: null,
+                    aborted: false,
+                    onAssistantMessage,
+                    signal: signal || null,
+                    onAbort: null,
                     longTask: useLong,
                     agent,
                     chatId: String(source?.chatId ?? ''),
@@ -607,6 +649,56 @@ export function createTurnRunner({ ctx, log = () => { }, timeoutSec = 150, upstr
                     spoke: false,
                 };
                 waiters.set(sid, w);
+                /**
+                 * U34 批 3：挂 abort 监听（投递 followup 之前）。
+                 *
+                 * abort 只标 `w.aborted` + 调一次 `agent.cancel({ kind: 'user' })`
+                 * （不传 keepInbox = 清空 inbox，对齐 DSH 契约与拍板 ⑤），**不立即
+                 * finish**：等 DSH 落 `turn/end{kind:'aborted'}` 走现有收尾；8 秒没来
+                 * 才强制 finish（兜底），避免旧 turn/end 迟到串到下一个 waiter。
+                 * 没有 `cancel`（老 DSH / 假 agent）不抛，同样等 `turn/end` 收尾。
+                 */
+                if (signal) {
+                    const onAbort = () => {
+                        try {
+                            const cur = waiters.get(sid);
+                            if (!cur || cur !== w || w.finished)
+                                return;
+                            w.aborted = true;
+                            if (typeof agent?.cancel === 'function') {
+                                try {
+                                    agent.cancel({ kind: 'user' });
+                                }
+                                catch (e) {
+                                    logger.warn(`agent.cancel 调用失败（继续等 turn/end 收尾）：${e?.message ?? e}`);
+                                }
+                            }
+                            w.abortTimer = setTimeout(() => {
+                                const c = waiters.get(sid);
+                                if (!c || c !== w || c.finished)
+                                    return;
+                                logger.warn('abort 后 8 秒内未等到 turn/end，强制收尾');
+                                finish(sid, false, '', { kind: 'aborted' });
+                            }, 8000);
+                            w.abortTimer.unref?.();
+                        }
+                        catch (e) {
+                            logger.warn(`abort 处理异常（已吞掉）：${e?.message ?? e}`);
+                        }
+                    };
+                    w.onAbort = onAbort;
+                    if (signal.aborted === true) {
+                        onAbort();
+                    }
+                    else {
+                        try {
+                            signal.addEventListener('abort', onAbort, { once: true });
+                        }
+                        catch (e) {
+                            logger.warn(`注册 abort 监听失败（已吞掉）：${e?.message ?? e}`);
+                        }
+                    }
+                }
                 if (!useLong) {
                     w.timer = setTimeout(() => {
                         finish(sid, false, '', { kind: 'timeout' });

@@ -203,25 +203,38 @@ test('T12 onSteer：tryInterrupt 在 turns.steer 之前，命中分支 return fa
 });
 
 /* ------------------------------------------------------------------ */
-/* T13 只动主对话轮：其它 turns.run 不传 signal / onAssistantMessage     */
+/* T13 批 3 契约：只有主对话轮带 signal / onAssistantMessage             */
 /* ------------------------------------------------------------------ */
 
-test('T13 只有主对话轮：不传 signal / onAssistantMessage；turns.run( 调用点不少于基线 10 处', () => {
+test('T13 批 3 契约：主对话轮 turns.run 必带 signal 与 onAssistantMessage；其余调用点不传', () => {
   const calls = [...HOST.matchAll(/turns\.run\s*\(/g)].map((m) => m.index);
   assert.ok(calls.length >= 10, `turns.run( 调用点 ${calls.length} 处，少于基线 10 处（是不是误删了别的轮）`);
-  /** 每个调用点附近 500 字符内都不得出现 signal: / onAssistantMessage（批 3 才接） */
-  for (const at of calls) {
-    const win = HOST.slice(at, at + 500);
-    assert.ok(!/signal\s*:/.test(win), `turns.run 调用点附近不得出现 signal:（@${at}）`);
-    assert.ok(!win.includes('onAssistantMessage'), `turns.run 调用点附近不得出现 onAssistantMessage（@${at}）`);
-  }
-  /** 全文件也不该有：批 3 之前 host 不接 signal / 回调 */
-  assert.ok(!/signal\s*:/.test(HOST), 'host 全文件不应出现 signal:');
-  assert.ok(!HOST.includes('onAssistantMessage'), 'host 全文件不应出现 onAssistantMessage');
-  /** 主对话轮调用仍是原来的形状（不带 signal） */
+  /** 主对话轮调用必须带 signal: turnAbort.signal 与 onAssistantMessage */
   const ht = handleTurnSeg();
-  const mainCall = between(ht, 'const rawReply = await turns.run(agent, text, {', 'retryEmptyThinking: true,', '主对话轮 turns.run：');
-  assert.ok(!mainCall.includes('signal:'), '主 turns.run 本批（路线 B）不接 signal');
+  const mainCall = between(ht, 'const rawReply = await turns.run(agent, text, {', '});', '主对话轮 turns.run：');
+  assert.match(mainCall, /signal:\s*turnAbort\.signal/, '主 turns.run 必须传 signal: turnAbort.signal');
+  assert.ok(mainCall.includes('onAssistantMessage'), '主 turns.run 必须传 onAssistantMessage');
+  /** 其余调用点附近 500 字符内仍不得出现 signal: / onAssistantMessage */
+  const mainAbs = HOST.indexOf('const rawReply = await turns.run(agent, text, {');
+  assert.ok(mainAbs >= 0, '找不到主对话轮 turns.run 的绝对位置');
+  const mainCallAt = calls.find((at) => at > mainAbs && at < mainAbs + 120);
+  assert.ok(mainCallAt !== undefined, 'turns.run( 计数里应包含主对话轮');
+  for (const at of calls) {
+    if (at === mainCallAt) continue;
+    const win = HOST.slice(at, at + 500);
+    assert.ok(!/signal\s*:/.test(win), `其余 turns.run 调用点附近不得出现 signal:（@${at}）`);
+    assert.ok(!win.includes('onAssistantMessage'), `其余 turns.run 调用点附近不得出现 onAssistantMessage（@${at}）`);
+  }
+  /** onSteer 命中分支：hard 开才 abort 当前轮（批 3） */
+  const steer = onSteerSeg();
+  const hitAt = steer.indexOf('if (hit.interrupted)');
+  assert.ok(hitAt >= 0, '找不到 hit.interrupted 分支');
+  const hitSeg = steer.slice(hitAt, steer.indexOf('return false;', hitAt));
+  assert.ok(hitSeg.includes('hardEnabled()'), 'onSteer 命中分支要判 hardEnabled()');
+  assert.ok(hitSeg.includes('.abort()'), 'onSteer 命中分支要 abort 当前轮');
+  /** 反向对照：删掉主调用的 signal 后不应再匹配 */
+  const fakeMain = mainCall.replace(/signal:\s*turnAbort\.signal/, '');
+  assert.ok(!/signal:\s*turnAbort\.signal/.test(fakeMain), '反向对照：删掉 signal 后不应再匹配');
 });
 
 /* ------------------------------------------------------------------ */
