@@ -38,6 +38,8 @@ const EXT_MANAGE_OPS = Object.freeze([
     'extensions.market.updateAll',
     'extensions.market.source',
     'extensions.clients.list', 'extensions.clients.create', 'extensions.clients.revoke',
+    /** 074：重试扩展预热（会触发装载，跨扩展管理面）——与市场/客户端同归 ext:manage */
+    'extensions.retry',
 ]);
 /** 只读的宿主状态：`state:read` 就够（和 `/v1/state` 同口径）。 */
 const STATE_READ_OPS = Object.freeze([

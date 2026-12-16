@@ -16,6 +16,31 @@
  */
 import { isValidOrigin, normalizeOrigin, roomKeyOf } from './subscriptions.js';
 
+/**
+ * 把扩展给的会话（允许只写 `{ type, id }`）与宿主当前机器人身份合并成一个**新对象**。
+ *
+ * `platform` / `botId` / `selfId` 显式非空值永远优先，缺省才按 `identity` 补齐；
+ * 其余字段（`type` / `id` / `binding` / `mode` / `memberId`）原样带上，由后续
+ * `isValidOrigin` / `normalizeOrigin` 校验与规范化。不改入参。
+ */
+function fillOrigin(raw: any, identity: any): any {
+  const r = isPlainObject(raw) ? raw : {};
+  const id = isPlainObject(identity) ? identity : {};
+  const pick = (k: string): string =>
+    String(r[k] ?? '').trim() || String(id[k] ?? '').trim();
+  const out: any = {
+    platform: pick('platform'),
+    botId: pick('botId'),
+    selfId: pick('selfId'),
+    type: r.type,
+    id: r.id,
+  };
+  if (r.binding !== undefined) out.binding = r.binding;
+  if (r.mode !== undefined) out.mode = r.mode;
+  if (r.memberId !== undefined) out.memberId = r.memberId;
+  return out;
+}
+
 /** 来源 id：小写字母开头，2–48 位，只含小写字母数字与 `_` / `-`。 */
 const SOURCE_ID_RE = /^[a-z][a-z0-9_-]{1,47}$/;
 /** feature id：字母数字开头，1–64 位，可含 `_` / `-` / `.`。 */
@@ -58,6 +83,7 @@ function cloneReportRow(r: any) {
 export function createSubscriptionApiHooks({
   hubOf = null,
   log = () => {},
+  identityOf = () => null,
 }: any = {}) {
   /** sourceId -> owner extId（只存内存；注销 / 卸载时清理） */
   const owners = new Map<string, string>();
@@ -72,8 +98,21 @@ export function createSubscriptionApiHooks({
   };
   const extIdOf = (client: any): string => String(client?.extId ?? '').trim();
 
+  /**
+   * 每次请求现取一次宿主身份（不缓存：重启 / 重连换 bot 后身份会变）。
+   * 取不到或抛错一律视为 `{}`，按「补不齐仍拒绝」处理，不让请求 500。
+   */
+  const resolveIdentity = (): any => {
+    try {
+      const got = typeof identityOf === 'function' ? identityOf() : null;
+      return isPlainObject(got) ? got : {};
+    } catch {
+      return {};
+    }
+  };
+
   /** 校验并规范化 features；返回 `{ ok, features }` 或 `{ ok:false, message }` */
-  const parseFeatures = (raw: any): { ok: true; features: any[] } | { ok: false; message: string } => {
+  const parseFeatures = (raw: any, identity: any): { ok: true; features: any[] } | { ok: false; message: string } => {
     if (!Array.isArray(raw) || raw.length === 0) {
       return { ok: false, message: 'features 必须是非空数组' };
     }
@@ -109,13 +148,14 @@ export function createSubscriptionApiHooks({
           return { ok: false, message: `feature「${fid}」的 origins 最多 ${MAX_ORIGINS_PER_FEATURE} 个` };
         }
         for (const o of f.origins) {
-          if (!isValidOrigin(o)) {
+          const filled = fillOrigin(o, identity);
+          if (!isValidOrigin(filled)) {
             return {
               ok: false,
-              message: `feature「${fid}」的 origins 含非法会话（需合法五元组 platform / botId / selfId / type / id）`,
+              message: `feature「${fid}」的 origins 含非法会话（需 type / id 与 platform / botId / selfId；后三项宿主可补齐，由当前身份补不齐时仍拒绝）`,
             };
           }
-          origins.push(normalizeOrigin(o));
+          origins.push(normalizeOrigin(filled));
         }
       }
       features.push({
@@ -168,7 +208,7 @@ export function createSubscriptionApiHooks({
           }
         }
 
-        const parsed: any = parseFeatures(body?.features);
+        const parsed: any = parseFeatures(body?.features, resolveIdentity());
         if (!parsed.ok) return bad(parsed.message);
         const features = parsed.features;
 
@@ -226,8 +266,9 @@ export function createSubscriptionApiHooks({
         if (!feature) return bad('notice.feature 必填');
         const key = typeof notice.key === 'string' ? notice.key.trim() : '';
         if (!key || key.length > 200) return bad('notice.key 必填且不超过 200 字');
-        if (!isValidOrigin(notice.source)) {
-          return bad('notice.source 必须是合法会话五元组（platform / botId / selfId / type / id）');
+        const filledSource = fillOrigin(notice.source, resolveIdentity());
+        if (!isValidOrigin(filledSource)) {
+          return bad('notice.source 必须是合法会话（type / id 必填；platform / botId / selfId 可省略由宿主补齐，补不齐仍拒绝）');
         }
         if (notice.content === undefined || notice.content === null
           || (typeof notice.content !== 'object' && typeof notice.content !== 'string')
@@ -258,7 +299,7 @@ export function createSubscriptionApiHooks({
           feature,
           key,
           content: notice.content,
-          source: normalizeOrigin(notice.source),
+          source: normalizeOrigin(filledSource),
           ...(notice.expiresAt !== undefined ? { expiresAt: notice.expiresAt } : {}),
           ...(distribution !== undefined ? { distribution } : {}),
         };
