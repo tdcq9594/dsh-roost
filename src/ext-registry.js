@@ -19,6 +19,8 @@ import { basename, join, resolve } from 'node:path';
 import { dataDir, sharedDir } from './config.js';
 import { normalizeUiSpec } from './ext-ui.js';
 import { normalizeConfigSpec } from './ext-config.js';
+/** U52：扩展间依赖声明（`requires`）的形状 / id 校验；版本范围与已装校验在 `ext-requires` 的其余导出。 */
+import { normalizeRequires } from './ext-requires.js';
 /**
  * 令牌与扩展的启停判据统一走 `toggle.js`：`api-clients.json` 可手改，
  * 写成字符串 `"false"` 时 `=== false` 判不出来 —— 这里是**鉴权**路径，
@@ -214,6 +216,16 @@ export function validateManifest(raw, { expectedId } = {}) {
             if (bad.length)
                 errors.push(`scopes 含未知项：${bad.join('、')}（允许：${EXT_ALLOWED_SCOPES.join('、')}）`);
         }
+    }
+    /**
+     * U52：扩展间依赖声明。这里只校验形状与 id（含不能依赖自身）；版本范围
+     * 语法由 `satisfiesVersion` 兜底（解析不了就是不满足），不在安装时拒收新写法，
+     * 也**不检查依赖是否已装**（安装顺序自由，预热 / 卸载时才判）。
+     */
+    if (m.requires !== undefined) {
+        const req = normalizeRequires(m.requires, m.id);
+        if (!req.ok)
+            errors.push(...req.errors.map((e) => `requires：${e}`));
     }
     /**
      * 四形态与「接管内置能力」声明（2026-11-14 全放开配套）。
