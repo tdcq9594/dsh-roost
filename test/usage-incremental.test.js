@@ -334,3 +334,58 @@ test('9) _reset() 之后重新记录：从盘上重新加载，既不重复挂�
   assert.equal(u.record({ chatId: 'g1', usage: u1(520) }), true);
   assert.equal(u.summary({ days: 1 }).total.uncached, 1220);
 });
+
+/* ---------------- 10/11. 088-1 来源维度：带 sources 落盘仍受控 ---------------- */
+
+test('10) 带 sources/sourceExts 的一轮：写盘量仍 < 32 KB，只写当天，裁剪保留来源', () => {
+  const manyDir = mkTmp();
+  seedLedger(manyDir, 365);
+  const many = measureRound(manyDir); // 不传 source 也写 sources.chat（缺省按 chat）
+  console.log(`[088-1] 365 天账本带 sources 一轮写 ${many.bytes} B（${many.parts.map((p) => `${p.file}=${p.bytes}B`).join(' + ')}）`);
+  assert.ok(many.bytes < 32 * 1024, `带 sources 一轮应 < 32 KB，实际 ${many.bytes}`);
+  const todaySaved = readJson(dayFileOf(manyDir, localDay()));
+  assert.ok(todaySaved.sources && todaySaved.sources.chat, '当天日文件应带 sources.chat');
+  assert.equal(todaySaved.sources.chat.total.uncached, 1000);
+
+  // 只写当天：其它日文件哈希/mtime 不变，且写的是带来源的当天
+  const dir = mkTmp();
+  const days = seedLedger(dir, 10);
+  const u = createUsage({ file: usageFileOf(dir) });
+  u.summary({ days: 1 });
+  const before = snapshotDays(dir, days);
+  assert.equal(u.record({ chatId: 'r1', source: 'review', extId: 'ext-a', model: 'deepseek-chat', usage: u1(200) }), true);
+  const after = snapshotDays(dir, days);
+  for (const d of days) {
+    if (d === localDay()) continue;
+    assert.equal(after[d].hash, before[d].hash, `${d} 内容不应变`);
+    assert.equal(after[d].mtimeMs, before[d].mtimeMs, `${d} mtime 不应变`);
+  }
+  const saved = readJson(dayFileOf(dir, localDay()));
+  assert.equal(saved.sources.review.total.uncached, 200);
+  assert.equal(saved.sourceExts['ext-a'].uncached, 200);
+  assert.equal(saved.chats.r1, undefined, 'review 不进 chats');
+
+  // 裁剪保留 sources
+  const cutDir = mkTmp();
+  seedLedger(cutDir, 8);
+  const cut = createUsage({ file: usageFileOf(cutDir), keepDays: 5 });
+  cut.record({ chatId: 'g1', source: 'system', usage: u1(100) });
+  const left = fs.readdirSync(daysDirOf(cutDir)).filter((n) => /^\d{4}-\d{2}-\d{2}\.json$/.test(n)).sort();
+  assert.equal(left.length, 5, '只留最新 5 天');
+  const s = cut.summary({ days: 8 });
+  assert.ok(s.bySource && s.bySource.system, '裁剪后来源仍在');
+  assert.equal(s.bySource.system.uncached, 100);
+});
+
+test('11) 旧格式日文件汇总归 unknown（不迁移不猜来源）', () => {
+  const dir = mkTmp();
+  seedLedger(dir, 3);
+  migrateNow(dir);
+  const u = createUsage({ file: usageFileOf(dir) });
+  const s = u.summary({ days: 3 });
+  assert.ok(s.bySource && typeof s.bySource === 'object', 'summary 应含 bySource');
+  assert.deepEqual(Object.keys(s.bySource), ['unknown']);
+  for (const k of ['uncached', 'cacheRead', 'cacheWrite', 'output', 'turns']) {
+    assert.equal(s.bySource.unknown[k], s.total[k], `unknown.${k} === total.${k}`);
+  }
+});

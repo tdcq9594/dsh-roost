@@ -12890,7 +12890,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             globalSel: ctx.get?.('agentDefaultModel')?.currentSelection?.() || null,
           });
           /** 4.5 流水层：用量按人格再记一桶，原 total/chats 结构不动 */
-          usage.record({ chatId: chat.chatId, usage: cp.usage, model: msel?.model || '', personaId: personaByChat.get(chat.chatId) || '' });
+          usage.record({ chatId: chat.chatId, usage: cp.usage, model: msel?.model || '', personaId: personaByChat.get(chat.chatId) || '', source: 'chat' });
         } catch (e) {
           log.debug(`用量记账失败（不影响对话）：${e?.message ?? e}`);
         }
