@@ -16,6 +16,7 @@ import { parseMoodMark } from './mood.js';
 import { parseClose, acceptClose } from './closing.js';
 import { W_EXPLICIT } from './memory.js';
 import { codeRanges, inCode } from './outbound-actions.js';
+import { stripInterruptibleTags } from './interrupt-policy.js';
 /**
  * 单条好感度标签最多推多少分（解析层的夹取上限，与 aurabot v2 同口径）。
  *
@@ -92,7 +93,12 @@ export function createMarkerApplier({ memory, journal, self, closing, mood, affi
             return '';
         };
         const aliases = aliasesOf(chatId);
-        let out = String(text ?? '');
+        /**
+         * `<interruptible>` 是给宿主看的轮次声明，**绝不能发给用户**。
+         * 出站统一在这里摘（主回复与 `qq_send` 直发都经过 `applyMemoryMarkers`）；
+         * 放在最前面，代码块占位符/后续标记解析都不会被它干扰。
+         */
+        let out = stripInterruptibleTags(String(text ?? ''));
         let touched = '';
         /**
          * 容量满时被挤掉的事实（A3）。以前「写盘成功」就等于「记住了」，
