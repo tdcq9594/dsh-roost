@@ -3219,6 +3219,17 @@ export function apply(ctx) {
      * 传 getter 而不是值：面板改完立刻生效，不要求重启进程。
      */
     scriptCfg: () => cfg.scripts,
+    /**
+     * 索引验签（U57）：默认开（`marketVerify !== false`），公钥留空用内置
+     * `ext-trust` 的 `EMBEDDED_PUBKEY`。传 getter：面板改完立刻生效。
+     * 官方索引暂无 `.sig` 时自动降级放行并留 `signatureState()`。
+     */
+    trustCfg: () => ({
+      verify: cfg.extensions?.marketVerify !== false,
+      pubkey: String(cfg.extensions?.marketPubkey || ''),
+    }),
+    /** 安装状态机（先禁用 → 校验清单 → 通过才启用）改 `ext:<id>` 的 enabled */
+    clientStore: extClientStore,
   });
   const extPanel = createExtPanel({
     dir: dataDir(), extRoot: sharedDir(), registry: extRegistry, clientStore: extClientStore,

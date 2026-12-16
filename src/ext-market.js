@@ -22,6 +22,7 @@ import { assertSafeUrl } from './ssrf.js';
 import { join } from 'node:path';
 import { dataDir } from './config.js';
 import { EXT_ID_RE, MANIFEST_FILE, sensitiveScopesOf } from './ext-registry.js';
+import { verifyIndexWithSig, settleInstallClient } from './ext-trust.js';
 import { hashDir, extractTarGz, pickSubtree, writeFiles, rmrfSync } from './ext-bundle.js';
 import { normalizeTags, categoryOf, filterMarketRows, facetsOf, phaseView } from './market-browse.js';
 import { deriveTier, riskLines, installNotice } from './ext-tier.js';
@@ -660,12 +661,28 @@ ssrf = {},
 /**
  * 索引验签钩子（`({url, text}) => {ok, why}`）。
  *
- * 默认 `null` = 不验签。方案 §10.1 6.3 要求「全量 `sign-index --verify` →
- * **单独问主人** → 打开 `EMBEDDED_ENFORCE`」，在那之前不自行加验签拦截；
- * 这里先把接线点留好：6.3 打开时注入一个复用框架 `trust.js` 同算法的验签器，
- * 失败即拒装。当前不注入 = 只靠 https + sha256 两道，属已知边界（台账已记）。
+ * 注入时按旧契约调用（测试 / 自定义验签器），行为不变。
+ * **不注入时（默认）走 `ext-trust.ts` 的 `verifyIndexWithSig`**：
+ * 默认开启验签；官方索引当前没有 `.sig` → 缺失降级放行并记状态；
+ * 签名存在但验签失败 → `VERIFY_FAILED` 拒绝且不换源。
  */
-verifyIndex = null, registry, extGroups = null, extPatch = null, capStore = null, 
+verifyIndex = null, 
+/**
+ * 索引信任配置 getter：`() => ({ verify: true, pubkey: '' })`。
+ *
+ * 风格同 `marketCfg` / `ssrf`：每次取索引现读，面板改完不用重启。
+ * 不传 = 视为「未显式配置」：默认 `{ verify:true, pubkey:'' }`，但为了不破坏
+ * 既有「注入 `fetchText` 的测试 / 内嵌调用方」的请求契约（它们只应答索引
+ * 地址、会拒绝任何额外请求），这种情况下不自动去拉 `.sig`；宿主与显式
+ * 传入 `trustCfg` 的调用方一律默认开启。
+ */
+trustCfg = null, 
+/**
+ * 客户端记录存储（`ext-registry.js` 的 `createClientStore`）：安装状态机
+ * 「先禁用 → 校验清单 → 通过才启用」要改 `ext:<id>` 的 `enabled`。
+ * 不传 = 不做状态机（旧行为，既有测试零影响）。
+ */
+clientStore = null, registry, extGroups = null, extPatch = null, capStore = null, 
 /**
  * 更新已装扩展时，等 DSH 释放扩展目录的最长时间（ms）。
  * Windows 上扩展子进程的 cwd 就在 `<dataDir>/extensions/<id>/`，
@@ -753,6 +770,31 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
     /** 每次出站都重算：面板改了 SSRF 白名单 / 换了源都不该要求重启进程 */
     const guardNow = () => marketGuardOpts(readSsrf(), indexUrlNow());
     const fetchIndex = fetchText ?? ((url) => defaultFetchText(url, guardNow()));
+    /**
+     * 信任配置现读：`{ verify, pubkey }`。读失败 / 未配置按默认「验签开、
+     * 用内置公钥」处理（与「没配 = 默认开」一致，且不让一次读配置失败静默关掉验签）。
+     */
+    const trustCfgGiven = trustCfg !== null && trustCfg !== undefined;
+    const trustNow = () => {
+        let raw = null;
+        try {
+            raw = typeof trustCfg === 'function' ? trustCfg() : trustCfg;
+        }
+        catch {
+            raw = null;
+        }
+        const o = raw && typeof raw === 'object' ? raw : {};
+        return { verify: o.verify !== false, pubkey: String(o.pubkey ?? '') };
+    };
+    /**
+     * 最近一次索引签名状态（面板 / 测试 / 后续版本选择 UI 可读）：
+     * `verified` 只在签名验过时为 true；降级（missing / disabled）与失败
+     * （bad_signature / verify_failed）都如实记录，初始为 unknown。
+     */
+    let lastSig = { verified: false, reason: 'unknown', at: 0 };
+    const recordSig = (verified, reason) => {
+        lastSig = { verified: Boolean(verified), reason: String(reason || ''), at: now() };
+    };
     const downloadPkg = download
         ?? ((entry, dest, opts) => defaultDownload(entry, dest, { ...opts, guard: guardNow() }));
     const downloadScriptPkg = downloadScript
@@ -975,13 +1017,47 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
         const tryOne = async (url) => {
             const safe = assertSafeIndexUrl(url, { allowPrivate });
             const text = await fetchIndex(safe);
+            let v;
             if (typeof verifyIndex === 'function') {
-                const v = await verifyIndex({ url: safe, text });
-                if (!v?.ok) {
-                    const err = new Error(`索引验签未通过：${v?.why ?? '签名缺失或不匹配'}`);
-                    err.code = 'VERIFY_FAILED';
-                    throw err;
-                }
+                /** 显式注入的验签器：保持旧契约（返回 {ok, why}） */
+                v = await verifyIndex({ url: safe, text });
+                if (!v?.ok)
+                    recordSig(false, String(v?.reason || 'verify_failed'));
+                else
+                    recordSig(v.verified === true, String(v?.reason || (v.verified === true ? 'ok' : 'custom')));
+            }
+            else if (fetchText && !trustCfgGiven) {
+                /**
+                 * 兼容口：注入 `fetchText` 但没传 `trustCfg` 的老调用方（既有测试 /
+                 * 内嵌）只应答索引地址、对 `.sig` 会抛「不该请求这个地址」——按旧契约
+                 * 不自动拉签名（否则多一次请求会打破它们对请求序列的断言）。显式
+                 * `trustCfg`（宿主）与默认 fetch 路径都默认开启验签。
+                 */
+                v = { ok: true, verified: false, reason: 'legacy' };
+                recordSig(false, 'legacy');
+            }
+            else {
+                const tcfg = trustNow();
+                v = await verifyIndexWithSig({
+                    url: safe, text, pubkey: tcfg.pubkey, verify: tcfg.verify,
+                    fetchText: (u) => fetchIndex(u),
+                });
+                if (!v?.ok)
+                    recordSig(false, String(v?.reason || 'verify_failed'));
+                else
+                    recordSig(v.verified === true, String(v.reason || (v.verified === true ? 'ok' : 'missing')));
+            }
+            if (!v?.ok) {
+                const err = new Error(`索引验签未通过：${v?.why ?? v?.reason ?? '签名缺失或不匹配'}`);
+                err.code = 'VERIFY_FAILED';
+                throw err;
+            }
+            /**
+             * 降级（签名缺失 / 验签被关）：放行但留可见状态，warn 一次（每次取索引
+             * 只记一次）。`legacy` / `disabled` 是调用方主动选择的契约，不刷 warn。
+             */
+            if (v.verified === false && v.reason !== 'legacy' && v.reason !== 'disabled') {
+                log.warn?.(`[ext-market] 索引未验签（${v.reason || 'missing'}），已降级放行：${safe}`);
             }
             let data;
             try {
@@ -1374,6 +1450,8 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
             };
         }
         const warnings = [];
+        /** 安装状态机的回滚记录（见下方「先禁用 → 校验清单 → 通过才启用」） */
+        let clientRollback = null;
         /** 只要摘过受管块，任何出口（含抛错）都必须写回，绝不能把扩展留在离线状态 */
         let needsResume = false;
         const resume = () => {
@@ -1550,11 +1628,84 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
              * 拷出来，缓存本身不动 —— 所以同一条目可以被「确认」这一步、乃至下一次
              * 重装反复复用，直到被 `sweepPkg()` 回收。
              */
+            const priorClient = clientStore && typeof clientStore.get === 'function'
+                ? clientStore.get('ext:' + key) : null;
             const r = await installWithBusyRetry(pkgDir, source, key, { takeOver });
             if (!r.ok) {
                 if (r.reason === 'ext_busy')
                     return { ok: false, reason: r.reason, message: r.message, warnings };
                 throw new Error(r.reason || '落位失败');
+            }
+            /**
+             * 安装状态机（U57 / 审计 E-3）：**先禁用 → 校验清单 → 通过才启用**。
+             *
+             * `registry.install()` 成功后令牌与 `api.clients` 记录已就位（enabled:true），
+             * 但「装上去的清单 == 安装那一刻的清单」还没被独立核对过。这里：
+             *   1. 先把 `ext:<id>` 写成 `enabled:false`（令牌立刻验不过）；
+             *   2. `manifestStateOf()` 校安装指纹 + `read()` 确认清单可读；
+             *   3. 通过才恢复 `enabled:true`；**明确失败**保持禁用并返回 `verify_failed`。
+             * 更新场景校验异常时，finally 按 `settleInstallClient({ errored:true })`
+             * 恢复安装前的启用状态，绝不把原本启用的扩展误留禁用。
+             */
+            let verifyFailed = false;
+            if (clientStore && typeof clientStore.get === 'function' && typeof clientStore.add === 'function') {
+                const rec = clientStore.get('ext:' + key);
+                if (rec) {
+                    clientRollback = {
+                        existed: Boolean(priorClient),
+                        priorEnabled: priorClient ? priorClient.enabled !== false : false,
+                        errored: false,
+                        decided: false,
+                    };
+                    clientStore.add({ ...rec, enabled: false });
+                    let st = { ok: true, known: false };
+                    let verified = false;
+                    let errored = false;
+                    try {
+                        st = typeof registry.manifestStateOf === 'function'
+                            ? registry.manifestStateOf(key) : { ok: true, known: false };
+                        verified = !st || st.ok !== false;
+                        if (verified && typeof registry.read === 'function')
+                            verified = Boolean(registry.read(key));
+                        if (!verified)
+                            log.warn?.(`[ext-market] 扩展 ${key} 清单校验未通过：${st?.why || '清单不可读'}，保持停用`);
+                    }
+                    catch (e) {
+                        errored = true;
+                        log.warn?.(`[ext-market] 扩展 ${key} 清单校验异常：${e?.message ?? e}`);
+                    }
+                    const dec = settleInstallClient({
+                        verified,
+                        existed: clientRollback.existed,
+                        errored,
+                        priorEnabled: clientRollback.priorEnabled,
+                    });
+                    if (errored) {
+                        /** 异常路径：不在这一层定死，交 finally 按 settle 结果恢复 */
+                        clientRollback.errored = true;
+                        verifyFailed = true;
+                    }
+                    else if (dec.enabled) {
+                        const cur = clientStore.get('ext:' + key) ?? rec;
+                        clientStore.add({ ...cur, enabled: true });
+                        clientRollback.decided = true;
+                    }
+                    else {
+                        /** 校验明确失败：保持 enabled:false，不恢复 */
+                        verifyFailed = true;
+                        clientRollback.decided = true;
+                    }
+                }
+            }
+            if (verifyFailed) {
+                const tail = clientRollback?.errored
+                    ? (clientRollback.existed && clientRollback.priorEnabled
+                        ? '清单校验异常，已恢复安装前的启用状态；请重试安装'
+                        : '清单校验异常，扩展保持停用；请重试安装')
+                    : (clientRollback?.existed
+                        ? `扩展「${key}」清单校验未通过，已停用（重新安装可恢复）`
+                        : `扩展「${key}」清单校验未通过，未启用（重新安装可恢复）`);
+                return { ok: false, reason: 'verify_failed', message: tail, warnings };
             }
             setPhase('finalize', '正在写权限组与受管块', key);
             if (extGroups) {
@@ -1592,6 +1743,28 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
             return { ok: false, reason: 'install_failed', message: `安装失败：${e?.message ?? e}`, warnings };
         }
         finally {
+            /**
+             * 安装状态机的异常退出兜底：校验过程抛错等异常路径下，更新场景要把
+             * 安装前本已启用的旧记录恢复为启用（校验明确失败时 `decided=true`，不恢复）。
+             */
+            if (clientRollback && !clientRollback.decided && clientRollback.errored) {
+                try {
+                    const dec = settleInstallClient({
+                        verified: false,
+                        existed: clientRollback.existed,
+                        errored: true,
+                        priorEnabled: clientRollback.priorEnabled,
+                    });
+                    if (dec.action === 'restore') {
+                        const cur = clientStore?.get?.('ext:' + key);
+                        if (cur)
+                            clientStore.add({ ...cur, enabled: true });
+                    }
+                }
+                catch (e) {
+                    log.warn?.(`[ext-market] 扩展 ${key} 的客户端启用状态恢复失败：${e?.message ?? e}`);
+                }
+            }
             resume(); // 幂等：正常路径已写回就不再动
             /**
              * **只清 `.part`**。以前这里是 `rmrfSync(staging)`，把刚下好的整包删掉，
@@ -1858,9 +2031,16 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
              * 用户得知道目录还在、以及令牌其实已经吊销了。
              */
             const backupNote = backup ? `（原目录备份在 ${backup}）` : '';
-            const base = r.partial ? `${r.message}${backupNote}` : (backup ? `已卸载${backupNote}` : '已卸载');
+            /** 非 foreign 卸载时源码已由 registry.remove 归档到 `<extensions>/.trash/<id>-<ts>/` */
+            const archivedName = r.archived ? String(r.archived).split(/[\\/]/).filter(Boolean).pop() : '';
+            const archiveNote = archivedName ? `（源码已归档到 .trash/${archivedName}）` : '';
+            const base = r.partial ? `${r.message}${backupNote}${archiveNote}`
+                : ((backup || archiveNote) ? `已卸载${archiveNote}${backupNote}` : '已卸载');
             const message = warnings.length ? `${base}；另有 ${warnings.length} 项没清干净` : base;
-            return { ok: true, id: key, warnings, backup, partial: Boolean(r.partial), message };
+            return {
+                ok: true, id: key, warnings, backup, partial: Boolean(r.partial),
+                archived: r.archived || '', message,
+            };
         }
         finally {
             running.delete(key);
@@ -1994,6 +2174,12 @@ wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { 
         dir, tmpRoot,
         /** 见上：换源 / 改全局设置前先问一句 */
         busy,
+        /**
+         * 最近一次索引签名状态：`{ verified, reason, at }`。
+         * `verified:true` 仅签名验证通过；`missing` = 索引没有 `.sig` 降级放行；
+         * `disabled` = 配置关闭；`unknown` = 还没取过索引。
+         */
+        signatureState: () => ({ ...lastSig }),
         /**
          * **getter，不是快照**。面板上换源之后不该要求重启进程，而这个字段早期
          * 是创建时算一次就固定下来的——换完源再读它，拿到的还是旧地址。
