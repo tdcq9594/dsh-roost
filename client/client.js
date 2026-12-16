@@ -20534,6 +20534,8 @@ window.__ModuleLoader__.load({
             const [forkId, setForkId] = useState('');
             const [forkName, setForkName] = useState('');
             const [forkBusy, setForkBusy] = useState(false);
+            /** 074：正在重试预热的扩展 id -> true（防连点；按 id 独立） */
+            const [extRetrying, setExtRetrying] = useState({});
             const doFork = async () => {
                 setForkBusy(true);
                 try {
@@ -20603,6 +20605,26 @@ window.__ModuleLoader__.load({
                 setDrafts(d);
                 /** 把清单原样交回去：装完要按 id 找那一行的 `configStatus`，不必再拉一次。 */
                 return r;
+            };
+            /**
+             * 074：重试一个扩展的预热（U51）。
+             * 后端只清退避 + 异步重踢，立刻回 `waiting: true`；这里刷新一次清单并提示，
+             * 结果由下一次刷新（或再次点开页面）体现。按 id 记 busy 防连点。
+             */
+            const retryExtWarm = async (id) => {
+                setExtRetrying((m) => ({ ...m, [id]: true }));
+                try {
+                    const r = await EXT_POST('extensions.retry', { id });
+                    if (r?.ok === false) {
+                        toast(r.message || '重试失败');
+                        return;
+                    }
+                    toast(`已重新触发「${id}」预热，稍后刷新查看结果`);
+                    await load();
+                }
+                finally {
+                    setExtRetrying((m) => { const n = { ...m }; delete n[id]; return n; });
+                }
             };
             /** 进扩展页就把市场拉出来，别让用户自己找「加载市场」按钮 */
             const loadSource = async () => {
@@ -21160,6 +21182,24 @@ window.__ModuleLoader__.load({
                     ? h('div', { className: 'roost-note', style: { color: 'var(--bad)', marginTop: 4 } }, `⚠ ${data.problems.length} 个扩展在目录里但清单不合格，已从列表与导航隐藏：`
                         + data.problems.map((x) => `${x.id}（${(x.errors || []).join('；')}）`).join('；')
                         + '。修好它的 plugin.json 再刷新即可。')
+                    : null,
+                /**
+                 * 074（U51）：预热 / 装载失败的扩展不能只剩 debug 日志。
+                 * 后端 `extensions.get` 顶层带 `loadErrors`（按 id 字典序），这里逐条摆错因 +
+                 * 「重试」按钮；重试走 `extensions.retry`，后端异步重踢预热。
+                 */
+                (data?.loadErrors || []).length
+                    ? h('div', { className: 'roost-note', style: { color: 'var(--bad)', marginTop: 4 } }, `⚠ ${data.loadErrors.length} 个扩展加载/预热失败：`, h('div', { className: 'roost-list' }, data.loadErrors.map((x) => h('div', {
+                        key: x.id, className: 'roost-item',
+                        style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+                    }, h('span', {
+                        className: 't',
+                        title: `阶段 ${x.phase || 'warm'} · ${new Date(Number(x.at) || 0).toLocaleString()}`,
+                    }, `${x.id}（${x.reason}）`), h('button', {
+                        type: 'button', className: 'roost-btn',
+                        disabled: extRetrying[x.id] === true,
+                        onClick: () => retryExtWarm(x.id),
+                    }, extRetrying[x.id] ? '重试中…' : '重试')))))
                     : null,
                 (data?.rows || []).length
                     ? h('div', { className: 'roost-list' }, data.rows.map((x) => h('div', { key: x.id, className: 'ext-row' }, h('span', { className: 't' }, `${x.name} · ${x.id}`, h('span', { className: 'd' }, ` · ${x.bytes} 字节 / ${x.chars} 字（单条上限 ${x.cap} 字）`), h('span', { className: 'd' }, x.foreign ? ' · 用户手写' : ' · 市场装'), x.locallyModified ? h('span', { className: 'd', style: { color: 'var(--warn)' } }, ` · ${x.label}`) : null, x.sha256Valid ? h('span', { className: 'd' }, ' · 校验和有效') : null, 

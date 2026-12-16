@@ -356,6 +356,7 @@ import { normalizeUiSpec, readUiData, UI_KINDS, UI_GROUPS } from './ext-ui.js';
 import { createUiActionQueue } from './ext-ui-actions.js';
 import { runInProcessAction, warmInProcess, readInProcessContext, isInProcessWarm, forgetInProcess, prefetchInProcessContext, scriptContextStats, setWorkerCrashHandler } from './ext-inprocess.js';
 import { createScriptSupervisor } from './ext-script-supervise.js';
+import { createExtHealth, retryDecision } from './ext-health.js';
 import { SCRIPT_ENTRY, SCRIPT_ID_RE, SCRIPT_SOURCE_FILE, hasPerm, resolveScriptRuntime, scriptRootOf, scriptsEnabled } from './ext-script-perms.js';
 import { createExtContextJoiner } from './ext-context.js';
 import * as sharedDeps from './shared-deps.js';
@@ -9894,6 +9895,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
   const warmFailedAt = new Map();
   /** 正在预热的 id，防同一轮里重复踢 */
   const warming = new Set();
+  /** 074：扩展装载 / 预热失败健康表（纯逻辑在 ext-health；host 闭包持有，无模块单例） */
+  const extHealth = createExtHealth();
 
   /**
    * 踢一次异步预热。失败只记 debug 日志，绝不往上抛——
@@ -9936,11 +9939,12 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       log: (m) => log.debug(`扩展 ${id} 预热：${m}`),
     })
       .then((r) => {
-        if (r?.ok) { warmFailedAt.delete(id); log.debug(`扩展 ${id} 上下文已预热`); }
-        else { warmFailedAt.set(id, Date.now()); log.debug(`扩展 ${id} 预热跳过：${r?.reason ?? ''}`); }
+        if (r?.ok) { warmFailedAt.delete(id); extHealth.recordOk(id); log.debug(`扩展 ${id} 上下文已预热`); }
+        else { warmFailedAt.set(id, Date.now()); extHealth.recordFail(id, r?.reason || '预热失败'); log.debug(`扩展 ${id} 预热跳过：${r?.reason ?? ''}`); }
       })
       .catch((e) => {
         warmFailedAt.set(id, Date.now());
+        extHealth.recordFail(id, e?.message ?? String(e));
         log.debug(`扩展 ${id} 预热失败：${e?.message ?? e}`);
       })
       .finally(() => warming.delete(id));
@@ -14732,7 +14736,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
              * 由上面的 `audit()` 记一行，参数内容不进日志。
              */
             case 'extensions.get': {
-              return send(res, 200, { ok: true, ...extPanel.usageRows(), status: extPanel.status() });
+              return send(res, 200, { ok: true, ...extPanel.usageRows(), status: extPanel.status(), loadErrors: extHealth.list() });
             }
             case 'extensions.usage.save': {
               const r = extPanel.saveUsage(arg?.id, arg?.usage);
@@ -14944,7 +14948,35 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
               return send(res, 200, extPanel.diagnose({ limit: Number(arg?.limit) || 20 }));
             }
             case 'extensions.status': {
-              return send(res, 200, extPanel.status());
+              return send(res, 200, { ...extPanel.status(), loadErrors: extHealth.list() });
+            }
+            /**
+             * 074：重试一个扩展的预热（U51 可恢复）。
+             *
+             * 清掉退避窗口与旧失败记录后异步重踢 `scheduleExtWarm`，**不 await**——
+             * 预热最长 30 s，等它会把 `/quick` 请求拖超时。面板拿到 `waiting: true`
+             * 后自行刷新 / 轮询。若该 id 正在预热中（`warming` 有它）就不重复踢。
+             * 写动作，走 switch 上方默认审计。
+             */
+            case 'extensions.retry': {
+              const id = String(arg?.id ?? '').trim();
+              const installed = extRegistry.list();
+              const known = installed.some((x) => x.id === id);
+              const decision = retryDecision({ id, known, warming: warming.has(id) });
+              if (!decision.ok) {
+                return send(res, 404, { ok: false, reason: 'not_found', message: '没有这个扩展' });
+              }
+              warmFailedAt.delete(id);
+              extHealth.clear(id);
+              if (decision.kick) {
+                try {
+                  const ext = installed.find((x) => x.id === id);
+                  if (ext) scheduleExtWarm(ext);
+                } catch (e) {
+                  log.debug(`扩展 ${id} 重试预热失败：${e?.message ?? e}`);
+                }
+              }
+              return send(res, 200, { ok: true, id, waiting: true });
             }
             /** 四形态总览：内建 / 进程内 / 外部 / 核心（预留）+ 各自的权限等级。只读。 */
             case 'extensions.forms': {
