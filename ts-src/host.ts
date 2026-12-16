@@ -108,6 +108,8 @@ import { createExtObserve } from './ext-observe.js';
 import { createReviewer, createReviewLog, createReviewRoutes, createReviewQueue, parseReviewModel } from './review.js';
 import { createExtAct } from './ext-act.js';
 import { createSubscriptionApiHooks } from './ext-subscriptions-hooks.js';
+/** 订阅会话别名（S4b）：别名值只在 ext-origin-alias 定义，宿主这里只取状态（ownerId / 最近授权群） */
+import { aliasOfOrigin, resolveOriginAliasSpec } from './ext-origin-alias.js';
 import { createExtPatch } from './ext-patch.js';
 import { createExtMarket, marketGuardOpts } from './ext-market.js';
 import { pickModelFor, pickReasoningEffort, pickEffortFor } from './model-pick.js';
@@ -4317,16 +4319,53 @@ export function apply(ctx) {
   }
 
   /**
+   * 订阅会话别名解析（S4b 宿主唯一口径，注入 `createSubscriptionApiHooks({ resolveOriginAlias })`）。
+   *
+   * 别名判据全在 `ext-origin-alias.ts`（`aliasOfOrigin` / `resolveOriginAliasSpec`），这里只负责
+   * 现取宿主状态（`ownerId()` / `resolveRecentGroup()`）喂给纯函数：
+   *   · 非别名（真 openid / 真群号 / 其它 type）→ **原值直通** `{ type, id }`，绝不因解析失败被丢；
+   *   · `private` + `owner` / `me` / `@owner` / `private` → 主人私聊（没配主人 → null）；
+   *   · `group` + `recent` / `recent-group` / `group:recent` → 最近说过话且有 `group_push`
+   *     授权的群（`resolveRecentGroup()` 抛错或没有 → null）；
+   *   · `group:<chatId>` → 去前缀 `{ type: 'group', id: chatId }`（剩余为空 → null）。
+   * 返回 null 只表示「命中别名但解析不到」：register 丢弃该条、publish 拒绝（400）。
+   * 只回 `{ type, id }`：`platform` / `botId` / `selfId` 交回 hooks 按 `identityOf` 补齐。
+   */
+  async function resolveOriginAlias(origin: any): Promise<{ type: string; id: string } | null> {
+    const rawType = typeof origin?.type === 'string' ? origin.type : '';
+    const rawId = typeof origin?.id === 'string' ? origin.id : '';
+    const hit = aliasOfOrigin({ type: rawType, id: rawId });
+    /** 非别名 / 非法入参：原值直通（交给 hooks 的 isValidOrigin 判） */
+    if (!hit) return { type: rawType, id: rawId };
+    let owner = '';
+    let recent = '';
+    if (hit.alias === 'owner') {
+      try { owner = String(ownerId() || '').trim(); } catch { owner = ''; }
+    } else if (hit.alias === 'recentGroup') {
+      try {
+        recent = String((await resolveRecentGroup()) || '').trim();
+      } catch (e: any) {
+        log.warn(`订阅别名：找最近授权群失败：${e?.message ?? e}`);
+        recent = '';
+      }
+    }
+    return resolveOriginAliasSpec({ type: rawType, id: rawId }, { ownerId: owner, recentGroup: recent });
+  }
+
+  /**
    * 订阅中心 S5：`/v1/subscriptions/*` 的 hook。
    *
    * `subscriptionHub` 在本函数更后面才创建（与 `embedderOf` 同一口径），
    * 这里只传闭包，请求真的到来时才求值；归属表与清理函数随 hook 实例走。
    * `identityOf` 指向 `subscriptionIdentityOf`（与 `subscriptionRoomOf` 同口径），
-   * 让扩展只写 `{ type, id }` 时由宿主补齐 `platform` / `botId` / `selfId`。
+   * 让扩展只写 `{ type, id }` 时由宿主补齐 `platform` / `botId` / `selfId`；
+   * `resolveOriginAlias` 指向本文件的别名解析（owner / recent → 真实会话）。
    */
   const subscriptionApi = createSubscriptionApiHooks({
     hubOf: () => subscriptionHub,
     identityOf: subscriptionIdentityOf,
+    /** 别名（owner / recent）的宿主状态来源；别名值本身在 ext-origin-alias.ts */
+    resolveOriginAlias,
     log: (m) => log.warn(m),
   });
 
@@ -7443,15 +7482,31 @@ export function apply(ctx) {
       try {
         const type = target?.type;
         const scene = type === 'group' ? 'group' : type === 'channel' ? 'guild' : 'c2c';
+        const targetId = String(target?.id ?? '');
         const text = typeof content?.text === 'string'
           ? content.text
           : (typeof content === 'string' ? content : '');
+        /**
+         * 群主动必须真算 `group_push` 授权（S4b 补齐；与 `/v1/say`、`/v1/send`、
+         * `resolveRecentGroup` 同一口径）：`channel.send()` 的 `hasGroupAuthz` 默认 `true`，
+         * 照默认传等于跳过官方硬前置。查授权抛错按「无授权」算——`channel.send` 会回
+         * `{ ok:false }`，这里随之返回 `{ ok:false }` 让 hub 走既有失败/重试，不崩。
+         */
+        let hasGroupAuthz = true;
+        if (scene === 'group') {
+          try { hasGroupAuthz = Boolean(memory.hasAuthz(targetId, 'group_push', aliasesOf(targetId))); }
+          catch (e: any) {
+            hasGroupAuthz = false;
+            log.warn(`订阅投递：查群授权失败 ${targetId}：${e?.message ?? e}`);
+          }
+        }
         const r: any = await sendOut({
           scene,
           /** 频道必须带 `kind:'guild'`，否则会被当成群消息打到错的官方接口 */
           kind: scene === 'guild' ? 'guild' : '',
-          target: String(target?.id ?? ''),
+          target: targetId,
           text,
+          ...(scene === 'group' ? { hasGroupAuthz } : {}),
         });
         const mid = r?.id ?? r?.messageId;
         return { ok: !r?.pending && !!r?.ok, ids: !r?.pending && r?.ok && mid ? [String(mid)] : [] };

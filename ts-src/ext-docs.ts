@@ -93,8 +93,8 @@ const ROUTE_NOTES = {
   'GET /v1/agent.list': '列出当前开着的独立会话',
   'POST /v1/llm.vision': '把 1–4 张 base64 图 + 一段提示词交给当前模型，换回一段文字（图要先经附件服务登记，所以只能在宿主做）',
   'GET /v1/whoami': '回显令牌身份（不含 hash / 明文）',
-  'POST /v1/subscriptions/register': '注册 / 更新**这个扩展自己**的订阅来源：`{ id, name, emptyHint?, features:[{ id, name, description?, identity?, origins? }] }`；来源 id 按令牌 `extId` 归属（同名被占回 403），origins 必须是合法会话五元组。`callbacks`（cancel / deduplicate）暂不支持，传了回 `unsupported`。来源只存内存，重启后需重新注册',
-  'POST /v1/subscriptions/publish': '投递一条播报：`{ source, notice:{ feature, key, content, source, expiresAt?, distribution? } }`；`source` 必须是这个扩展自己注册的来源，`notice.source` 必须是合法会话五元组。返回 `{ ok, receipts:[{ target, ids }] }`（SubDelivery），不返回其他扩展的来源，也不落正文',
+  'POST /v1/subscriptions/register': '注册 / 更新**这个扩展自己**的订阅来源：`{ id, name, emptyHint?, features:[{ id, name, description?, identity?, origins? }] }`；来源 id 按令牌 `extId` 归属（同名被占回 403）。origins 可写完整会话五元组，也可只写 `{ type, id }`（`platform` / `botId` / `selfId` 由宿主按当前 bot 身份补齐），并支持别名 `{ type:"private", id:"owner" }`（主人的私聊，也可写 `me` / `@owner` / `private`）与 `{ type:"group", id:"recent" }`（最近有 `group_push` 授权的群，也可写 `recent-group` / `group:recent`；`group:<chatId>` 去前缀按真群号用）。别名解析不到（没配主人 / 没有授权群）时该条 origin 被跳过、其余照常，全部跳过则 `origins: []`；其它非法会话仍 400。响应回显解析并补齐后的会话五元组。`callbacks`（cancel / deduplicate）暂不支持，传了回 `unsupported`。来源只存内存，重启后需重新注册',
+  'POST /v1/subscriptions/publish': '投递一条播报：`{ source, notice:{ feature, key, content, source, expiresAt?, distribution? } }`；`source` 必须是这个扩展自己注册的来源；`notice.source` 必须是合法会话（完整五元组，或只写 `{ type, id }` 由宿主补齐 `platform` / `botId` / `selfId`，同样支持别名 `{ type:"private", id:"owner" }` 与 `{ type:"group", id:"recent" }`；别名解析不到或补不齐仍 400），仅作来源标注（归属哪个会话），不是投递目标。返回 `{ ok, receipts:[{ target, ids }] }`（SubDelivery），不返回其他扩展的来源，也不落正文',
   'POST /v1/subscriptions/unregister': '注销**这个扩展自己**的来源：`{ id }`（兼容 `source` 别名）；幂等，别人的来源一律 403',
   'GET /v1/subscriptions/list': '只读返回**这个扩展自己**的来源 / feature / 目标 / 最近播报摘要（不含正文，每来源最多 20 条）；`?room=` 可按会话 roomKey 过滤目标与播报',
 };

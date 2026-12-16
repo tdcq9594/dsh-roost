@@ -13,6 +13,11 @@
  *   · **不存/不返回正文**：播报台账行本身不含 `notice.content`，list 只回摘要。
  *   · **回调不支持**：宿主没有「宿主→扩展」的调用通道，`callbacks.cancel` /
  *     `callbacks.deduplicate` 一律回 `unsupported`，`SubSource` 不挂回调。
+ *   · **别名归宿主解析（S4b）**：本模块不写死任何别名值；只调注入的
+ *     `resolveOriginAlias({ type, id })`，返回非 null 对象就用它覆盖 `type/id/platform/botId/selfId`
+ *     并按既有 identity 口径补齐；返回 null / 抛错 / 非对象 = 「解析不到」。解析不到时
+ *     **register 丢弃该条 origin**（全丢 → origins 为空数组，合法）、**publish 的 `notice.source` 仍拒绝（400）**；
+ *     非别名由宿主原值直通，绝不被丢。未注入该依赖时行为与 S4 完全一致。
  */
 import { isValidOrigin, normalizeOrigin, roomKeyOf } from './subscriptions.js';
 /**
@@ -73,7 +78,7 @@ function cloneReportRow(r) {
         binding: r?.binding,
     };
 }
-export function createSubscriptionApiHooks({ hubOf = null, log = () => { }, identityOf = () => null, } = {}) {
+export function createSubscriptionApiHooks({ hubOf = null, log = () => { }, identityOf = () => null, resolveOriginAlias = null, } = {}) {
     /** sourceId -> owner extId（只存内存；注销 / 卸载时清理） */
     const owners = new Map();
     const hub = () => (typeof hubOf === 'function' ? hubOf() : null);
@@ -102,8 +107,44 @@ export function createSubscriptionApiHooks({ hubOf = null, log = () => { }, iden
             return {};
         }
     };
-    /** 校验并规范化 features；返回 `{ ok, features }` 或 `{ ok:false, message }` */
-    const parseFeatures = (raw, identity) => {
+    /**
+     * 别名解析：把 `{ type, id }` 交给宿主注入的 `resolveOriginAlias` 解析成真实会话，
+     * 返回非 null 对象就用其 `type/id/platform/botId/selfId` 覆盖后再按既有 identity 口径补齐。
+     *
+     * 返回 `null` **只**表示「别名解析不到」→ 调用方 register 丢弃该条 / publish 拒绝；
+     * 以下情形一律视为「没有别名可解析」，原样返回补齐后的 origin（绝不丢弃）：
+     *   · 未注入 `resolveOriginAlias`（S4 旧行为，逐字节不变）；
+     *   · origin 不是 `{ type, id }` 均为字符串的普通对象（交给后续 isValidOrigin 判 400）；
+     *   · 宿主对非别名原值直通（返回同样的 `{ type, id }`）。
+     * 别名判据（哪些值算别名）只在宿主实现里，本模块不写死任何别名值。
+     * 依赖抛错或返回非对象一律当解析不到——不 500、不抛。
+     */
+    const aliasOrigin = async (raw, identity, prefilled) => {
+        const filled = prefilled !== undefined ? prefilled : fillOrigin(raw, identity);
+        if (typeof resolveOriginAlias !== 'function')
+            return filled;
+        if (!isPlainObject(raw) || typeof raw.type !== 'string' || typeof raw.id !== 'string')
+            return filled;
+        let got = null;
+        try {
+            /** 传补齐后的 `{ type, id }`（宿主自己 trim / 判别名） */
+            got = await resolveOriginAlias({ type: filled.type, id: filled.id });
+        }
+        catch {
+            got = null;
+        }
+        if (!isPlainObject(got))
+            return null;
+        /** 平台身份字段以解析结果优先（显式非 null 时），缺失再走既有 identity 补齐 */
+        const merged = { ...filled };
+        for (const k of ['type', 'id', 'platform', 'botId', 'selfId']) {
+            if (got[k] !== undefined && got[k] !== null)
+                merged[k] = got[k];
+        }
+        return fillOrigin(merged, identity);
+    };
+    /** 校验并规范化 features；返回 `{ ok, features }` 或 `{ ok:false, message }`（S4b 起 async：别名要查宿主状态） */
+    const parseFeatures = async (raw, identity) => {
         if (!Array.isArray(raw) || raw.length === 0) {
             return { ok: false, message: 'features 必须是非空数组' };
         }
@@ -140,7 +181,15 @@ export function createSubscriptionApiHooks({ hubOf = null, log = () => { }, iden
                 if (f.origins.length > MAX_ORIGINS_PER_FEATURE) {
                     return { ok: false, message: `feature「${fid}」的 origins 最多 ${MAX_ORIGINS_PER_FEATURE} 个` };
                 }
-                for (const o of f.origins) {
+                for (const rawOrigin of f.origins) {
+                    /**
+                     * 别名解析不到（`aliasOrigin` → null）→ **丢弃该条**，不 400 整单：
+                     * 其余 origin 照常注册；全部解析不到 → `origins: []`（合法，中心显示暂无目标）。
+                     * 非别名（宿主原值直通）不会走到 continue。
+                     */
+                    const o = await aliasOrigin(rawOrigin, identity);
+                    if (o === null)
+                        continue;
                     const filled = fillOrigin(o, identity);
                     if (!isValidOrigin(filled)) {
                         return {
@@ -201,7 +250,7 @@ export function createSubscriptionApiHooks({ hubOf = null, log = () => { }, iden
                         };
                     }
                 }
-                const parsed = parseFeatures(body?.features, resolveIdentity());
+                const parsed = await parseFeatures(body?.features, resolveIdentity());
                 if (!parsed.ok)
                     return bad(parsed.message);
                 const features = parsed.features;
@@ -262,8 +311,13 @@ export function createSubscriptionApiHooks({ hubOf = null, log = () => { }, iden
                 if (!key || key.length > 200)
                     return bad('notice.key 必填且不超过 200 字');
                 const filledSource = fillOrigin(notice.source, resolveIdentity());
-                if (!isValidOrigin(filledSource)) {
-                    return bad('notice.source 必须是合法会话（type / id 必填；platform / botId / selfId 可省略由宿主补齐，补不齐仍拒绝）');
+                /**
+                 * 群 / 私聊别名在 `notice.source` 同样生效（如 `{ type:'private', id:'owner' }`、
+                 * `{ type:'group', id:'recent' }`）；**解析不到不静默丢弃，仍 400**（`notice.source` 必填）。
+                 */
+                const sourceOrigin = await aliasOrigin(notice.source, resolveIdentity(), filledSource);
+                if (sourceOrigin === null || !isValidOrigin(sourceOrigin)) {
+                    return bad('notice.source 必须是合法会话（type / id 必填，可写别名 owner / recent；platform / botId / selfId 可省略由宿主补齐，补不齐或别名解析不到仍拒绝）');
                 }
                 if (notice.content === undefined || notice.content === null
                     || (typeof notice.content !== 'object' && typeof notice.content !== 'string')
@@ -294,7 +348,7 @@ export function createSubscriptionApiHooks({ hubOf = null, log = () => { }, iden
                     feature,
                     key,
                     content: notice.content,
-                    source: normalizeOrigin(filledSource),
+                    source: normalizeOrigin(sourceOrigin),
                     ...(notice.expiresAt !== undefined ? { expiresAt: notice.expiresAt } : {}),
                     ...(distribution !== undefined ? { distribution } : {}),
                 };
