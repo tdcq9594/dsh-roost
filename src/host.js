@@ -4348,13 +4348,37 @@ export function apply(ctx) {
             log: (m) => log.warn(m),
         });
         /**
+         * 宿主当前机器人身份（`platform` / `botId` / `selfId`）——订阅中心**唯一**口径。
+         *
+         * 扩展拿不到 `botId` / `selfId`，注册来源与投递播报时只写 `{ type, id }`，
+         * 由这里按当前 bot 身份补齐（`identityOf` 每次请求现取，不缓存）。
+         * 取值与 `subscriptionRoomOf` 完全一致：`bot.id` 优先，兜底 `currentBotId()`，
+         * 再兜底 `bot.appId`；`selfId` 以 `bot.appId` 优先。两处不得分叉。
+         */
+        function subscriptionIdentityOf() {
+            let b = null;
+            try {
+                b = roost.status?.()?.bot || null;
+            }
+            catch {
+                b = null;
+            }
+            const fallback = String(currentBotId() || '').trim();
+            const botId = String(b?.id || fallback || b?.appId || '').trim();
+            const selfId = String(b?.appId || b?.id || fallback || '').trim();
+            return { platform: 'qq', botId, selfId };
+        }
+        /**
          * 订阅中心 S5：`/v1/subscriptions/*` 的 hook。
          *
          * `subscriptionHub` 在本函数更后面才创建（与 `embedderOf` 同一口径），
          * 这里只传闭包，请求真的到来时才求值；归属表与清理函数随 hook 实例走。
+         * `identityOf` 指向 `subscriptionIdentityOf`（与 `subscriptionRoomOf` 同口径），
+         * 让扩展只写 `{ type, id }` 时由宿主补齐 `platform` / `botId` / `selfId`。
          */
         const subscriptionApi = createSubscriptionApiHooks({
             hubOf: () => subscriptionHub,
+            identityOf: subscriptionIdentityOf,
             log: (m) => log.warn(m),
         });
         const apiV1 = createApiV1({
@@ -7526,20 +7550,10 @@ export function apply(ctx) {
          * 先用 `normalizeOrigin` 走一遍 trim/默认值，再 `roomKeyOf`，避免空格导致不匹配。
          */
         const subscriptionRoomOf = (kind, chatId) => {
-            let b = null;
-            try {
-                b = roost.status?.()?.bot || null;
-            }
-            catch {
-                b = null;
-            }
-            const fallback = String(currentBotId() || '').trim();
-            const botId = String(b?.id || fallback || b?.appId || '').trim();
-            const selfId = String(b?.appId || b?.id || fallback || '').trim();
+            const identity = subscriptionIdentityOf();
             const origin = normalizeOrigin({
+                ...identity,
                 platform: 'qq',
-                botId,
-                selfId,
                 type: String(kind ?? '') === 'c2c' ? 'private' : 'group',
                 id: String(chatId ?? '').trim(),
             });
