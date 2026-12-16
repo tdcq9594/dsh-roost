@@ -79,6 +79,7 @@ import { createImpressionStore, buildImpressionPrompt, cleanImpression, crystall
 import { sourceStats, sceneStats } from './source-stats.js';
 import { offpeakState, shouldDeferHeavy } from './offpeak.js';
 import { createClientStore, createExtSecrets, createExtRegistry, extEnabledOf, MANIFEST_FILE } from './ext-registry.js';
+import { checkRequires, uninstallBlockers } from './ext-requires.js';
 import { guardQuickCall, PANEL_MARK } from './ext-quick-guard.js';
 import { injectShim } from './ext-page-shim.js';
 import { mountUsageSections, mountToolOutputBudget } from './ext-usage.js';
@@ -3253,6 +3254,17 @@ export function apply(ctx) {
              * 传 getter 而不是值：面板改完立刻生效，不要求重启进程。
              */
             scriptCfg: () => cfg.scripts,
+            /**
+             * 索引验签（U57）：默认开（`marketVerify !== false`），公钥留空用内置
+             * `ext-trust` 的 `EMBEDDED_PUBKEY`。传 getter：面板改完立刻生效。
+             * 官方索引暂无 `.sig` 时自动降级放行并留 `signatureState()`。
+             */
+            trustCfg: () => ({
+                verify: cfg.extensions?.marketVerify !== false,
+                pubkey: String(cfg.extensions?.marketPubkey || ''),
+            }),
+            /** 安装状态机（先禁用 → 校验清单 → 通过才启用）改 `ext:<id>` 的 enabled */
+            clientStore: extClientStore,
         });
         const extPanel = createExtPanel({
             dir: dataDir(), extRoot: sharedDir(), registry: extRegistry, clientStore: extClientStore,
@@ -10081,6 +10093,36 @@ export function apply(ctx) {
             const id = ext.id;
             if (warming.has(id))
                 return;
+            /**
+             * U52：先查扩展间依赖（纯逻辑在 `ext-requires`）。
+             *
+             * 缺失 / 被禁用 / 版本不符 / 循环依赖 → 记失败原因后直接 return，
+             * **不 `warming.add`、不调 `warmInProcess`**——补装依赖后 `extensions.retry`
+             * 清掉退避与健康记录就能重新踢；若先 add 再 return 会永久卡死。
+             * 没有 `requires` 的老扩展 `checkRequires` 直接返回 `[]`，零变化。
+             *
+             * `enabled` 口径：`extEnabledOf`（记录存在且未判关）为真算启用；还没发过
+             * 令牌记录的手写目录没有记录，按「未禁用」算启用（`extEnabledOf` 对无记录
+             * 返回 false，所以这里补一条 `!get` 的分支，与面板「停用」同一口径）。
+             */
+            const extIsEnabled = extEnabledOf(extClientStore);
+            const requiresIssues = checkRequires({
+                id,
+                manifest: ext.manifest,
+                installed: extRegistry.list().map((x) => ({
+                    id: x.id,
+                    version: x.manifest?.version,
+                    enabled: extIsEnabled(x.id) || !extClientStore.get(`ext:${x.id}`),
+                    requires: x.manifest?.requires,
+                })),
+            });
+            if (requiresIssues.length) {
+                const why = requiresIssues.map((x) => x.message).join('；');
+                warmFailedAt.set(id, Date.now());
+                extHealth.recordFail(id, why, 'requires');
+                log.debug(`扩展 ${id} 依赖未满足，跳过预热：${why}`);
+                return;
+            }
             const last = warmFailedAt.get(id);
             if (last && Date.now() - last < WARM_RETRY_MS)
                 return;
@@ -15555,6 +15597,28 @@ export function apply(ctx) {
                                 return send(res, r.ok ? 200 : 400, r);
                             }
                             case 'extensions.market.remove': {
+                                /**
+                                 * U52：被别的扩展依赖时不许先卸（返回 409）。`force` 不绕过——
+                                 * 依赖保护先于「手写目录备份后再删」的 force 语义。
+                                 * 判定在调 `extMarket.remove` 之前：拒绝时目录还没动。
+                                 */
+                                const removeId = String(arg?.id ?? '').trim();
+                                const dependents = uninstallBlockers({
+                                    id: removeId,
+                                    installed: extRegistry.list().map((x) => ({
+                                        id: x.id,
+                                        version: x.manifest?.version,
+                                        requires: x.manifest?.requires,
+                                    })),
+                                });
+                                if (dependents.length) {
+                                    return send(res, 409, {
+                                        ok: false,
+                                        reason: 'required_by',
+                                        dependents,
+                                        message: `「${removeId}」被以下扩展依赖，先卸载它们：${dependents.join('、')}`,
+                                    });
+                                }
                                 /** 手写目录要 `force`（市场会先整目录备份再删），面板二次确认后带 */
                                 const r = extMarket.remove(arg?.id, { force: arg?.force === true });
                                 /** 删掉之后「在那个扩展目录里找到过 jimp」的结论必须失效 */

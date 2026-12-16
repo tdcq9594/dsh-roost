@@ -19,6 +19,9 @@ import { basename, join, resolve } from 'node:path';
 import { dataDir, sharedDir } from './config.js';
 import { normalizeUiSpec } from './ext-ui.js';
 import { normalizeConfigSpec } from './ext-config.js';
+/** U52：扩展间依赖声明（`requires`）的形状 / id 校验；版本范围与已装校验在 `ext-requires` 的其余导出。 */
+import { normalizeRequires } from './ext-requires.js';
+import { pruneTrash } from './ext-trust.js';
 /**
  * 令牌与扩展的启停判据统一走 `toggle.js`：`api-clients.json` 可手改，
  * 写成字符串 `"false"` 时 `=== false` 判不出来 —— 这里是**鉴权**路径，
@@ -216,6 +219,16 @@ export function validateManifest(raw, { expectedId } = {}) {
         }
     }
     /**
+     * U52：扩展间依赖声明。这里只校验形状与 id（含不能依赖自身）；版本范围
+     * 语法由 `satisfiesVersion` 兜底（解析不了就是不满足），不在安装时拒收新写法，
+     * 也**不检查依赖是否已装**（安装顺序自由，预热 / 卸载时才判）。
+     */
+    if (m.requires !== undefined) {
+        const req = normalizeRequires(m.requires, m.id);
+        if (!req.ok)
+            errors.push(...req.errors.map((e) => `requires：${e}`));
+    }
+    /**
      * 四形态与「接管内置能力」声明（2026-11-14 全放开配套）。
      * 不在这里拦未知值：`ext-tier.js` 会把未知形态/未知能力按 L3 最保守处理，
      * 安装时明说「无法确认它会改什么」，比直接拒收更适合一个开放生态。
@@ -320,6 +333,13 @@ stateDir = dir,
 /** 只给 remove() 测试注入：模拟 Windows 上「内容删光但目录删不掉」的 IO 现场 */
 rmrfSync = rmrf, } = {}) {
     const root = extensionsDir(dir);
+    /**
+     * `.trash` 归档的保留份数：只留最近 20 份，超出删最旧（按目录名尾部时间戳）。
+     * 见 `archiveToTrash` / `ext-trust.ts` 的 `pruneTrash`。
+     */
+    const TRASH_KEEP = 20;
+    /** 注入了自定义 `rmrfSync`（既有测试模拟 Windows 删不掉的现场）时保持旧直接删除路径 */
+    const legacyRmrf = rmrfSync !== rmrf;
     /**
      * §3.5 ①：usage 的**唯一运行期数据源**。section 的 `text()` 每轮 assembly
      * 都会被调用，只读这张内存表（零 IO）；写盘只发生在下面的失效钩子里。
@@ -662,6 +682,50 @@ rmrfSync = rmrf, } = {}) {
             return { ok: false, reason: `落位失败，已回滚：${e?.message || e}`, code: e?.code };
         }
     }
+    /**
+     * 卸载源码归档：把整个扩展目录 **rename** 到 `<extensions>/.trash/<id>-<Date.now>/`。
+     *
+     * 为什么不是直接删：扩展源码是用户机器上唯一一份（更新后旧版就没了），
+     * 误点卸载 / 更新后想回退都只能靠它。rename 同盘是原子的，失败（跨盘
+     * EXDEV / 权限）就退回旧 `rmrfSync` 直接删并记 warn，不让归档把卸载卡死。
+     * `.trash` 是点开头目录，`list()` / `problems()` 的 `ent.name.startsWith('.')`
+     * 早就跳过它，不会当成已装扩展。
+     *
+     * @returns {string} 归档后的绝对路径；未归档（失败）返回空串
+     */
+    function archiveToTrash(id, dest) {
+        const trashRoot = join(root, '.trash');
+        try {
+            fs.mkdirSync(trashRoot, { recursive: true });
+            let stamp = Number(Date.now());
+            let target = join(trashRoot, `${id}-${stamp}`);
+            while (exists(target)) {
+                stamp += 1;
+                target = join(trashRoot, `${id}-${stamp}`);
+            }
+            fs.renameSync(dest, target);
+            /** 保留上限：清理失败不影响本次卸载（源码已归档成功） */
+            try {
+                const names = fs.readdirSync(trashRoot).filter((n) => /-\d+$/.test(n));
+                for (const name of pruneTrash(names, TRASH_KEEP)) {
+                    try {
+                        rmrfSync(join(trashRoot, name));
+                    }
+                    catch (e) {
+                        log.warn?.(`扩展回收站旧归档删不掉（${name}）：${e?.message ?? e}`);
+                    }
+                }
+            }
+            catch (e) {
+                log.warn?.(`扩展回收站清理失败（不影响本次卸载）：${e?.message ?? e}`);
+            }
+            return target;
+        }
+        catch (e) {
+            log.warn?.(`扩展 ${id} 源码归档到 .trash 失败（${e?.message ?? e}），退回直接删除`);
+            return '';
+        }
+    }
     /** 卸载：用户手写目录面板不能卸（§8.3），只有市场装的可卸。 */
     /**
      * 卸载。
@@ -679,9 +743,16 @@ rmrfSync = rmrf, } = {}) {
         const dest = pathOf(id);
         if (!exists(dest))
             return { ok: false, reason: `扩展 ${id} 不存在` };
-        if (isForeign(id) && !force) {
+        const foreignDir = isForeign(id);
+        if (foreignDir && !force) {
             return { ok: false, reason: `目录 ${id} 是用户手写的扩展，拒绝卸载（确认要删就带 force）` };
         }
+        /**
+         * 源码归档（U57）：非用户手写的扩展在删除前整目录 rename 到 `.trash/`。
+         * 手写目录的市场卸载已经由调用方先 `backupForeign` 整目录备份（两份重复），
+         * 这里沿用既有备份语义不重复归档；注入了自定义 `rmrfSync` 的测试现场保持旧路径。
+         */
+        const archived = (!foreignDir && !legacyRmrf) ? archiveToTrash(id, dest) : '';
         /**
          * Windows 上扩展进程以自己的目录当 cwd：`rmSync` 常常**删光内容、却删不掉
          * 目录本身**并抛 EPERM。以前这里直接让异常穿出去，结果是：
@@ -693,11 +764,13 @@ rmrfSync = rmrf, } = {}) {
          * 报失败且**不吊销**（否则一个还能跑的扩展会被当场废掉）。
          */
         let rmError = null;
-        try {
-            rmrfSync(dest);
-        }
-        catch (e) {
-            rmError = e;
+        if (!archived) {
+            try {
+                rmrfSync(dest);
+            }
+            catch (e) {
+                rmError = e;
+            }
         }
         /**
          * 认「清单还在不在」而不是信 rmSync 的错误码：EBUSY/EPERM 既可能是
@@ -765,6 +838,7 @@ rmrfSync = rmrf, } = {}) {
                 ok: true,
                 id,
                 partial: true,
+                archived,
                 message: `扩展 ${id} 的文件已删除，但目录还在（扩展进程可能仍在运行）。`
                     + (leftoverFiles === 0
                         ? '这是空壳，重启 DSH 后会自动清掉；'
@@ -772,7 +846,7 @@ rmrfSync = rmrf, } = {}) {
                     + '在此之前它不会出现在已装列表里，令牌与权限已一并撤销。',
             };
         }
-        return { ok: true, id };
+        return { ok: true, id, archived };
     }
     /**
      * 清单还是安装时那一份吗。
