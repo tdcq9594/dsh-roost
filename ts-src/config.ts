@@ -384,6 +384,20 @@ export const DEFAULTS = {
       hardCapSec: 1800,
     },
     /**
+     * U34 新消息打断（批 2 落地软打断；批 3 接真中止）。
+     *
+     * - `enabled`：总开关，默认开。关掉退回旧行为：新消息只按插话（steer）
+     *   或攒批排队，等上一轮说完再回（面板「新消息打断正在说的这轮」即它）。
+     * - `hard`：默认开。批 3 起为 true 时尝试 `agent.cancel` 真中止；false
+     *   只用软打断（旧轮跑完但结果丢弃）。本批行为恒为软打断。
+     *
+     * 手改配置写成字符串 `"false"` 时由 `normalizeChatInterrupt()` 归一成布尔。
+     */
+    interrupt: {
+      enabled: true,
+      hard: true,
+    },
+    /**
      * 整轮一段正文都没吐、但思考里其实写了定稿时，从思考里把那段捞出来发。
      *
      * 默认关：捞取只认「定稿 / 最终回复 / 最后 N 行」这类标记，没有标记就
@@ -2585,6 +2599,32 @@ export function normalizeReview(review) {
   return box;
 }
 
+/**
+ * U34 批 2：`chat.interrupt` 的**读盘 / 存盘兜底**。
+ *
+ * `pruneTo` 只裁键不裁值，手写 `"interrupt": { "enabled": "false" }` 会原样
+ * 留在内存里，而宿主用 `isOff()` 判它 —— 字符串 `'false'` 与布尔 `false`
+ * 必须得到同一个结论。两项都**默认开**：显式布尔 / `'true'` / `'false'`
+ * 认得出就照办；认不出的值（`1` / `'yes'` / null…）回落到默认 true，
+ * 与 `normalizeReview()` 的 `bool(v, true)` 同一口径。
+ *
+ * 就地改并返回同一个对象（若传入的不是对象则新建一份返回）。
+ */
+export function normalizeChatInterrupt(interrupt) {
+  const box = interrupt && typeof interrupt === 'object' && !Array.isArray(interrupt) ? interrupt : {};
+  const bool = (v, d) => {
+    if (typeof v === 'boolean') return v;
+    if (typeof v !== 'string') return d;
+    const s = v.trim().toLowerCase();
+    if (s === 'false') return false;
+    if (s === 'true') return true;
+    return d;
+  };
+  box.enabled = bool(box.enabled, true);
+  box.hard = bool(box.hard, true);
+  return box;
+}
+
 export function normalizeScriptsCfg(scripts) {
   const box = scripts && typeof scripts === 'object' && !Array.isArray(scripts) ? scripts : { enabled: true };
   const v = box.enabled;
@@ -2691,6 +2731,8 @@ export function loadConfig() {
    * 会原样留在内存里；不归一化的话面板显示 99999、运行时按 3600，对不上。
    */
   cfg.chat.longTask = longTaskSettings(cfg.chat?.longTask);
+  /** U34 批 2：新消息打断开关的读盘兜底（默认开；`"false"` 字符串也要判成关） */
+  cfg.chat.interrupt = normalizeChatInterrupt(cfg.chat?.interrupt);
   /** 030：群印象开关/上限的读盘兜底（默认开；字符串/越界值统一成合法值） */
   normalizeChatImpression(cfg.memory);
   /** 032：脚本总开关的读盘兜底（默认开；`"false"` 字符串也要判成关） */
@@ -2952,6 +2994,8 @@ export function saveConfig(next) {
   const cfg = coerceSecrets(pruneTo(DEFAULTS, merged));
   /** 存盘也归一化：非法值不落盘，面板下次读到的就是运行时的真实值 */
   cfg.chat.longTask = longTaskSettings(cfg.chat?.longTask);
+  /** U34 批 2：存盘也归一化，别把 `"false"` 字符串写进磁盘（与 loadConfig 同一口径） */
+  cfg.chat.interrupt = normalizeChatInterrupt(cfg.chat?.interrupt);
   /** 030：存盘也归一化，非法值不落盘（与 loadConfig 出口同一口径） */
   normalizeChatImpression(cfg.memory);
   /** 032：存盘也归一化，别把 `"false"` 字符串写进磁盘（与 loadConfig 同一口径） */

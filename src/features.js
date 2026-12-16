@@ -261,6 +261,23 @@ export const FEATURES = [
         offHint: '',
     },
     {
+        /**
+         * U34 批 2：新消息打断正在说的这轮（默认开）。
+         *
+         * 关了退回旧行为：她正忙时新消息只按插话（steer）或攒批排队，等上一轮
+         * 说完再回。`hard`（真中止 / 软丢弃）只留 JSON 高级回退，不进面板。
+         */
+        id: 'chatInterrupt',
+        label: '新消息打断正在说的这轮',
+        desc: '她正忙着回上一轮时，新消息可以直接打断这轮（长任务自标不可打断）',
+        source: 'config',
+        path: ['chat', 'interrupt', 'enabled'],
+        default: true,
+        requires: NONE,
+        affects: NONE,
+        offHint: '关掉后退回旧行为：新消息只按插话（steer）或攒批排队，等上一轮说完再回。',
+    },
+    {
         id: 'closing',
         label: '对话收尾',
         desc: '聊完了会退场，并记下「下次从哪接」',
@@ -841,7 +858,7 @@ export const FEATURE_GROUPS = [
     { id: 'run', label: '运行', ids: ['botEnabled', 'dryRun'] },
     { id: 'talk', label: '怎么说话', ids: ['qqTools', 'qqRetract', 'quoteReply', 'quotePercent', 'stickers', 'voice', 'chatDupSimilarity'] },
     { id: 'memory', label: '记不记得', ids: ['memory', 'memoryTools', 'graphAdjacent', 'chatTools', 'crossChatInGroup', 'chatLookForMembers', 'closing', 'compact', 'memoryLinks', 'memorySemantic'] },
-    { id: 'queue', label: '消息来不及回的时候（高级）', ids: ['steerInGroup', 'queueMax', 'queueMinBudgetSec'] },
+    { id: 'queue', label: '消息来不及回的时候（高级）', ids: ['steerInGroup', 'queueMax', 'queueMinBudgetSec', 'chatInterrupt'] },
     { id: 'proactive', label: '会不会主动找你', ids: ['speakUp', 'awake'] },
     { id: 'work', label: '干不干活', ids: ['sendFile', 'personaCommand'] },
     {
@@ -891,6 +908,7 @@ export const FEATURE_HOME = {
     steerInGroup: 'talk',
     queueMax: 'talk',
     queueMinBudgetSec: 'talk',
+    chatInterrupt: 'talk',
     /**
      * 引用回复 / 引用概率 / 撤回三项目前归**群聊策略页**。
      *
