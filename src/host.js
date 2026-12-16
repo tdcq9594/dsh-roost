@@ -101,6 +101,8 @@ import { createExtAct } from './ext-act.js';
 import { createSubscriptionApiHooks } from './ext-subscriptions-hooks.js';
 /** 订阅会话别名（S4b）：别名值只在 ext-origin-alias 定义，宿主这里只取状态（ownerId / 最近授权群） */
 import { aliasOfOrigin, resolveOriginAliasSpec } from './ext-origin-alias.js';
+/** 订阅中心 S4b 批 4a：框架原生插件经 `ext.call.request` 调宿主动作的白名单解析（纯逻辑） */
+import { isHostExtId, parseHostExtCall } from './ext-host-actions.js';
 import { createExtPatch } from './ext-patch.js';
 import { createExtMarket, marketGuardOpts } from './ext-market.js';
 import { pickModelFor, pickReasoningEffort, pickEffortFor } from './model-pick.js';
@@ -7402,6 +7404,35 @@ export function apply(ctx) {
                     log.warn(`扩展调用回执送不回去（${requestId}）：${e?.message ?? e}`);
                 }
             };
+            /**
+             * 宿主动作白名单（S4b 批 4a）：框架原生插件没有宿主 URL / 令牌，只能经
+             * `ctx.ext.call('dsh', 'subscriptions.*', { pluginId, body|query })` 走既有
+             * `ext.call.request`。必须在脚本 / 扩展查找之前处理：宿主别名永远不落到
+             * 「没有装扩展 dsh」或脚本分支；`client.extId` 由 `fw:<pluginId>` 合成。
+             */
+            if (isHostExtId(extId)) {
+                const parsed = parseHostExtCall({ extId, action, payload: data?.payload });
+                if (!parsed.ok)
+                    return void await done(false, null, parsed.message);
+                try {
+                    const hookFn = subscriptionApi.hooks?.[parsed.action];
+                    if (typeof hookFn !== 'function')
+                        return void await done(false, null, `宿主动作 ${parsed.action} 未提供`);
+                    const arg = { client: { extId: parsed.ownerExtId } };
+                    if (parsed.action === 'subscriptions.list')
+                        arg.query = parsed.query ?? {};
+                    else
+                        arg.body = parsed.body ?? {};
+                    const r = await hookFn(arg);
+                    const status = Number(r?.status ?? 0);
+                    const result = r?.body ?? null;
+                    const ok = status >= 200 && status < 400 && result?.ok !== false;
+                    return void await done(ok, result, ok ? '' : String(result?.message || result?.error || `HTTP ${status}`).slice(0, 300));
+                }
+                catch (e) {
+                    return void await done(false, null, e?.message ?? e);
+                }
+            }
             /**
              * 脚本动作（任务 035）：先查扩展，扩展没有这个 id 时再看脚本。
              * 同名以扩展为准 —— 装了扩展又装了同 id 的脚本，走扩展那条老路。
