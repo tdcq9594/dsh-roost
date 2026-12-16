@@ -3204,6 +3204,17 @@ export function apply(ctx) {
   } catch (e) {
     log.warn?.(`受管块模块不可用（市场安装将不写 cordis.patch.yml）：${e?.message ?? e}`);
   }
+  /**
+   * 本包版本（U50 `versions[].minHost` 门槛用）：与 update / 面板「关于」读同一份
+   * package.json，不另存常量；读不到返回空串 = 跳过 minHost 检查。
+   */
+  const extHostVersion = () => {
+    try {
+      return JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')).version || ''
+    } catch {
+      return ''
+    }
+  }
   const extMarket = createExtMarket({
     dir: dataDir(), registry: extRegistry, extGroups, extPatch, capStore, log,
     /**
@@ -3236,6 +3247,8 @@ export function apply(ctx) {
     }),
     /** 安装状态机（先禁用 → 校验清单 → 通过才启用）改 `ext:<id>` 的 enabled */
     clientStore: extClientStore,
+    /** U50：宿主版本门槛（`versions[].minHost`），现读 package.json */
+    hostVersion: extHostVersion,
   });
   const extPanel = createExtPanel({
     dir: dataDir(), extRoot: sharedDir(), registry: extRegistry, clientStore: extClientStore,
@@ -12877,7 +12890,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             globalSel: ctx.get?.('agentDefaultModel')?.currentSelection?.() || null,
           });
           /** 4.5 流水层：用量按人格再记一桶，原 total/chats 结构不动 */
-          usage.record({ chatId: chat.chatId, usage: cp.usage, model: msel?.model || '', personaId: personaByChat.get(chat.chatId) || '' });
+          usage.record({ chatId: chat.chatId, usage: cp.usage, model: msel?.model || '', personaId: personaByChat.get(chat.chatId) || '', source: 'chat' });
         } catch (e) {
           log.debug(`用量记账失败（不影响对话）：${e?.message ?? e}`);
         }
@@ -15557,6 +15570,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                  */
                 ...(arg?.takeOver === true ? { takeOver: true } : {}),
                 ...(arg?.confirmTier !== undefined ? { confirmTier: arg.confirmTier } : {}),
+                /** U50：选择版本安装（仅非空字符串透传；缺省 = 最新，行为不变） */
+                ...(typeof arg?.version === 'string' && arg.version !== '' ? { version: arg.version } : {}),
               });
               /** 新装的扩展可能自带依赖，让「功能包」页立刻能看见并复用 */
               if (r.ok) syncSharedDepsDirs();

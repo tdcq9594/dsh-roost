@@ -4047,3 +4047,36 @@ test('路由：/status 的今日用量确实来自 data/usage.json', async () =>
     assert.deepEqual(r.json.statusErrors, [], '正常数据不该有任何降级');
   } finally { h.off?.(); }
 });
+
+test('用量来源：/usage 带 bySource/days[].sources 形状，畸形 sources 不炸', async () => {
+  const h = await bootHost();
+  try {
+    const now = Date.now();
+    const d = new Date(now);
+    const p = (n) => String(n).padStart(2, '0');
+    const day = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    const ddir = join(h.dir, 'usage', 'days');
+    mkdirSync(ddir, { recursive: true });
+    writeFileSync(join(ddir, `${day}.json`), JSON.stringify({
+      total: { uncached: 30, cacheRead: 0, cacheWrite: 0, output: 0, turns: 1 },
+      chats: {},
+      sources: {
+        chat: { total: { uncached: 10, cacheRead: 0, cacheWrite: 0, output: 0, turns: 1 }, models: {} },
+        bogus: { total: { uncached: 99, turns: 1 } },
+      },
+      sourceExts: 'bad',
+    }), 'utf8');
+    const r = await h.call('/usage?days=7');
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, true);
+    assert.ok(r.json.bySource && typeof r.json.bySource === 'object' && !Array.isArray(r.json.bySource), 'bySource 应是对象');
+    assert.equal(r.json.total.uncached, 30, '畸形 sources 不影响 total');
+    assert.equal(r.json.bySource.chat.uncached, 10);
+    assert.equal(r.json.bySource.unknown.uncached, 20);
+    assert.equal(r.json.bySource.bogus, undefined, '非法来源键被丢弃');
+    assert.ok(Array.isArray(r.json.days));
+    for (const row of r.json.days) {
+      assert.ok(row.sources && typeof row.sources === 'object' && !Array.isArray(row.sources), 'days[].sources 应是对象');
+    }
+  } finally { h.off?.(); }
+});

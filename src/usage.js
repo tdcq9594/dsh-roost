@@ -44,6 +44,80 @@ import { costOfModels } from './pricing.js';
 const EMPTY = () => ({ uncached: 0, cacheRead: 0, cacheWrite: 0, output: 0, turns: 0 });
 /** 计入的五个字段，`normalizeBucket()` 只认这些 */
 const BUCKET_FIELDS = ['uncached', 'cacheRead', 'cacheWrite', 'output', 'turns'];
+/**
+ * 用量来源枚举（088-1）：固定 7 值，不接受外部自报字符串。
+ * `unknown` 只作历史数据残差桶（`summary.bySource` 里出现），不在本枚举内。
+ */
+export const USAGE_SOURCES = ['chat', 'review', 'system', 'proactive', 'background', 'ext-llm', 'other'];
+const SOURCE_SET = new Set(USAGE_SOURCES);
+/** 归属扩展/脚本 id：字母数字开头，仅字母数字/下划线/连字符，最长 40 */
+const EXT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/;
+function normalizeExtId(x) {
+    const s = String(x ?? '').trim();
+    return EXT_ID_RE.test(s) ? s : '';
+}
+/**
+ * 来源归一。
+ * - 缺省/空 → `fallback`（`record()` 为 `chat` 向后兼容；`recordOnce()` 为 `other`）；
+ * - 合法 7 值原样；
+ * - 其它（含非法字符串、对象、数字、`__proto__`）一律 `other`。
+ */
+function normalizeSource(s, fallback) {
+    if (s === undefined || s === null || s === '')
+        return fallback;
+    return typeof s === 'string' && SOURCE_SET.has(s) ? s : 'other';
+}
+/** 原型安全的自有键子对象（`__proto__`/`constructor` 类键不污染也不误命中） */
+function ownChild(map, key, make) {
+    if (Object.prototype.hasOwnProperty.call(map, key))
+        return map[key];
+    const v = make();
+    map[key] = v;
+    return v;
+}
+/** 日桶里 sources/sourceExts 两张表统一 null 原型，避免模型名/extId 撞原型键 */
+function sanitizeSources(raw) {
+    const out = Object.create(null);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return out;
+    for (const [src, sv] of Object.entries(raw)) {
+        if (!SOURCE_SET.has(src))
+            continue;
+        if (!sv || typeof sv !== 'object' || Array.isArray(sv))
+            continue;
+        const models = Object.create(null);
+        if (sv.models && typeof sv.models === 'object' && !Array.isArray(sv.models)) {
+            for (const [mk, msv] of Object.entries(sv.models)) {
+                if (!msv || typeof msv !== 'object' || Array.isArray(msv))
+                    continue;
+                const tiers = Object.create(null);
+                for (const tier of ['idle', 'peak']) {
+                    const tv = msv[tier];
+                    if (tv && typeof tv === 'object' && !Array.isArray(tv))
+                        tiers[tier] = normalizeBucket(tv);
+                }
+                if (Object.keys(tiers).length)
+                    models[mk] = tiers;
+            }
+        }
+        out[src] = { total: normalizeBucket(sv.total), models };
+    }
+    return out;
+}
+function sanitizeSourceExts(raw) {
+    const out = Object.create(null);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return out;
+    for (const [k, v] of Object.entries(raw)) {
+        const eid = normalizeExtId(k);
+        if (!eid)
+            continue;
+        if (!v || typeof v !== 'object' || Array.isArray(v))
+            continue;
+        out[eid] = normalizeBucket(v);
+    }
+    return out;
+}
 /** 日文件名：只有严格的 `YYYY-MM-DD.json` 才算日文件（`.corrupt-` / `.migrated-` 不算） */
 const DAY_FILE_RE = /^(\d{4}-\d{2}-\d{2})\.json$/;
 /**
@@ -110,6 +184,9 @@ function sanitizeDays(days) {
             personas,
             /** 分模型分档：`costOfModels()` 自己会对畸形结构兜底，原样带过 */
             models: b.models && typeof b.models === 'object' && !Array.isArray(b.models) ? b.models : undefined,
+            /** 088-1：来源桶与扩展归属（整体畸形时忽略，不丢整天） */
+            sources: sanitizeSources(b.sources),
+            sourceExts: sanitizeSourceExts(b.sourceExts),
         };
     }
     return { days: out, dropped };
@@ -118,6 +195,17 @@ function dayOf(at) {
     const d = new Date(at);
     const p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+/** 汇总输出 `days[].sources`：当天来源桶只留五字段副本（无则 `{}`） */
+function daySourcesOf(b) {
+    const out = {};
+    const srcs = b && b.sources && typeof b.sources === 'object' && !Array.isArray(b.sources) ? b.sources : {};
+    for (const [src, sv] of Object.entries(srcs)) {
+        if (!SOURCE_SET.has(src) || !sv || typeof sv !== 'object' || Array.isArray(sv))
+            continue;
+        out[src] = normalizeBucket(sv.total);
+    }
+    return out;
 }
 function addInto(bucket, delta) {
     for (const k of ['uncached', 'cacheRead', 'cacheWrite', 'output']) {
@@ -388,15 +476,40 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
         }
     }
     /**
+     * 把一份增量写进来源桶（`sources[src].total` / `sources[src].models[model][tier]`）
+     * 与可选的 `sourceExts[extId]`。不碰 `chats` / `personas` / 顶层 `models`。
+     */
+    function writeSourceInto(bucket, src, delta, model, tier, eid) {
+        const sources = (bucket.sources = bucket.sources && typeof bucket.sources === 'object' && !Array.isArray(bucket.sources)
+            ? bucket.sources : Object.create(null));
+        const sb = ownChild(sources, src, () => ({ total: EMPTY(), models: Object.create(null) }));
+        if (!sb.total || typeof sb.total !== 'object')
+            sb.total = EMPTY();
+        addInto(sb.total, delta);
+        const smodels = (sb.models = sb.models && typeof sb.models === 'object' && !Array.isArray(sb.models)
+            ? sb.models : Object.create(null));
+        const tiers = ownChild(smodels, model, () => Object.create(null));
+        const stb = ownChild(tiers, tier, () => EMPTY());
+        addInto(stb, delta);
+        if (eid) {
+            const exts = (bucket.sourceExts = bucket.sourceExts && typeof bucket.sourceExts === 'object' && !Array.isArray(bucket.sourceExts)
+                ? bucket.sourceExts : Object.create(null));
+            const eb = ownChild(exts, eid, () => EMPTY());
+            addInto(eb, delta);
+        }
+    }
+    /**
      * 记一轮。
      *
      * @param {{chatId:string, at?:number, model?:string,
      *          usage:{uncached?:number|null, cacheRead?:number|null,
-     *          cacheWrite?:number|null, output?:number|null}}} o
+     *          cacheWrite?:number|null, output?:number|null},
+     *          personaId?:string, source?:string, extId?:string}} o
      *   `model`（3.1）：这轮用的模型名，供分模型计价；不传进空键（按未定价处理）。
+     *   `source`（088-1）：来源枚举；缺省/空按 `chat`（旧调用兼容），显式非法归 `other`。
      * @returns {boolean} 有没有真的记上
      */
-    function record({ chatId, at = Date.now(), model = '', usage, personaId = '' } = {}) {
+    function record({ chatId, at = Date.now(), model = '', usage, personaId = '', source, extId = '' } = {}) {
         if (!chatId || !usage)
             return false;
         const num = (x) => (Number.isFinite(Number(x)) && Number(x) >= 0 ? Number(x) : 0);
@@ -443,8 +556,16 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
          */
         const bucket = (m.days[day] = m.days[day] || ensureDay(m, day) || { total: EMPTY(), chats: {} });
         addInto(bucket.total, delta);
-        const cb = (bucket.chats[chatId] = bucket.chats[chatId] || EMPTY());
-        addInto(cb, delta);
+        const src = normalizeSource(source, 'chat');
+        /**
+         * 会话榜 `chats` 只收主对话轮（`source === 'chat'`，含不传 source 的旧式调用）。
+         * 其它来源共用同一个 `chatId` / `last` 差分，但不进「哪个群最费」。
+         */
+        if (src === 'chat') {
+            const chats = (bucket.chats = bucket.chats || {});
+            const cb = (chats[chatId] = chats[chatId] || EMPTY());
+            addInto(cb, delta);
+        }
         /**
          * 4.5 流水层：按人格再分一桶（只增字段）。
          * 主键仍是逻辑 chatId —— 投递回查、主动搭话冷却都按它找，改成物理键
@@ -466,6 +587,8 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
         const tiers = (models[String(model || '')] = models[String(model || '')] || {});
         const tb = (tiers[tier] = tiers[tier] || EMPTY());
         addInto(tb, delta);
+        /** 088-1：来源桶 + 可选扩展归属（同一份 delta） */
+        writeSourceInto(bucket, src, delta, String(model || ''), tier, normalizeExtId(extId));
         prune(m, at);
         /**
          * 落盘顺序：**先 `last.json`，再 `days/<天>.json`**，绝不能反。
@@ -482,6 +605,38 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
          * 这里防的是「同一段用量被记两遍」，两者目标不同，所以顺序要求也不同。
          */
         saveLast();
+        saveDay(day);
+        return true;
+    }
+    /**
+     * 记一次一次性直调（088-1，无会话投影、不走 `last` 差值）。
+     *
+     * 直调流拿到的 usage 本身就是「本次调用的量」，所以整份计入：
+     * `total` + `sources[src].total` + `sources[src].models[model][tier]` + `sourceExts[extId]`；
+     * 不写 `chats` / `personas` / 顶层 `models`（无会话投影，也不参与会话榜）。
+     * 缺省/空 `source` → `other`（新接口无历史包袱），显式非法同样归 `other`。
+     */
+    function recordOnce({ source, extId = '', model = '', at = Date.now(), usage } = {}) {
+        if (!usage || typeof usage !== 'object')
+            return false;
+        const num = (x) => (Number.isFinite(Number(x)) && Number(x) >= 0 ? Number(x) : 0);
+        const cur = {
+            uncached: num(usage.uncached),
+            cacheRead: num(usage.cacheRead),
+            cacheWrite: num(usage.cacheWrite),
+            output: num(usage.output),
+        };
+        if (!cur.uncached && !cur.cacheRead && !cur.cacheWrite && !cur.output)
+            return false;
+        const src = normalizeSource(source, 'other');
+        const eid = normalizeExtId(extId);
+        const m = load();
+        const day = dayOf(at);
+        const bucket = (m.days[day] = m.days[day] || ensureDay(m, day) || { total: EMPTY(), chats: {} });
+        addInto(bucket.total, cur);
+        const tier = typeof tierOf === 'function' && tierOf(at) === 'peak' ? 'peak' : 'idle';
+        writeSourceInto(bucket, src, cur, String(model || ''), tier, eid);
+        prune(m, at);
         saveDay(day);
         return true;
     }
@@ -507,18 +662,24 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
                 /** 只读被问到的那几天：`ensureDay()` 会缓存，重复调用不重复读盘 */
                 const b = m.days[d] || ensureDay(m, d);
                 if (!b)
-                    return { day: d, ...EMPTY(), cost: costOfModels(null, pricing) };
+                    return { day: d, ...EMPTY(), cost: costOfModels(null, pricing), sources: {} };
                 /**
                  * 升级前的旧数据没有分模型分档：按空模型名进「未定价」桶，
                  * token 数如实报，不猜价 —— 宁可少一个数字，不给假的。
                  */
                 const models = b.models || { '': { idle: b.total } };
-                return { day: d, ...b.total, cost: costOfModels(models, pricing) };
+                return { day: d, ...b.total, cost: costOfModels(models, pricing), sources: daySourcesOf(b) };
             }),
             /** 区间内按会话合计（谁最费） */
             chats: {},
             total: { ...EMPTY() },
         };
+        /** 088-1：按来源聚合的累加器（含模型金额；`unknown` 只收残差） */
+        const srcAcc = Object.create(null);
+        const touchSrc = (src) => (srcAcc[src] || (srcAcc[src] = {
+            uncached: 0, cacheRead: 0, cacheWrite: 0, output: 0, turns: 0,
+            yuan: 0, priced: false, unpricedTokens: 0,
+        }));
         for (const d of keys) {
             const b = m.days[d] || ensureDay(m, d);
             if (!b)
@@ -530,7 +691,49 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
             }
             for (const k of ['uncached', 'cacheRead', 'cacheWrite', 'output', 'turns'])
                 out.total[k] += b.total[k] || 0;
+            /** 逐日累计来源桶；同时算当天残差 = total − Σ sources，非零落 unknown（不双计） */
+            const srcSum = { uncached: 0, cacheRead: 0, cacheWrite: 0, output: 0, turns: 0 };
+            const srcs = b.sources && typeof b.sources === 'object' && !Array.isArray(b.sources) ? b.sources : {};
+            for (const [src, sv] of Object.entries(srcs)) {
+                if (!SOURCE_SET.has(src) || !sv || typeof sv !== 'object' || Array.isArray(sv))
+                    continue;
+                const t = sv.total && typeof sv.total === 'object' && !Array.isArray(sv.total) ? sv.total : {};
+                const a = touchSrc(src);
+                for (const k of BUCKET_FIELDS) {
+                    const v = Number(t[k]);
+                    const val = Number.isFinite(v) && v > 0 ? v : 0;
+                    a[k] += val;
+                    srcSum[k] += val;
+                }
+                const c = costOfModels(sv.models, pricing);
+                a.yuan += c.yuan;
+                a.priced = a.priced || c.priced;
+                a.unpricedTokens += c.unpricedTokens;
+            }
+            for (const k of BUCKET_FIELDS) {
+                const tv = Number(b.total?.[k]);
+                const tvn = Number.isFinite(tv) && tv > 0 ? tv : 0;
+                const resid = tvn - srcSum[k];
+                if (resid > 0)
+                    touchSrc('unknown')[k] += resid;
+            }
         }
+        const bySource = {};
+        for (const [src, a] of Object.entries(srcAcc)) {
+            if (BUCKET_FIELDS.every((k) => !a[k]))
+                continue;
+            const billedSrc = a.uncached + a.cacheRead + a.cacheWrite;
+            bySource[src] = {
+                uncached: a.uncached,
+                cacheRead: a.cacheRead,
+                cacheWrite: a.cacheWrite,
+                output: a.output,
+                turns: a.turns,
+                cacheHit: billedSrc ? Number(((a.cacheRead / billedSrc) * 100).toFixed(1)) : null,
+                cost: { yuan: Number(a.yuan.toFixed(2)), priced: a.priced, unpricedTokens: a.unpricedTokens },
+            };
+        }
+        out.bySource = bySource;
         /** 命中率：和 compact.readUsage 同一口径（三个计费桶之和做分母） */
         const billed = out.total.uncached + out.total.cacheRead + out.total.cacheWrite;
         out.total.cacheHit = billed ? Number(((out.total.cacheRead / billed) * 100).toFixed(1)) : null;
@@ -562,6 +765,7 @@ export function createUsage({ file, log = () => { }, keepDays = 400, tierOf = nu
     }
     return {
         record,
+        recordOnce,
         summary,
         dayOf,
         /**
