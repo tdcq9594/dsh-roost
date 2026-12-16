@@ -65,7 +65,28 @@ window.__ModuleLoader__.load({
         }
         const inject = ['slots'];
         const PANEL_ID = 'roost';
-        const API = '/roost/api';
+        /**
+         * 面板 API 基址：跟随页面实际部署前缀。
+         *
+         * 网关把 DSH 挂在子路径（如 `/app/Harness/dsh/`）时，根绝对路径
+         * `/roost/api` 会逃出前缀打到网关根（404 HTML）。DSH 注入 `<base href="./">`，
+         * `document.baseURI` 就是页面真实地址，按它解析出同前缀的 API 基址。
+         * 根路径、`about:blank`/`about:srcdoc`、无 `document`（Node 测试夹具）等
+         * 情况一律回退 `/roost/api`，不抛错。
+         */
+        const resolveApiBase = () => {
+            try {
+                const b = typeof document !== 'undefined' && typeof document.baseURI === 'string' ? document.baseURI : '';
+                if (!b || !/^https?:/i.test(b))
+                    return '/roost/api';
+                const p = new URL('roost/api/', b).pathname.replace(/\/+$/, '');
+                return p || '/roost/api';
+            }
+            catch {
+                return '/roost/api';
+            }
+        };
+        const API = resolveApiBase();
         /**
          * 密钥路径 → 人话。
          *

@@ -74,7 +74,7 @@
     "ext-memory.ts": "ed9e29e09e919158daf7de8c5dd903965ca8fa11e7292c65796ca2606206ad30",
     "ext-observe.ts": "c5125fe7393e6c83616b573fcbfa73afb710b6b6ce5d697b3f7924e1de578190",
     "ext-origin-alias.ts": "83b9bba924b02ea55cd755c8473f8fa3751a71c7049539ceaafc556f72d31662",
-    "ext-page-shim.ts": "ec190f1e94dbabd22107caed84bba13c00ece4b19705b3830576df75e7eba4a3",
+    "ext-page-shim.ts": "f44b9917fc69b9de02545f913bbf0e63e5579992722e002fe55a7f78e9e8fd15",
     "ext-panel.ts": "657b732d7f7133eb2b05dde2eb2f491116cd15b394eaeba02d398c1e3e3eca77",
     "ext-patch.ts": "b4c9eee2ffaac64c63105eae398c5e6acc0b94256de2331676dcb159d2447067",
     "ext-persona.ts": "637d927f723d66a62d30ab19246a5ae9c84ab60ce45f18ff7a8acb9f6dccc356",

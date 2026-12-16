@@ -104,7 +104,10 @@ try { SELF = new URLSearchParams(location.search).get("id") || ""; } catch (e) {
  * 真正的数据外泄通道是 JSON，堵住这里就够了。
  */
 function pinSelf(abs) {
-  if (!SELF || abs.pathname.indexOf("/roost/api/ext-pages") !== 0) return false;
+  if (!SELF) return false;
+  /** 子路径部署（/app/Harness/dsh/roost/api/ext-pages）也要认：只认路径结尾，防 /xroost 误命中 */
+  var pi = abs.pathname.indexOf("/roost/api/ext-pages");
+  if (pi < 0 || abs.pathname.slice(pi) !== "/roost/api/ext-pages") return false;
   if (abs.searchParams.get("id") === SELF) return false;
   abs.searchParams.set("id", SELF);
   return true;
@@ -115,7 +118,8 @@ window.fetch = function (input, init) {
   var url = typeof input === "string" ? input : ((input && input.url) || "");
   var abs = null;
   try { abs = new URL(url, location.href); } catch (e) {}
-  if (abs && abs.pathname.indexOf("/roost/api/quick") === 0) {
+  var qi = abs ? abs.pathname.indexOf("/roost/api/quick") : -1;
+  if (abs && qi >= 0 && abs.pathname.slice(qi) === "/roost/api/quick") {
     var body = null;
     try { body = init && init.body ? JSON.parse(String(init.body)) : null; } catch (e) {}
     return call(String((body && body.op) || ""), (body && body.arg) || {});
