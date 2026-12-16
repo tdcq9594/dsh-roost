@@ -32,6 +32,7 @@ import {
   describePerms, normalizePerms, permNotice, resolveScriptRuntime, scriptRootOf, scriptsEnabled, sha256Of,
 } from './ext-script-perms.js';
 import { EXT_REPO, giteeRepoOf } from './repo.js';
+import { versionChoices, resolveVersionEntry } from './ext-versions.js';
 
 /** 读一份 JSON：读不到返回 null（清单损坏时按「没有 scope 声明」处理，不崩）。 */
 function readJson(file) {
@@ -651,6 +652,12 @@ export function createExtMarket({
    */
   trustCfg = null,
   /**
+   * 宿主版本 getter：`() => '1.4.13'`。U50 `versions[].minHost` 门槛用。
+   * 风格同 `marketCfg` / `ssrf`；不传 / 返回空串 = 跳过 `minHost` 检查
+   * （测试与内嵌调用零影响）。
+   */
+  hostVersion = () => '',
+  /**
    * 客户端记录存储（`ext-registry.js` 的 `createClientStore`）：安装状态机
    * 「先禁用 → 校验清单 → 通过才启用」要改 `ext:<id>` 的 `enabled`。
    * 不传 = 不做状态机（旧行为，既有测试零影响）。
@@ -759,6 +766,21 @@ export function createExtMarket({
   let lastSig: any = { verified: false, reason: 'unknown', at: 0 };
   const recordSig = (verified, reason) => {
     lastSig = { verified: Boolean(verified), reason: String(reason || ''), at: now() };
+  };
+  /** 宿主版本现读（U50 minHost 门槛）：读不到 / 抛错按空串处理 = 跳过检查 */
+  const hostVersionNow = () => {
+    try {
+      const v = typeof hostVersion === 'function' ? hostVersion() : hostVersion;
+      return typeof v === 'string' ? v.trim() : '';
+    } catch { return ''; }
+  };
+  /** 已装版本：优先 `.source.json.version`，缺失/非法回退已装 `manifest.version`，再缺为空串 */
+  const installedVersionOf = (mine: any): string => {
+    const sv = mine?.source?.version;
+    if (typeof sv === 'string' && sv.trim()) return sv.trim();
+    const mv = mine?.manifest?.version;
+    if (typeof mv === 'string' && mv.trim()) return mv.trim();
+    return '';
   };
   const downloadPkg = download
     ?? ((entry, dest, opts) => defaultDownload(entry, dest, { ...opts, guard: guardNow() }));
@@ -1054,11 +1076,22 @@ export function createExtMarket({
        * 审核过的扩展在这里就要按 L2 封顶，和安装确认算出同一个等级。
        */
       const tier = deriveTier(e, { verified: e.verified });
+      const installedVersion = installedVersionOf(mine);
+      const hostVer = hostVersionNow();
+      const versions = versionChoices(e, { installedVersion, hostVersion: hostVer }).map((c) => ({
+        version: c.version,
+        ...(c.minHost ? { minHost: c.minHost } : {}),
+        ...(c.releasedAt ? { releasedAt: c.releasedAt } : {}),
+        ...(c.revoked ? { revoked: true } : {}),
+        compatible: c.compatible !== false,
+      }));
       return {
         id: e.id,
         name: e.name ?? e.id,
         description: e.shortDesc ?? e.description ?? '',
         version: e.version ? String(e.version) : '',
+        installedVersion,
+        versions,
         sha256: declaredHash,
         path: e.path ? String(e.path) : '',
         transport: e.transport === 'streamable-http' ? 'streamable-http' : 'stdio',
@@ -1287,7 +1320,7 @@ export function createExtMarket({
     return dest;
   }
 
-  async function installInner(id, { confirmScopes = false, confirmTier, force = false, takeOver = false }: any = {}, prefetched = null) {
+  async function installInner(id, { confirmScopes = false, confirmTier, force = false, takeOver = false, version = undefined }: any = {}, prefetched = null) {
     let usedPkgName = '';   // 本次用到 / 建成的缓存目录名（`<id>@<sha12>`），finally 保护它
     const key = String(id ?? '');
     if (!EXT_ID_RE.test(key)) return { ok: false, reason: 'bad_id', message: '扩展 id 不合法' };
@@ -1304,6 +1337,28 @@ export function createExtMarket({
     const entry = pickExtensions(idx).find((e) => e.id === key);
     if (!entry) return { ok: false, reason: 'not_found', message: `索引里没有扩展 ${key}` };
     if (isRevoked(idx, entry)) return { ok: false, reason: 'revoked', message: `${key} 已被撤回，拒绝安装` };
+    /**
+     * U50：解析要装的版本（缺省 = 顶层最新，旧索引行为零变化）。
+     * 解析失败（不存在 / 非法 / 宿主太旧 / 版本级撤回）在下载与落位之前直接返回。
+     * 后续撤回、哈希、缓存键、下载、落位、`.source.json` 全部用生效视图 `view`。
+     */
+    const mineRow = typeof registry.list === 'function'
+      ? registry.list().find((x) => x.id === key)
+      : null;
+    const resolved = resolveVersionEntry(entry, version, {
+      hostVersion: hostVersionNow(),
+      installedVersion: installedVersionOf(mineRow),
+    });
+    if (!resolved.ok) {
+      return {
+        ok: false, reason: resolved.reason, message: resolved.message,
+        ...(resolved.available ? { available: resolved.available } : {}),
+        ...(resolved.need ? { need: resolved.need } : {}),
+        ...(resolved.have !== undefined ? { have: resolved.have } : {}),
+      };
+    }
+    const view = resolved.view;
+    const resolvedVersion = String(resolved.version ?? '');
     /**
      * 用户手写目录**一律拒**，不给 force 后门：阶段 1 复核时已经把
      * `registry.install()` 的 force 口子删了（市场一旦能给，就等于开了
@@ -1334,13 +1389,12 @@ export function createExtMarket({
      * 想照着索引重新铺一遍」的场景，前端必须二次确认才给。
      * 短路不跳过撤回 / foreign / 哈希校验 —— 它只是不重复下载与落位。
      */
-    const wantSha = entryHash(entry);
-    const installedSha = typeof registry.list === 'function'
-      ? String(registry.list().find((x) => x.id === key)?.source?.sha256 ?? '').toLowerCase()
-      : '';
-    if (!force && /^[0-9a-f]{64}$/.test(wantSha) && installedMatchesDeclared(installedSha, entry)) {
+    const wantSha = entryHash(view);
+    const installedSha = String(mineRow?.source?.sha256 ?? '').toLowerCase();
+    if (!force && /^[0-9a-f]{64}$/.test(wantSha) && installedMatchesDeclared(installedSha, view)) {
       return {
-        ok: true, id: key, alreadyLatest: true,
+        ok: true, id: key, alreadyLatest: true, version: resolvedVersion,
+        ...(resolved.downgrade ? { downgrade: true } : {}),
         message: `扩展「${key}」已是最新版（${wantSha.slice(0, 12)}…），无需重复安装`,
       };
     }
@@ -1370,7 +1424,7 @@ export function createExtMarket({
        *
        * 这一步提到下载之前：缓存判据要用它算目录名，缺哈希的条目也不该先落盘。
        */
-      const { legacy, current } = entryHashes(entry);
+      const { legacy, current } = entryHashes(view);
       const want = current || legacy;
       if (!want) throw new Error('索引条目缺 sha256，拒绝安装（无法校验内容）');
       const repoNow = String(idx.repo ?? '');
@@ -1427,7 +1481,7 @@ export function createExtMarket({
       if (!verifiedHash) {
         setPhase('download', '正在下载扩展包', key);
         rmrfSync(partRoot);
-        await downloadPkg(entry, join(partRoot, key), {
+        await downloadPkg(view, join(partRoot, key), {
           repo: idx.repo,
           branch: idx.branch ?? 'main',
           /** 换源：Gitee 镜像的归档地址与 codeload 不同，但结构一样（单层顶层目录） */
@@ -1448,7 +1502,7 @@ export function createExtMarket({
          * 反过来（先 rename 后写 meta）会留下一个没有 meta 的目录，虽然也会
          * 被判未命中，但白占一次重下。
          */
-        writePkgMeta(partRoot, { repo: repoNow, branch: branchNow, sha256: want, at: now() });
+        writePkgMeta(partRoot, { repo: repoNow, branch: branchNow, sha256: want, version: resolvedVersion, at: now() });
         /** 同名旧目录（哈希不符 / meta 坏了）先清掉，rename 才是干净的原子替换 */
         rmrfSync(cacheRoot);
         fs.renameSync(partRoot, cacheRoot);
@@ -1468,7 +1522,7 @@ export function createExtMarket({
       const staged = readJson(join(pkgDir, MANIFEST_FILE));
       const sens = sensitiveScopesOf(staged);
       /** 审核状态只从索引条目取（清单自填不认），和市场卡片算同一个等级 */
-      const derived = deriveTier(staged, { verified: entry.verified });
+      const derived = deriveTier(staged, { verified: view.verified });
       if ((derived.level >= 2 || sens.length) && confirmScopes !== true) {
         return {
           ok: false,
@@ -1477,7 +1531,7 @@ export function createExtMarket({
           tier: derived.id, tierLabel: derived.label, tierColor: derived.color,
           confirm: derived.confirm, risks: riskLines(derived),
           overrides: derived.overrides, form: derived.form,
-          message: installNotice(derived, { name: entry.name ?? key }),
+          message: installNotice(derived, { name: view.name ?? key }),
         };
       }
       if (confirmTier !== undefined && derived.level >= 3 && String(confirmTier) !== derived.id) {
@@ -1507,13 +1561,15 @@ export function createExtMarket({
       const source = {
         repo: idx.repo ?? '',
         branch: idx.branch ?? 'main',
-        path: entry.path ?? '',
+        path: view.path ?? '',
         sha256: verifiedHash,
+        /** U50：本次生效版本（`list()` 的 `installedVersion` 优先读它） */
+        version: resolvedVersion,
         /**
          * 审核状态跟着落盘（只从索引取，不认清单自填）。已装页要复算同一个
          * 等级，缺了它的话「市场 L2、已装页 L3」又会对不上。
          */
-        verified: entry.verified ?? '',
+        verified: view.verified ?? '',
         installedAt: now(),
       };
       /**
@@ -1598,7 +1654,7 @@ export function createExtMarket({
 
       setPhase('finalize', '正在写权限组与受管块', key);
       if (extGroups) {
-        try { extGroups.add(key, { label: entry.name ?? key, capStore }); }
+        try { extGroups.add(key, { label: view.name ?? key, capStore }); }
         catch (e) { warnings.push(`权限组初始化失败：${e?.message ?? e}`); }
       }
       if (extPatch) {
@@ -1611,7 +1667,9 @@ export function createExtMarket({
       }
       log.info?.(`已安装扩展 ${key}${warnings.length ? `（${warnings.length} 项待处理）` : ''}`);
       return {
-        ok: true, id: key, warnings,
+        ok: true, id: key, version: resolvedVersion,
+        ...(resolved.downgrade ? { downgrade: true } : {}),
+        warnings,
         message: warnings.length ? `已安装，但有 ${warnings.length} 项没接上：${warnings[0]}` : '已安装，下一条消息生效',
       };
     } catch (e) {
