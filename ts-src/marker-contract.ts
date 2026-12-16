@@ -110,6 +110,16 @@ export const MARKER_LINES: MarkerLine[] = [
   { cap: 'core', text: '· 不想接这句、或者没什么可说的：只写 `<<skip>>`，别写别的。这是正常结局，不是失败。' },
   { cap: 'core', text: '· 想让这个群安静一阵：`<<silence: 2h>>`（时长写 `30m` / `2h` / `1d`）。' },
   /**
+   * U34：新消息可打断当前轮（默认可打断）。模型只在即将做耗时的多步任务时
+   * 自标 `<interruptible value="false"/>` 把这一轮锁成不可打断——所以文案
+   * 必须强调「在决定做的那一步就写」，等到工具跑起来再写来不及。
+   * `apply-markers` 已在出站统一摘掉该标签（批 1），不会发给对方。
+   */
+  {
+    cap: 'interrupt',
+    text: '· 接下来要做需要较长时间的多步任务（跑命令、翻很多资料、批量处理）时，在**决定做的那一步**就写 `<interruptible value="false"/>` 把这一轮标成不可打断；普通回答不用写，默认可以被新消息打断。这个标签不会发给对方。',
+  },
+  /**
    * `remember` 与 `replace` / `forget` 同属「全局事实写入」，`apply-markers.js`
    * 对三者是**同一个闸门**：`canWriteFacts`（`bucket === 'owner'`）不满足就
    * `denyFact()` 静默摘掉。所以三者共用一个 `memory` 标签，要教一起教。
@@ -249,6 +259,13 @@ export type MarkerCapInput = {
    * 传漏了这个字段的调用方不该突然少教一条。
    */
   affinityOn?: boolean;
+  /**
+   * 新消息打断功能是否开着（`config.chat.interrupt.enabled !== false`，经
+   * `isOff` 口径）。关掉后不教 `<interruptible>`（宿主不再按它打断，教了
+   * 做不到就违背「教了就要做得到」）。缺省按**开**处理——`test/marker-caps.test.js`
+   * 的防漂移守卫在缺省入参下要求每个 `MARKER_LINES` 的 cap 都被认领。
+   */
+  interruptOn?: boolean;
 };
 
 /**
@@ -299,7 +316,7 @@ export function usableToolNames(
  * @returns {Set<string>} 标签集合，直接喂 `pickMarkerContract({ caps })`
  */
 export function markerCaps({
-  kind = '', tools = null, connected = false, canWriteFacts = false, affinityOn = true,
+  kind = '', tools = null, connected = false, canWriteFacts = false, affinityOn = true, interruptOn = true,
 }: MarkerCapInput = {}) {
   const has = (n: string) => !tools || (tools instanceof Set ? tools.has(n) : tools.includes(n));
   const k = String(kind || '').trim().toLowerCase();
@@ -312,6 +329,11 @@ export function markerCaps({
    * 而「关掉功能仍要剥离标签」由 `apply-markers` 保证，与教不教无关。
    */
   if (affinityOn) caps.add('affinity');
+  /**
+   * U34：新消息打断总开关关着时不教 `<interruptible>`；缺省按开（与
+   * `affinityOn` 同一套保守口径：漏传的调用方不该突然少教一条）。
+   */
+  if (interruptOn) caps.add('interrupt');
   /**
    * `remember-here` 与 `remember` / `replace` / `forget` 在解析侧是**同一道闸门**
    * （`apply-markers.ts:60` 的 `if (!canWriteFacts) return denyFact('remember-here')`），

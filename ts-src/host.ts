@@ -303,6 +303,7 @@ export const SELF_CONFIG_METHODS = new Map([
   }],
 ]);
 import { createMerger } from './roost-merge.js';
+import { createTurnControl } from './turn-control.js';
 import { createInboundDedupe } from './inbound-dedupe.js';
 import { createDecider, guestQuietSkip, resolveGroupPolicy, responseModeOf } from './roost-decide.js';
 import { createChatCommands } from './chat-commands.js';
@@ -6373,6 +6374,52 @@ export function apply(ctx) {
   });
 
   /**
+   * U34 批 2：新消息打断的活跃轮状态机（每 host 实例一份，无模块级单例）。
+   *
+   * 必须建在 `roostMerger` **之前**：`onSteer` 闭包要用它做打断判定。
+   * 键统一用 `chat.chatId`（`handleTurn` 登记、`roostMerger.onSteer(chatId,…)`
+   * 入参、`finish` 清理三处同一把键；不用 `sessionKey`——`onSteer` 只拿得到
+   * 合并器的 chatId，用 sessionKey 会对不上）。
+   * 开关走 `isOff` 口径：缺省 / 认不出的值视为开，`false` 或 `'false'` 才算关。
+   */
+  const turnControl = createTurnControl({
+    enabled: () => !isOff(cfg.chat?.interrupt?.enabled),
+    hard: () => !isOff(cfg.chat?.interrupt?.hard),
+  });
+
+  /**
+   * U34 批 2：新消息（打断判定用）的发送者档位。
+   *
+   * `batch.msg` 是框架推来的**原始事件**，没有 `bucket` 字段（同 `turnBucket`
+   * 的注释）。这里与 `roost-payload.permissionOf()` 同口径：
+   *   1. 事件已带 `sender.bucket/level`（上游补齐 / 单测）→ `bucketOf()`；
+   *   2. 否则按 `sender.openid` 调 `roles.resolve`（与 payload 构建同一来源）；
+   *   3. 查不到 / 没发送者 → `'unknown'`（按最低权限算，不误判成主人）。
+   */
+  async function steererBucketOf(evt) {
+    const direct = bucketOf(evt);
+    if (direct !== 'unknown') return direct;
+    const userId = String(evt?.sender?.openid ?? evt?.sender?.id ?? '').trim();
+    if (!userId) return direct;
+    try {
+      const k = evt?.chat?.kind;
+      const kind = ['group', 'c2c', 'guild', 'dm'].includes(k) ? k : 'group';
+      const v = await roost.rpc('roles.resolve', {
+        userId,
+        kind,
+        chatId: String(evt?.chat?.chatId ?? ''),
+        groupId: String(evt?.chat?.groupId ?? evt?.chat?.chatId ?? ''),
+        guildId: String(evt?.chat?.guildId ?? ''),
+        channelId: String(evt?.chat?.channelId ?? ''),
+      });
+      if (v?.bucket) return String(v.bucket);
+    } catch (e) {
+      log.debug(`打断判定查询发送者档位失败（按 unknown 处理）：${e?.message ?? e}`);
+    }
+    return direct;
+  }
+
+  /**
    * 合并窗口：连着发的几句话攒成一段再回。
    *
    * 私聊 / 被 @ / 命令**不等待**（`force`）——那是在明确叫你，再等 1.5 秒
@@ -6399,6 +6446,27 @@ export function apply(ctx) {
     steerMaxMs: 60_000,
     busyMaxMs: turnWindowCapMs,
     onSteer: async (chatId, batch) => {
+      /**
+       * U34 批 2（路线 B 软打断）：先问活跃轮状态机，再谈插话。
+       *
+       * 命中（开关开 + 旧轮在 model 阶段 + 可打断 + 权限门通过）→ 旧轮标成
+       * `superseded`，这里返回 false（**不 steer**）：`roostMerger` 把消息
+       * 留作 pending 等旧轮 `release` 时立刻放行开新轮。未命中（关开关 /
+       * 不可打断 / 阶段不在 model / 群聊权限不够）→ 下面现有 steer / 攒批一字不变。
+       *
+       * 发送者取新消息本身（`batch.msg.sender.openid`）；档位见 `steererBucketOf`。
+       * `mode==='must'` 的判定结果宿主当前没存进事件（decider 只返回给入站链路），
+       * 拿不到按 undefined 传——私聊 / 群主人 / 本轮触发者三条门不受影响。
+       */
+      const hit = turnControl.tryInterrupt(String(chatId), {
+        senderId: String(batch?.msg?.sender?.openid ?? batch?.msg?.sender?.id ?? '').trim(),
+        bucket: await steererBucketOf(batch?.msg),
+        mode: String((batch?.msg as any)?.mode ?? '').trim() || undefined,
+      });
+      if (hit.interrupted) {
+        log.debug(`新消息打断上一轮（${hit.reason}）`);
+        return false;
+      }
       /** 会话的活 agent。拿不到（会话还没建/已销毁）就退回攒批，不硬建 */
       const sid = sessions.get(chatId);
       if (!sid) return false;
@@ -11562,6 +11630,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                  * 主人只是不想让她在提示词里看到分数。
                  */
                 affinityOn: affinity.enabled(),
+                /** U34 批 2：新消息打断关着就不教 `<interruptible>`（教了做不到） */
+                interruptOn: !isOff(cfg.chat?.interrupt?.enabled),
               }),
               /**
                * 044：好感度那一行的**幅度与判定口径**现读配置（面板改完下一轮生效）。
@@ -11980,6 +12050,22 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
     if (turnBucket.size > PERSONA_MAP_MAX) {
       turnBucket.delete(turnBucket.keys().next().value);
     }
+    /**
+     * U34 批 2：登记这一轮的活跃轮（软打断状态机）。
+     *
+     * 放在 `bucketOf(payload)` 之后（判定权限门要用本轮触发者档位）、`try`
+     * 之前：上面两处确认门（confirmGate / profileConfirm）是直接消耗掉、
+     * 不进模型的早退，不该登记；从这里往下所有出口都在 `try … finally` 内，
+     * `finally` 的 `finish` 兜底。key 用 `chat.chatId`，与 `onSteer(chatId, …)`
+     * 同一把键（`roostMerger` 也按 `chat.chatId` 记 busy）。
+     */
+    const tcKey = String(chat.chatId);
+    turnControl.begin(tcKey, {
+      chatId: chat.chatId,
+      senderId: String(payload?.sender?.id ?? '').trim(),
+      bucket,
+      kind: chat.kind,
+    });
     let sid = '';
     let restore = null;
     /**
@@ -11998,6 +12084,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       modelProvider = String(modelStateOf(chat.chatId, chat.kind).effective?.provider ?? '');
       const { agent, sessionId } = await agentFor(chat);
       sid = sessionId;
+      /** U34 批 2：把本轮 agent / 会话 id 记进活跃轮（批 3 真中止按 sid 取消要用） */
+      turnControl.bind(tcKey, { agent, sid });
       mount(agent, chat);
       /** 工具是异步挂的：等挂完再开这一轮，否则第一轮拿到的工具清单是空的 */
       await qqToolRegistry.waitFor(agent);
@@ -12455,6 +12543,10 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         });
       }
 
+      /**
+       * U34 批 2：模型/工具阶段——只有这个阶段允许新消息打断（见判定矩阵）。
+       */
+      turnControl.setStage(tcKey, 'model');
       const rawReply = await turns.run(agent, text, {
         source: { kind: 'roost', chatId: chat.chatId, msgId: payload.id },
         // 插件下载好的图片块，让模型真的看得见图
@@ -12465,6 +12557,35 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
          */
         retryEmptyThinking: true,
       });
+
+      /**
+       * U34 批 2（路线 B 软打断）：新消息已经打断这一轮 → 整轮结果丢弃。
+       *
+       * 不 `applyMemoryMarkers`、不审核、不 `postReply`、不写 bot 日记、不
+       * `compact.maybe` / `usage`（模型这一步已烧掉；`finally` 照常清理并
+       * `release` 放行攒着的新消息）。唯一例外：本轮已用 `qq_send` 真发出去
+       * 的段（`used.parts > 0`，对方已经看到了）只补记一条 bot 日记，不撤回。
+       */
+      if (turnControl.shouldDiscard(tcKey)) {
+        log.debug('上一轮已被新消息打断，结果丢弃');
+        turnControl.setStage(tcKey, 'done');
+        const sent = sidTurn ? qqTurn.get(sidTurn) : null;
+        if (sent?.parts > 0) {
+          try {
+            const sentText = sent.texts?.length ? sent.texts.join('\n') : '';
+            const sentFileNote = (sent.fileNames ?? []).length
+              ? `（发了文件：${sent.fileNames.join('、')}）`
+              : '';
+            const sentJournal = [sentText, sentFileNote].filter(Boolean).join('\n');
+            if (sentJournal) journalAdd(payload, chat, sentJournal, 'bot');
+          } catch (e) {
+            log.debug(`已发段记账失败（不影响打断）：${e?.message ?? e}`);
+          }
+        }
+        return;
+      }
+      /** U34 批 2：进入审核阶段——这一阶段起新消息不再打断（发出去的回不来） */
+      turnControl.setStage(tcKey, 'review');
 
       /**
        * 这一轮**跑成功了**，开场才算真的消费掉。
@@ -12545,6 +12666,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       if (used?.parts > 0) {
         // 分几段发的每一段都已经单独发成功过了（`qq_send` 一次一成功），
         // 这里的空文本只是收尾——收尾失败也不影响"话已经说出去了"。
+        /** U34 批 2：发送窗口——不再允许新消息打断这一轮 */
+        turnControl.setStage(tcKey, 'sending');
         journalAdd(payload, chat, journalText, 'bot');
         await postReply(payload, '', true);
       } else if (used?.closed && !reply) {
@@ -12559,6 +12682,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
          * 但「发完文件就退场」是正常结局——文件那件事得留下，
          * 否则下一轮她完全不记得自己发过东西。
          */
+        /** U34 批 2：只收尾的发送窗口——不再允许新消息打断 */
+        turnControl.setStage(tcKey, 'sending');
         if (fileNote) journalAdd(payload, chat, fileNote, 'bot');
         await postReply(payload, '', true);
       } else {
@@ -12591,6 +12716,11 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           scene: sceneOfChat(chat),
           chatId: chat?.chatId,
         });
+        /**
+         * U34 批 2：审核返回后进入发送窗口（`postReply` 前必须置 `sending`）——
+         * 审核等待期间保持 `review`，两段都不允许新消息打断。
+         */
+        turnControl.setStage(tcKey, 'sending');
         const sent = reviewed.decision === 'blocked'
           ? { ok: false, code: 'review_blocked', message: `发送前审核拦下（${reviewed.reason}）` }
           : await postReply(payload, reviewed.after, true, { requestId: `${payload.id}:main` });
@@ -12714,6 +12844,15 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         + ` · 段(排队/准备/生成) ${segTxt}`,
       );
     } catch (e: any) {
+      /**
+       * U34 批 2：这一轮已被新消息打断（或批 3 真中止的 interrupted/aborted）
+       * → 错误静默：不发错误话术、不打 warn，`finally` 照常清理并放行新消息。
+       */
+      if (turnControl.shouldDiscard(tcKey) || e?.kind === 'interrupted' || e?.kind === 'aborted') {
+        log.debug('上一轮已被新消息打断，错误静默');
+        try { turnControl.setStage(tcKey, 'done'); } catch {}
+        return;
+      }
       /** U03：凭据失效翻译成 ModelUnavailable（下一次 agentFor 会直接拦住） */
       const mapped = modelAvailability.modelFailure(modelProvider, e);
       if (mapped instanceof ModelUnavailable) e = mapped;
@@ -12842,6 +12981,14 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       keywordNote.delete(chat.chatId);
       /** 换人格提示每个会话只消费一次；5 分钟后整体过期 */
       switchNote.consume(chat.chatId);
+      /**
+       * U34 批 2：活跃轮条目收尾——必须在 `release` 之前删掉：`release` 会立刻
+       * 放行攒着的新消息并开下一轮（下一轮 `begin` 覆盖同名键）。包 try/catch：
+       * 状态机出错不能拖垮 `release`（否则攒批饿死）。
+       */
+      try {
+        turnControl.finish(tcKey);
+      } catch {}
       /**
        * 照 aurabot 的 release()：这一轮（含回话落盘）真的结束了，
        * 把期间攒着的消息合成一批放行。没有攒批时是空操作，多调无害。
