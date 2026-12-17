@@ -20156,6 +20156,8 @@ window.__ModuleLoader__.load({
             /** L3（核心接管）按 ext-tier 的 type-name 口径手打扩展 id */
             const [tierTyped, setTierTyped] = useState('');
             const [revokeAsk, setRevokeAsk] = useState(null);
+            /** U50 批 2：市场 / 已装行的「选择版本」弹窗目标（null = 关闭） */
+            const [versionFor, setVersionFor] = useState(null);
             const [market, setMarket] = useState(null);
             const [marketBusy, setMarketBusy] = useState('');
             /** 053b：`/status` 的 scriptContext 观测（拿不到就不画） */
@@ -20359,6 +20361,7 @@ window.__ModuleLoader__.load({
                             op, id,
                             /** 强制重装的 force 要跟着确认框走，否则第二次请求会被「已是最新版」短路 */
                             extra,
+                            /* 注：extra 同时保留 version，确认后重发仍装用户选的那个版本（087 §6.3 改坏点 ④） */
                             /**
                              * `kind === 'script'`（任务 032）：脚本的确认页文案与扩展不同——
                              * 脚本没有 scope 令牌，它要的是「进程内能力」，按钮写成
@@ -20369,7 +20372,7 @@ window.__ModuleLoader__.load({
                             tier: r.tier || '', tierLabel: r.tierLabel || '', tierColor: r.tierColor || '',
                             confirm: r.confirm || '', risks: r.risks || [], message: r.message || '',
                         });
-                        return;
+                        return r;
                     }
                     /**
                      * 042 严格模式：宿主在「启用 / 安装」那一刻就拒了（目录没落位、
@@ -20405,12 +20408,50 @@ window.__ModuleLoader__.load({
                         /** 一步定位：直接展开这一行的设置区，不用再去找「设置」按钮 */
                         await openCfg(gap.id);
                     }
+                    return r;
                 }
                 finally {
                     stopProgress();
                     setTimeout(() => setMarketProgress(null), 3000);
                     setMarketBusy('');
                 }
+            };
+            /**
+             * U50 批 2：从「选择版本」弹窗里发起指定版本安装。
+             *
+             * 透传 `version` 走既有 `marketAct`（敏感 scope 的确认框会把 extra 里的
+             * `version` 原样带回）；成功或转到权限确认弹窗就关闭版本弹窗，
+             * 其它失败保留弹窗与 toast，方便重试。
+             */
+            const doVersionInstall = async (version, extra = {}) => {
+                if (!versionFor)
+                    return;
+                const r = await marketAct('extensions.market.install', versionFor.id, { version, ...extra });
+                if (r?.ok === true
+                    || r?.reason === 'needs_scope_confirm'
+                    || r?.reason === 'needs_tier_confirm') {
+                    setVersionFor(null);
+                }
+            };
+            /**
+             * 已装行 → 市场行多版本数据（同一 ExtSettingsBlock 内已有 market 状态，不新增请求）。
+             * 找不到对应市场行 / 旧索引单版本 / 缺 installedVersion 时返回 null（静默隐藏按钮）。
+             */
+            const versionEntryForInstalled = (x) => {
+                if (x.foreign)
+                    return null;
+                const mrow = Array.isArray(market?.rows)
+                    ? market.rows.find((r) => r && r.id === x.id)
+                    : null;
+                if (!mrow || !Array.isArray(mrow.versions))
+                    return null;
+                const installedVersion = mrow.installedVersion || x.version || '';
+                if (mrow.versions.length <= 1 || !installedVersion)
+                    return null;
+                return {
+                    id: x.id, name: x.name || x.id, installed: true,
+                    versions: mrow.versions, installedVersion,
+                };
             };
             const confirmScopeAct = async () => {
                 const ask = scopeAsk;
@@ -21102,6 +21143,22 @@ window.__ModuleLoader__.load({
                             disabled: marketBusy === x.id || !!scopeAsk || !!revokeAsk,
                             onClick: () => setRevokeAsk(x.id),
                         }, '停用')
+                        : null, 
+                    /**
+                     * U50 批 2：市场行「选择版本」。
+                     * 旧后端没有 versions / installedVersion 字段时整块隐藏，行为与之前一致。
+                     */
+                    !x.revoked && Array.isArray(x.versions) && x.versions.length > 0
+                        && (x.versions.length > 1 || (x.installed && !!x.installedVersion))
+                        ? h('button', {
+                            type: 'button', className: 'roost-btn', style: { marginTop: 6, marginLeft: 6 },
+                            disabled: marketBusy === x.id || !!scopeAsk || !!revokeAsk || !!versionFor,
+                            title: x.installedVersion ? `当前已装 v${x.installedVersion}` : '选择要安装的版本',
+                            onClick: () => setVersionFor({
+                                id: x.id, name: x.name || x.id, installed: !!x.installed,
+                                versions: x.versions, installedVersion: x.installedVersion || '',
+                            }),
+                        }, '选择版本')
                         : null)))
                     : (market && market.ok === false
                         /**
@@ -21379,7 +21436,14 @@ window.__ModuleLoader__.load({
                         confirmLabel: x.foreign ? '确认删除（先备份）' : '确认卸载',
                         disabled: marketBusy === x.id || !!scopeAsk || !!revokeAsk,
                         onConfirm: () => marketAct('extensions.market.remove', x.id, x.foreign ? { force: true } : {}),
-                    })), cfgFor === x.id && cfgData
+                    }), ((vf) => vf
+                        ? h('button', {
+                            type: 'button', className: 'roost-btn',
+                            disabled: marketBusy === x.id || !!scopeAsk || !!revokeAsk || !!versionFor,
+                            title: `当前已装 v${vf.installedVersion}`,
+                            onClick: () => setVersionFor(vf),
+                        }, '选择版本')
+                        : null)(versionEntryForInstalled(x))), cfgFor === x.id && cfgData
                         ? h('div', {
                             style: {
                                 marginTop: 8, paddingTop: 8,
@@ -21487,6 +21551,81 @@ window.__ModuleLoader__.load({
                     type: 'button', className: 'roost-btn', disabled: forkBusy,
                     onClick: () => setForkFor(''),
                 }, '取消')))
+                : null, 
+            /**
+             * U50 批 2：VersionModal（「选择版本」弹窗，市场行 / 已装行共用）。
+             * 只读已有 market 行数据；安装沿用 marketAct（version 随 extra 透传，
+             * 跨 needs_scope_confirm 确认后仍装所选版本）。
+             */
+            versionFor
+                ? h('div', {
+                    className: 'cap-modal',
+                    onClick: () => { if (marketBusy !== versionFor.id)
+                        setVersionFor(null); },
+                }, h('div', {
+                    className: 'cap-modal-b', style: { width: 'min(520px,100%)' },
+                    onClick: (e) => e.stopPropagation(),
+                }, h('div', { className: 'cap-modal-h' }, h('span', { className: 't' }, `选择版本 · ${versionFor.name}`), h('button', {
+                    type: 'button', className: 'roost-btn',
+                    disabled: marketBusy === versionFor.id,
+                    onClick: () => setVersionFor(null),
+                }, '关闭')), h('div', { className: 'cap-modal-c' }, ((vlist) => {
+                    const installedVer = versionFor.installedVersion || '';
+                    const instIdx = vlist.findIndex((v) => v.version === installedVer);
+                    return vlist.map((v, i) => {
+                        const isLatest = vlist[0]?.version === v.version;
+                        const isCurrent = !!installedVer && v.version === installedVer;
+                        const incompatible = v.compatible === false;
+                        const revoked = v.revoked === true;
+                        const downgrade = !!installedVer && instIdx >= 0 && i > instIdx;
+                        const busy = marketBusy === versionFor.id;
+                        const reason = revoked ? '已撤回' : (incompatible ? `不兼容：需宿主 ≥ ${v.minHost || ''}` : '');
+                        return h('div', {
+                            key: v.version,
+                            style: {
+                                padding: '8px 0',
+                                borderBottom: '1px solid var(--line-soft)',
+                            },
+                        }, h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } }, h('strong', null, `v${v.version}`), isLatest ? h('span', { className: 'd' }, '最新') : null, isCurrent ? h('span', { className: 'd' }, '已装') : null, revoked ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, '已撤回') : null, incompatible
+                            ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, v.minHost ? `不兼容：需宿主 ≥ ${v.minHost}` : '不兼容')
+                            : null, v.releasedAt ? h('span', { className: 'd' }, String(v.releasedAt)) : null), downgrade
+                            ? h('div', { className: 'roost-note', style: { color: 'var(--warn)' } }, '降级：将替换当前目录、保留 config.json，可能缺新功能')
+                            : null, h('div', { style: { marginTop: 6 } }, revoked || incompatible
+                            ? h('button', {
+                                type: 'button', className: 'roost-btn', disabled: true,
+                                title: reason || '不可安装',
+                            }, isCurrent ? '重装' : '安装此版本')
+                            : isCurrent
+                                ? h(ConfirmLink, {
+                                    label: '重装',
+                                    confirmLabel: '确认强制重装（覆盖当前版本）',
+                                    danger: false, disabled: busy,
+                                    onConfirm: () => doVersionInstall(v.version, { force: true }),
+                                })
+                                : downgrade
+                                    ? h(ConfirmLink, {
+                                        label: '切换到此版本',
+                                        confirmLabel: '降级：将替换当前目录、保留 config.json，可能缺新功能',
+                                        disabled: busy,
+                                        onConfirm: () => doVersionInstall(v.version),
+                                    })
+                                    : h('button', {
+                                        type: 'button', className: 'roost-btn',
+                                        disabled: busy,
+                                        onClick: () => doVersionInstall(v.version),
+                                    }, installedVer ? '切换到此版本' : '安装此版本')));
+                    });
+                })(Array.isArray(versionFor.versions) ? versionFor.versions : [])), h('div', {
+                    className: 'cap-modal-s',
+                    style: {
+                        display: 'flex', justifyContent: 'flex-end',
+                        borderBottom: 0, borderTop: '1px solid var(--line-soft)',
+                    },
+                }, h('button', {
+                    type: 'button', className: 'roost-btn',
+                    disabled: marketBusy === versionFor.id,
+                    onClick: () => setVersionFor(null),
+                }, '关闭'))))
                 : null);
         }
         /**
