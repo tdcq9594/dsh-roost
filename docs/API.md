@@ -176,7 +176,7 @@
 | POST | `/v1/say` | `say:write` | ✅ 可用 | 让机器人主动说一句；`pending` 表示进审核，不是已发出 |
 | GET | `/v1/self` | `state:read` | ✅ 可用 | 她现在的对外形象（名字 / 签名 / 头像设定）+ 最近 10 条变更历史；不含平台实时状态 |
 | POST | `/v1/self/propose` | `prompt:write` | ✅ 可用 | **提议**改名字 / 签名 / 头像：`{ kind: name / sign / avatar, value }`。响应 `pending:true` = 已发到主人私聊，他点确认按钮才真的改 |
-| POST | `/v1/send` | `message:write` | ✅ 可用 | 扩展直接把文本 / 文件 / 官方图文卡片发进会话，不跑模型；`target` 可填 `owner` 由宿主解析主人，或 `recent` 挑最近说过话且有授权的群 |
+| POST | `/v1/send` | `message:write` | ✅ 可用 | 扩展直接把文本 / 文件 / 语音 / 官方图文卡片发进会话，不跑模型；`target` 可填 `owner` 由宿主解析主人，或 `recent` 挑最近说过话且有授权的群；`voice` 传扩展数据目录内的 .silk 绝对路径可主动发语音条（须绑 extId），响应体 `voice` 给出发送结果，无语音时为 null |
 | POST | `/v1/session.configure` | `prompt:write` | ✅ 可用 | 切人格 / 设模型 / 清覆盖：`{ chatId?, senderId?, persona?, model?, clear? }`。`chatId` 改**这个会话**，`senderId`（**发送者 openid**）改**这个人**（走到哪都用他那一套，优先级高于会话），都不传才是全局。`model` 只能按会话配，和 `senderId` 一起用会 400 |
 | POST | `/v1/session.ensure` | `session:write` | ✅ 可用 | 确保会话存在 |
 | GET | `/v1/state` | `state:read` | ✅ 可用 | 读机器人与当前会话的状态（在线、绑定、档位） |

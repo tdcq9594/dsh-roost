@@ -10793,6 +10793,34 @@ window.__ModuleLoader__.load({
              * 「面板渲染出错」——「排障」和「上下文」两页都会中。
              */
             const ut = usageInfo?.total || {};
+            /**
+             * 088-2b：按来源（近 7 天）。`bySource` 由服务端 `usage.summary()` 给出
+             * （key 为来源枚举，可能含 `unknown` 残差）；旧服务端可能缺字段、
+             * 中间层可能给数组/非对象——一律当「无来源明细」，不能把整节打崩。
+             */
+            const bySrc = usageInfo?.bySource && typeof usageInfo.bySource === 'object' && !Array.isArray(usageInfo.bySource)
+                ? usageInfo.bySource
+                : null;
+            const SRC_LABELS = {
+                chat: '主对话',
+                review: '发送前审核',
+                system: '系统',
+                proactive: '主动',
+                background: '后台整理',
+                'ext-llm': '扩展直调',
+                other: '其它',
+                unknown: '未分来源（旧数据）',
+            };
+            const srcEntries = bySrc
+                ? Object.entries(bySrc)
+                    .map(([key, v], i) => ({ key, v, i, billed: billedOf(v) }))
+                    .sort((a, b) => (b.billed - a.billed) || (a.i - b.i))
+                : [];
+            const totalBilled = Number(billedOf(ut));
+            /** 金额列只在服务端明确声明有价（priced === true）的来源存在时才出现 */
+            const srcShowCost = srcEntries.some(({ v }) => v?.cost && v.cost.priced === true);
+            const srcTh = { textAlign: 'left', padding: '4px 8px', fontWeight: 600, borderBottom: '1px solid var(--line-soft)' };
+            const srcTd = { padding: '4px 8px', borderBottom: '1px solid var(--line-soft)' };
             return h('div', null, h(Sec, { n: numbered ? '01' : null, title: '窗口占用', right: h('button', { type: 'button', className: 'roost-btn', onClick: reload }, '刷新') }, pct == null
                 ? h('div', { className: 'roost-empty' }, '读不到占用。服务商还没回报过用量时会这样——这时按轮数兜底：聊到 ', h('span', { className: 'roost-code' }, th.maxTurns ?? 40), ' 轮会压一次。')
                 : h('div', null, h('div', { className: 'roost-mood-row', style: { marginBottom: 6 } }, h('span', { className: 'roost-mood-k' }, '占用'), h(Bar, { v: pct / 100 }), h('span', { className: 'roost-mood-w' }, pct.toFixed(1) + '%')), h('div', { className: 'roost-note' }, `已用 ${(p.projected || p.tokens || 0).toLocaleString()} / ${(p.window || 0).toLocaleString()} tokens`)), h('div', { className: 'roost-note' }, 
@@ -10853,7 +10881,11 @@ window.__ModuleLoader__.load({
                     + ` · 命中 ${ut.cacheHit == null ? '—' : ut.cacheHit + '%'}`), h(Row, { k: '轮数' }, String(ut.turns || 0)), Object.entries(usageInfo.chats || {})
                     .sort((a, b) => billedOf(b[1]) - billedOf(a[1]))
                     .slice(0, 3)
-                    .map(([cid, v], i) => h(Row, { k: i === 0 ? '最多' : '' }, `${String(cid).slice(0, 8)} · ${v.turns} 轮 · 计费 ${Number(billedOf(v)).toLocaleString()}`))), h('div', { className: 'roost-note' }, '这里只统计 token，不折算金额——订阅制或免费额度下算出来的美元数不是账单。'
+                    .map(([cid, v], i) => h(Row, { k: i === 0 ? '最多' : '' }, `${String(cid).slice(0, 8)} · ${v.turns} 轮 · 计费 ${Number(billedOf(v)).toLocaleString()}`)), h('div', { style: { marginTop: 10 } }, h('div', { className: 'roost-muted', style: { fontSize: 12, marginBottom: 4 } }, '按来源（近 7 天）'), !bySrc || Object.keys(bySrc).length === 0
+                    ? h('div', { className: 'roost-muted' }, '暂无按来源明细（旧记录未分来源）')
+                    : h('div', { style: { maxHeight: 220, overflow: 'auto', border: '1px solid var(--line-soft)', borderRadius: 8 } }, h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: 12 } }, h('thead', null, h('tr', null, h('th', { style: srcTh }, '来源'), h('th', { style: srcTh }, '轮次'), h('th', { style: srcTh }, '计费 token'), h('th', { style: srcTh }, '占比'), h('th', { style: srcTh }, '命中'), srcShowCost ? h('th', { style: srcTh }, '金额') : null)), h('tbody', null, srcEntries.map(({ key, v, billed }) => h('tr', { key }, h('td', { style: srcTd }, SRC_LABELS[key] || key), h('td', { style: srcTd }, String(v?.turns || 0)), h('td', { style: srcTd }, Number(billed).toLocaleString()), h('td', { style: srcTd }, totalBilled > 0 ? `${(billed / totalBilled * 100).toFixed(1)}%` : '—'), h('td', { style: srcTd }, v?.cacheHit == null ? '—' : `${v.cacheHit}%`), srcShowCost
+                        ? h('td', { style: srcTd }, v?.cost && v.cost.priced === true ? `¥${Number(v.cost.yuan || 0).toFixed(2)}` : '—')
+                        : null))))))), h('div', { className: 'roost-note' }, '这里只统计 token，不折算金额——订阅制或免费额度下算出来的美元数不是账单。'
                 + '按「天 × 会话」记在 data/usage.json，只存数字不存内容。')));
         }
         /* ---------------- 会话 ---------------- */
@@ -20074,6 +20106,45 @@ window.__ModuleLoader__.load({
                 ? h('div', { className: 'roost-list' }, diag.recent.slice(0, 5).map((r, i) => h('div', { key: i, className: 'diag-item' }, h('div', { className: 't' }, `${r.tool}${toolNote(r.tool) ? ' ' + toolNote(r.tool) : ''} · ${EXT_BUCKET_LABEL[r.bucket] || r.bucket}`), h('div', { className: 'd' }, `${EXT_LAYER_LABEL[r.layer] || r.layer}：${r.rule}`))))
                 : h('div', { className: 'roost-empty' }, '最近没有拒绝记录。')));
         }
+        /**
+         * U58（093）：后端 `serviceState` → 面板徽章的短文本 / 颜色 / title。
+         * `ok` 与无效输入返回 null（不画）；行上没有 `serviceState` 时由调用方回退旧字段。
+         * 文案与 092 §4.3 短文本一致；`title` 直接取服务端固定中文 `reason`（不含原始异常）。
+         */
+        function serviceBadgeOf(st) {
+            if (!st || typeof st !== 'object')
+                return null;
+            const state = String(st.state || '');
+            const code = String(st.code || '');
+            const title = String(st.reason || '');
+            if (state === 'ok')
+                return null;
+            if (state === 'broken') {
+                const text = code === 'manifest_changed' ? '故障（清单被改）'
+                    : code === 'manifest_invalid' ? '故障（清单无效）'
+                        : code === 'crash' ? '故障（崩溃）'
+                            : code === 'hang' ? '故障（卡住）'
+                                : '故障';
+                return { text, color: 'var(--bad)', title, cfgLink: false };
+            }
+            if (state === 'unconfigured') {
+                if (code === 'config_missing') {
+                    const m = /缺\s*(\d+)\s*项/.exec(title);
+                    return { text: m ? `没配 · 缺 ${m[1]} 项` : '没配', color: 'var(--warn)', title, cfgLink: true };
+                }
+                const text = code === 'requires_unmet' ? '没配（缺依赖）'
+                    : code === 'token_missing' ? '没配（未授权）'
+                        : '没配';
+                return { text, color: 'var(--warn)', title, cfgLink: true };
+            }
+            if (state === 'disabled') {
+                const text = code === 'disabled_revoked' ? '已停用（已撤回）' : '已停用';
+                return { text, color: 'var(--muted, #888)', title, cfgLink: false };
+            }
+            if (state === 'unknown')
+                return { text: '未检测', color: 'var(--muted, #888)', title, cfgLink: false };
+            return null;
+        }
         /** 设置页：扩展清单 + usage 预览编辑 + 两个凭据状态。 */
         function ExtSettingsBlock({ toast, part = 'all', reloadExtPages }) {
             /**
@@ -20117,6 +20188,8 @@ window.__ModuleLoader__.load({
             /** L3（核心接管）按 ext-tier 的 type-name 口径手打扩展 id */
             const [tierTyped, setTierTyped] = useState('');
             const [revokeAsk, setRevokeAsk] = useState(null);
+            /** U50 批 2：市场 / 已装行的「选择版本」弹窗目标（null = 关闭） */
+            const [versionFor, setVersionFor] = useState(null);
             const [market, setMarket] = useState(null);
             const [marketBusy, setMarketBusy] = useState('');
             /** 053b：`/status` 的 scriptContext 观测（拿不到就不画） */
@@ -20320,6 +20393,7 @@ window.__ModuleLoader__.load({
                             op, id,
                             /** 强制重装的 force 要跟着确认框走，否则第二次请求会被「已是最新版」短路 */
                             extra,
+                            /* 注：extra 同时保留 version，确认后重发仍装用户选的那个版本（087 §6.3 改坏点 ④） */
                             /**
                              * `kind === 'script'`（任务 032）：脚本的确认页文案与扩展不同——
                              * 脚本没有 scope 令牌，它要的是「进程内能力」，按钮写成
@@ -20330,7 +20404,7 @@ window.__ModuleLoader__.load({
                             tier: r.tier || '', tierLabel: r.tierLabel || '', tierColor: r.tierColor || '',
                             confirm: r.confirm || '', risks: r.risks || [], message: r.message || '',
                         });
-                        return;
+                        return r;
                     }
                     /**
                      * 042 严格模式：宿主在「启用 / 安装」那一刻就拒了（目录没落位、
@@ -20366,12 +20440,50 @@ window.__ModuleLoader__.load({
                         /** 一步定位：直接展开这一行的设置区，不用再去找「设置」按钮 */
                         await openCfg(gap.id);
                     }
+                    return r;
                 }
                 finally {
                     stopProgress();
                     setTimeout(() => setMarketProgress(null), 3000);
                     setMarketBusy('');
                 }
+            };
+            /**
+             * U50 批 2：从「选择版本」弹窗里发起指定版本安装。
+             *
+             * 透传 `version` 走既有 `marketAct`（敏感 scope 的确认框会把 extra 里的
+             * `version` 原样带回）；成功或转到权限确认弹窗就关闭版本弹窗，
+             * 其它失败保留弹窗与 toast，方便重试。
+             */
+            const doVersionInstall = async (version, extra = {}) => {
+                if (!versionFor)
+                    return;
+                const r = await marketAct('extensions.market.install', versionFor.id, { version, ...extra });
+                if (r?.ok === true
+                    || r?.reason === 'needs_scope_confirm'
+                    || r?.reason === 'needs_tier_confirm') {
+                    setVersionFor(null);
+                }
+            };
+            /**
+             * 已装行 → 市场行多版本数据（同一 ExtSettingsBlock 内已有 market 状态，不新增请求）。
+             * 找不到对应市场行 / 旧索引单版本 / 缺 installedVersion 时返回 null（静默隐藏按钮）。
+             */
+            const versionEntryForInstalled = (x) => {
+                if (x.foreign)
+                    return null;
+                const mrow = Array.isArray(market?.rows)
+                    ? market.rows.find((r) => r && r.id === x.id)
+                    : null;
+                if (!mrow || !Array.isArray(mrow.versions))
+                    return null;
+                const installedVersion = mrow.installedVersion || x.version || '';
+                if (mrow.versions.length <= 1 || !installedVersion)
+                    return null;
+                return {
+                    id: x.id, name: x.name || x.id, installed: true,
+                    versions: mrow.versions, installedVersion,
+                };
             };
             const confirmScopeAct = async () => {
                 const ask = scopeAsk;
@@ -21063,6 +21175,22 @@ window.__ModuleLoader__.load({
                             disabled: marketBusy === x.id || !!scopeAsk || !!revokeAsk,
                             onClick: () => setRevokeAsk(x.id),
                         }, '停用')
+                        : null, 
+                    /**
+                     * U50 批 2：市场行「选择版本」。
+                     * 旧后端没有 versions / installedVersion 字段时整块隐藏，行为与之前一致。
+                     */
+                    !x.revoked && Array.isArray(x.versions) && x.versions.length > 0
+                        && (x.versions.length > 1 || (x.installed && !!x.installedVersion))
+                        ? h('button', {
+                            type: 'button', className: 'roost-btn', style: { marginTop: 6, marginLeft: 6 },
+                            disabled: marketBusy === x.id || !!scopeAsk || !!revokeAsk || !!versionFor,
+                            title: x.installedVersion ? `当前已装 v${x.installedVersion}` : '选择要安装的版本',
+                            onClick: () => setVersionFor({
+                                id: x.id, name: x.name || x.id, installed: !!x.installed,
+                                versions: x.versions, installedVersion: x.installedVersion || '',
+                            }),
+                        }, '选择版本')
                         : null)))
                     : (market && market.ok === false
                         /**
@@ -21101,10 +21229,19 @@ window.__ModuleLoader__.load({
                         ? h('div', { className: 'roost-list', style: { marginTop: 6 } }, market.scripts.map((x) => h('div', { key: `script-${x.id}`, className: 'ext-row' }, h('span', { className: 't' }, `${x.name || x.id} · ${x.id}`, x.version ? h('span', { className: 'd' }, ` · v${x.version}`) : null, h('span', { className: 'd' }, ` · ${x.size ? `${Math.round((x.size / 1024) * 10) / 10} KB` : '大小未知'}`), h('span', { className: 'd' }, x.runtime === 'worker' ? ' · worker' : ' · 进程内'), x.revoked ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ' · 已撤回') : null, x.updateAvailable ? h('span', { className: 'd', style: { color: 'var(--warn)' } }, ' · 有更新') : null, x.installed ? h('span', { className: 'd' }, ' · 已装') : null, 
                         /** 条目不合规的原因（超 256KB / 未知权限 / 缺 sha256）直接摆出来 */
                         x.label ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ` · ${x.label}`) : null, 
-                        /** 054：监督层停用（崩溃 / 卡住）红徽章 */
-                        x.disabled
-                            ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ` · 已停用（${x.disabledReason === 'hang' ? '卡住' : '崩溃'}）`)
-                            : null), x.description ? h('span', { className: 'd' }, x.description) : null, h('span', { className: 'd', style: { display: 'block', marginTop: 3 } }, (x.permLines || []).length
+                        /** 054：监督层停用（崩溃 / 卡住）红徽章；093：有 serviceState 时按其分类渲染，无则回退旧文案 */
+                        (() => {
+                            const svc = x.serviceState;
+                            if (svc && typeof svc === 'object') {
+                                const b = serviceBadgeOf(svc);
+                                return b
+                                    ? h('span', { className: 'd', style: { color: b.color }, title: b.title }, ` · ${b.text}`)
+                                    : null;
+                            }
+                            return x.disabled
+                                ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ` · 已停用（${x.disabledReason === 'hang' ? '卡住' : '崩溃'}）`)
+                                : null;
+                        })()), x.description ? h('span', { className: 'd' }, x.description) : null, h('span', { className: 'd', style: { display: 'block', marginTop: 3 } }, (x.permLines || []).length
                             ? `权限：${x.permLines.map((p) => p.label).join('、')}`
                             : '权限：无（拿不到文件 / 网络 / 模型 / 记忆）'), h('div', { style: { display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' } }, x.revoked
                             ? h('span', { className: 'd' }, '拒绝安装')
@@ -21251,13 +21388,32 @@ window.__ModuleLoader__.load({
                      * 042 之后「要不要拦」由上面那个严格模式开关决定，而红点点名的
                      * 与拒绝时点名的是**同一份** `missing`。
                      */
-                    x.configStatus && x.configStatus.ok === false
-                        ? h('span', {
-                            className: 'roost-warn-dot',
-                            title: `缺 ${x.configStatus.missing.length} 项必填：${x.configStatus.missing.join('、')}（点击展开设置）`,
-                            onClick: () => openCfg(x.id),
-                        }, `配置不完整 · 缺 ${x.configStatus.missing.length} 项`)
-                        : null), h('textarea', {
+                    /**
+                     * 093（U58-min）：行上有 `serviceState` 时按分类渲染徽章（ok 不画；
+                     * title 用服务端固定 reason，没配可点开设置）；没有该字段（旧后端）
+                     * 时严格回退原来的 `configStatus` 红点逻辑。
+                     */
+                    (() => {
+                        const svc = x.serviceState;
+                        if (svc && typeof svc === 'object') {
+                            const b = serviceBadgeOf(svc);
+                            if (!b)
+                                return null;
+                            return h('span', {
+                                className: 'roost-warn-dot',
+                                style: { color: b.color, cursor: b.cfgLink ? 'pointer' : 'default' },
+                                title: b.title,
+                                onClick: b.cfgLink ? () => openCfg(x.id) : undefined,
+                            }, b.text);
+                        }
+                        return x.configStatus && x.configStatus.ok === false
+                            ? h('span', {
+                                className: 'roost-warn-dot',
+                                title: `缺 ${x.configStatus.missing.length} 项必填：${x.configStatus.missing.join('、')}（点击展开设置）`,
+                                onClick: () => openCfg(x.id),
+                            }, `配置不完整 · 缺 ${x.configStatus.missing.length} 项`)
+                            : null;
+                    })()), h('textarea', {
                         className: 'roost-input', rows: 2, style: { width: '100%', marginTop: 6 },
                         value: drafts[x.id] ?? '', spellCheck: false, disabled: x.foreign,
                         onChange: (e) => setDrafts({ ...drafts, [x.id]: e.target.value }),
@@ -21312,7 +21468,14 @@ window.__ModuleLoader__.load({
                         confirmLabel: x.foreign ? '确认删除（先备份）' : '确认卸载',
                         disabled: marketBusy === x.id || !!scopeAsk || !!revokeAsk,
                         onConfirm: () => marketAct('extensions.market.remove', x.id, x.foreign ? { force: true } : {}),
-                    })), cfgFor === x.id && cfgData
+                    }), ((vf) => vf
+                        ? h('button', {
+                            type: 'button', className: 'roost-btn',
+                            disabled: marketBusy === x.id || !!scopeAsk || !!revokeAsk || !!versionFor,
+                            title: `当前已装 v${vf.installedVersion}`,
+                            onClick: () => setVersionFor(vf),
+                        }, '选择版本')
+                        : null)(versionEntryForInstalled(x))), cfgFor === x.id && cfgData
                         ? h('div', {
                             style: {
                                 marginTop: 8, paddingTop: 8,
@@ -21420,6 +21583,81 @@ window.__ModuleLoader__.load({
                     type: 'button', className: 'roost-btn', disabled: forkBusy,
                     onClick: () => setForkFor(''),
                 }, '取消')))
+                : null, 
+            /**
+             * U50 批 2：VersionModal（「选择版本」弹窗，市场行 / 已装行共用）。
+             * 只读已有 market 行数据；安装沿用 marketAct（version 随 extra 透传，
+             * 跨 needs_scope_confirm 确认后仍装所选版本）。
+             */
+            versionFor
+                ? h('div', {
+                    className: 'cap-modal',
+                    onClick: () => { if (marketBusy !== versionFor.id)
+                        setVersionFor(null); },
+                }, h('div', {
+                    className: 'cap-modal-b', style: { width: 'min(520px,100%)' },
+                    onClick: (e) => e.stopPropagation(),
+                }, h('div', { className: 'cap-modal-h' }, h('span', { className: 't' }, `选择版本 · ${versionFor.name}`), h('button', {
+                    type: 'button', className: 'roost-btn',
+                    disabled: marketBusy === versionFor.id,
+                    onClick: () => setVersionFor(null),
+                }, '关闭')), h('div', { className: 'cap-modal-c' }, ((vlist) => {
+                    const installedVer = versionFor.installedVersion || '';
+                    const instIdx = vlist.findIndex((v) => v.version === installedVer);
+                    return vlist.map((v, i) => {
+                        const isLatest = vlist[0]?.version === v.version;
+                        const isCurrent = !!installedVer && v.version === installedVer;
+                        const incompatible = v.compatible === false;
+                        const revoked = v.revoked === true;
+                        const downgrade = !!installedVer && instIdx >= 0 && i > instIdx;
+                        const busy = marketBusy === versionFor.id;
+                        const reason = revoked ? '已撤回' : (incompatible ? `不兼容：需宿主 ≥ ${v.minHost || ''}` : '');
+                        return h('div', {
+                            key: v.version,
+                            style: {
+                                padding: '8px 0',
+                                borderBottom: '1px solid var(--line-soft)',
+                            },
+                        }, h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } }, h('strong', null, `v${v.version}`), isLatest ? h('span', { className: 'd' }, '最新') : null, isCurrent ? h('span', { className: 'd' }, '已装') : null, revoked ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, '已撤回') : null, incompatible
+                            ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, v.minHost ? `不兼容：需宿主 ≥ ${v.minHost}` : '不兼容')
+                            : null, v.releasedAt ? h('span', { className: 'd' }, String(v.releasedAt)) : null), downgrade
+                            ? h('div', { className: 'roost-note', style: { color: 'var(--warn)' } }, '降级：将替换当前目录、保留 config.json，可能缺新功能')
+                            : null, h('div', { style: { marginTop: 6 } }, revoked || incompatible
+                            ? h('button', {
+                                type: 'button', className: 'roost-btn', disabled: true,
+                                title: reason || '不可安装',
+                            }, isCurrent ? '重装' : '安装此版本')
+                            : isCurrent
+                                ? h(ConfirmLink, {
+                                    label: '重装',
+                                    confirmLabel: '确认强制重装（覆盖当前版本）',
+                                    danger: false, disabled: busy,
+                                    onConfirm: () => doVersionInstall(v.version, { force: true }),
+                                })
+                                : downgrade
+                                    ? h(ConfirmLink, {
+                                        label: '切换到此版本',
+                                        confirmLabel: '降级：将替换当前目录、保留 config.json，可能缺新功能',
+                                        disabled: busy,
+                                        onConfirm: () => doVersionInstall(v.version),
+                                    })
+                                    : h('button', {
+                                        type: 'button', className: 'roost-btn',
+                                        disabled: busy,
+                                        onClick: () => doVersionInstall(v.version),
+                                    }, installedVer ? '切换到此版本' : '安装此版本')));
+                    });
+                })(Array.isArray(versionFor.versions) ? versionFor.versions : [])), h('div', {
+                    className: 'cap-modal-s',
+                    style: {
+                        display: 'flex', justifyContent: 'flex-end',
+                        borderBottom: 0, borderTop: '1px solid var(--line-soft)',
+                    },
+                }, h('button', {
+                    type: 'button', className: 'roost-btn',
+                    disabled: marketBusy === versionFor.id,
+                    onClick: () => setVersionFor(null),
+                }, '关闭'))))
                 : null);
         }
         /**
@@ -24491,6 +24729,19 @@ window.__ModuleLoader__.load({
                 catch { /* 页面已走 */ }
             };
             /**
+             * D3：已挂载期间主题快照变化再发一次（首挂载由 iframe onLoad 负责）。
+             * 用序列化 key 而不是 themeVars 对象身份当依赖：父组件每次重渲染都会
+             * 重新构造对象，按身份比会每次都重发。
+             */
+            const themeKey = themeVars ? JSON.stringify(themeVars) : '';
+            const lastThemeKeyRef = useRef(themeKey);
+            useEffect(() => {
+                if (lastThemeKeyRef.current === themeKey)
+                    return;
+                lastThemeKeyRef.current = themeKey;
+                sendTheme();
+            }, [themeKey]);
+            /**
              * 沙箱页面的**唯一通道**。
              *
              * 页面是 opaque origin（`sandbox` 没给 `allow-same-origin`），它既读不到
@@ -25185,6 +25436,65 @@ window.__ModuleLoader__.load({
             { id: 'magenta', label: '洋红', dark: '#e85a8a', light: '#be185d' },
         ]);
         const accentOf = (id) => ACCENT_PRESETS.find((a) => a.id === id) || ACCENT_PRESETS[0];
+        /**
+         * 扩展页主题快照（D1/D2）：`accent='host'`（或预设色为空）时解析宿主实际强调色，
+         * 并附带一批宿主 `--dsw-alias-*` 令牌——沙箱 iframe 是 opaque origin，读不到
+         * 父文档 CSS 变量，只能由宿主读好后随 `roost:theme` 递过去。
+         *
+         * 读 CSS 一律带 `document` / `getComputedStyle` 守卫 + try/catch：Node 渲染夹具
+         * 没有真实 DOM，取不到时回退默认色（`#2563eb`，与宿主 `--accent` 兜底同源）或跳过。
+         */
+        const EXT_THEME_FALLBACK_ACCENT = '#2563eb';
+        const EXT_THEME_TOKENS = Object.freeze([
+            '--dsw-alias-label-primary',
+            '--dsw-alias-label-secondary',
+            '--dsw-alias-label-tertiary',
+            '--dsw-alias-bg-base',
+            '--dsw-alias-bg-l1',
+            '--dsw-alias-bg-layer-2',
+            '--dsw-alias-border-secondary',
+            '--dsw-alias-state-danger',
+            '--dsw-alias-state-success',
+            '--dsw-alias-button-primary-fill',
+            '--dsw-alias-fill-secondary',
+            '--dsw-alias-interactive-bg-hover',
+            '--dsw-alias-brand-primary',
+            '--dsw-alias-label-primary-foreground',
+            '--dsw-alias-markdown-code-block',
+        ]);
+        function hostThemeVar(name) {
+            try {
+                if (typeof document === 'undefined' || !document)
+                    return '';
+                const root = document.documentElement;
+                if (!root || typeof getComputedStyle !== 'function')
+                    return '';
+                const v = getComputedStyle(root).getPropertyValue(name);
+                return String(v == null ? '' : v).trim();
+            }
+            catch {
+                return '';
+            }
+        }
+        function extThemeVarsOf(accent, cardFill) {
+            const preset = accent && typeof accent === 'object' ? accent : {};
+            const resolved = String(preset.dark || '').trim()
+                || hostThemeVar('--dsw-alias-brand-primary')
+                || EXT_THEME_FALLBACK_ACCENT;
+            /** 宿主没有单独的浅色变体 token：跟随宿主时浅色强调色与主色同值（合法 CSS） */
+            const resolvedLight = String(preset.light || '').trim() || resolved;
+            const vars = {
+                '--accent': resolved,
+                '--accent-light': resolvedLight,
+                '--card-fill': String(cardFill == null ? '' : cardFill).replace(/var\(--accent\)/g, resolved),
+            };
+            for (const name of EXT_THEME_TOKENS) {
+                const v = hostThemeVar(name);
+                if (v)
+                    vars[name] = v;
+            }
+            return vars;
+        }
         /** 页签中文名（查不到就退回 key，`TABS` 是唯一来源） */
         const tabLabel = (id) => (TABS.find(([x]) => x === id) || [])[1] || String(id);
         /** 个性化偏好的键。**只存这台浏览器**：纯显示层，不进 config（进 config 要同步
@@ -27206,15 +27516,10 @@ window.__ModuleLoader__.load({
                 ? h(ExtUiPage, {
                     id: String(tab).slice(4), toast,
                     /**
-                     * 扩展页面跟随主题：把已经算好的强调色/卡片底递过去。
-                     * cardFill 里的 `var(--accent)` 在 iframe 里取不到宿主变量，
-                     * 这里换成实际 hex；`--dsw-alias-bg-l1` 自带 fallback 链，留着即可。
+                     * 扩展页面跟随主题：把解析后的强调色/卡片底 + 宿主 `--dsw-alias-*`
+                     * 令牌快照递过去（`host` 预设去读宿主实际值，空则回退安全默认色）。
                      */
-                    themeVars: uiPref.extTheme === true ? {
-                        '--accent': accent.dark,
-                        '--accent-light': accent.light,
-                        '--card-fill': cardFill.replace(/var\(--accent\)/g, accent.dark),
-                    } : null,
+                    themeVars: uiPref.extTheme === true ? extThemeVarsOf(accent, cardFill) : null,
                 })
                 : null, 
             /**
@@ -27491,6 +27796,8 @@ window.__ModuleLoader__.load({
         exports.apply = apply;
         exports.inject = inject;
         exports.RoostPage = RoostPage;
+        /** 扩展页面组件导出给单测（D3：主题快照变化重发的 effect） */
+        exports.ExtUiPage = ExtUiPage;
         exports.RoostIcon = RoostIcon;
         exports.ConfigTab = ConfigTab;
         exports.WorkspaceCard = WorkspaceCard;
@@ -27575,6 +27882,9 @@ window.__ModuleLoader__.load({
         exports.readUiPref = readUiPref;
         exports.PROTECTED_TABS = PROTECTED_TABS;
         exports.ACCENT_PRESETS = ACCENT_PRESETS;
+        /** 扩展页主题快照（D1/D2）纯函数 + 令牌清单，导出给单测 */
+        exports.EXT_THEME_TOKENS = EXT_THEME_TOKENS;
+        exports.extThemeVarsOf = extThemeVarsOf;
         exports.starScoreOf = starScoreOf;
         exports.mergeClientPage = mergeClientPage;
         exports.buildStarMap = buildStarMap;

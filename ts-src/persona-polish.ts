@@ -22,6 +22,8 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { usageFromStreamChunk } from './ext-llm.js';
+
 /** 一段最多润色多少字：再多就不是「一段」了，是整份人格 */
 export const MAX_POLISH_CHARS = 4000;
 
@@ -131,7 +133,7 @@ export function buildPolishPrompt({ text = '', preset = '', instruction = '', se
  * @returns {Promise<{ok:boolean, text?:string, ms?:number, reason?:string, warnings?:string[]}>}
  */
 export async function polishText({
-  getLlm, sel, text, preset = 'concise', instruction = '', section = '', personaName = '', maxTokens = 2000,
+  getLlm, sel, text, preset = 'concise', instruction = '', section = '', personaName = '', maxTokens = 2000, onUsage = null,
 }: any = {}) {
   const src = String(text ?? '').trim();
   if (!src) return { ok: false, reason: '这段是空的，没什么可改' };
@@ -153,6 +155,7 @@ export async function polishText({
 
   const started = Date.now();
   let raw = '';
+  let billed = null;
   try {
     const stream = llm.stream({
       provider,
@@ -171,6 +174,8 @@ export async function polishText({
 
     for await (const chunk of stream) {
       if (!chunk) continue;
+      const metered = usageFromStreamChunk(chunk);
+      if (metered) billed = metered;
       if (chunk.type === 'text-delta') raw += String(chunk.text ?? '');
       if (chunk.type === 'finish' && chunk.reason && chunk.reason.kind === 'error') {
         const f = chunk.reason.failure || {};
@@ -179,6 +184,11 @@ export async function polishText({
     }
   } catch (e) {
     return { ok: false, reason: `润色失败：${e?.message || e}` };
+  } finally {
+    /** 088-2a：有服务商回报的用量才回调；无回报不估算 */
+    if (billed && typeof onUsage === 'function') {
+      try { onUsage(billed); } catch { /* 记账失败不影响润色结果 */ }
+    }
   }
 
   const out = cleanPolished(raw);

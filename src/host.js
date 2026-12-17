@@ -152,7 +152,7 @@ import { createAwake, readAgreements, groupCandidates } from './awake.js';
 import { wakeContext } from './wake-context.js';
 import { stripLeak } from './leak-guard.js';
 import { createBridge } from './bridge.js';
-import { createCompact, makeOpening, compactCfgOf } from './compact.js';
+import { createCompact, makeOpening, compactCfgOf, readUsage } from './compact.js';
 import { createPendingOpenings } from './pending-opening.js';
 import { createTimers } from './timers.js';
 import { createUsage } from './usage.js';
@@ -349,7 +349,7 @@ import { SCRIPT_ENTRY, SCRIPT_ID_RE, SCRIPT_SOURCE_FILE, hasPerm, resolveScriptR
 import { createExtContextJoiner } from './ext-context.js';
 import * as sharedDeps from './shared-deps.js';
 import { mergeGroupCandidates, localGroupCandidates, mergeSeenGroups } from './group-list.js';
-import { createLlmVision } from './ext-llm.js';
+import { createLlmVision, usageFromStreamChunk } from './ext-llm.js';
 import { pageOf, locate, readSidecar, writeSidecar, suggestTags, removeFiles, createTagJob, statsOf, PAGE_SIZE, } from './sticker-manage.js';
 import { createTtsInstaller } from './tts-install.js';
 import { createOnnxInstaller, RERANK_FILES, RERANK_MODEL_ID } from './onnx-install.js';
@@ -367,6 +367,7 @@ import { createSubscriptionHub, isValidOrigin, roomKeyOf, normalizeOrigin } from
 import { createSubscriptionStore } from './subscriptions-store.js';
 import { boardView, targetsView } from './subscriptions-view.js';
 import { SUBSCRIPTION_TOOLS, subscriptionAudit, canManageSubscriptions, registerSubscriptionTools } from './subscription-tools.js';
+import { classifyExtension, classifyScript, summarizeHealth } from './ext-health-view.js';
 /**
  * 归到「翻记忆」这一项配额的工具名。
  *
@@ -1586,6 +1587,16 @@ export function apply(ctx) {
                     const mapped = modelAvailability.modelFailure(reviewProvider, e);
                     throw mapped instanceof ModelUnavailable ? mapped : e;
                 }
+                finally {
+                    /** 088-2a：审核轮独立会话 `system:review`，来源 review；模型取实际生效的审核模型 */
+                    await recordSessionTurn({
+                        meterKey: chat.chatId,
+                        sessionId: reviewSid || sessions.get(chat.sessionKey) || '',
+                        source: 'review',
+                        model: usageModelNameOf(agent, chat.chatId, chat.kind) || String(parsedModel?.model || ''),
+                        personaId: personaByChat.get(chat.chatId) || '',
+                    });
+                }
             }
             finally {
                 /** 无论成败都要放门，否则后面每一轮都堵在这条链上 */
@@ -2174,7 +2185,7 @@ export function apply(ctx) {
                     if (!owner)
                         throw new Error('不知道该发给谁：Roost 没配主人（owners），DSH 也没填 chatId，不建会话');
                     const chat = { kind: 'c2c', chatId: owner, sessionKey: owner, name: '主动搭话', preset: 'roost-private' };
-                    const { agent } = await agentFor(chat);
+                    const { agent, sessionId: speakSid } = await agentFor(chat);
                     mount(agent, chat);
                     /** 工具是异步挂的：等挂完再开这一轮，否则第一轮拿到的工具清单是空的 */
                     await qqToolRegistry.waitFor(agent);
@@ -2205,6 +2216,14 @@ export function apply(ctx) {
                             cut.off?.();
                         }
                         catch { }
+                        /** 088-2a：主动搭话（老路径）与主人私聊共用会话 → meterKey=owner，来源 proactive */
+                        await recordSessionTurn({
+                            meterKey: chat.chatId,
+                            sessionId: speakSid || sessions.get(chat.sessionKey) || '',
+                            source: 'proactive',
+                            model: usageModelNameOf(agent, chat.chatId, chat.kind),
+                            personaId: personaByChat.get(chat.chatId) || '',
+                        });
                     }
                 }
                 const v = await awake.compose({
@@ -2368,7 +2387,7 @@ export function apply(ctx) {
             /** 与小闹钟同款：真会话注入让她自己说，不能用只生成不投递的 awake.compose */
             (async () => {
                 const chat = { kind: 'c2c', chatId: owner, sessionKey: owner, name: '追问', preset: 'roost-private' };
-                const { agent } = await agentFor(chat);
+                const { agent, sessionId: nudgeSid } = await agentFor(chat);
                 mount(agent, chat);
                 await qqToolRegistry.waitFor(agent);
                 const cut = restrictTurnTools(agent, {
@@ -2418,6 +2437,14 @@ export function apply(ctx) {
                         cut.off?.();
                     }
                     catch { }
+                    /** 088-2a：追问与主人私聊共用会话 → meterKey=owner，来源 proactive */
+                    await recordSessionTurn({
+                        meterKey: chat.chatId,
+                        sessionId: nudgeSid || sessions.get(chat.sessionKey) || '',
+                        source: 'proactive',
+                        model: usageModelNameOf(agent, chat.chatId, chat.kind),
+                        personaId: personaByChat.get(chat.chatId) || '',
+                    });
                 }
             })().then((state) => {
                 if (state === 'sent') {
@@ -2622,7 +2649,7 @@ export function apply(ctx) {
                             if (turnQueue?.isBusy(target))
                                 return { ok: false, why: '这个私聊正忙，这轮让位' };
                             const chat = { kind: 'c2c', chatId: target, sessionKey: target, name: '小闹钟', preset: 'roost-private' };
-                            const { agent } = await agentFor(chat);
+                            const { agent, sessionId: reminderSid } = await agentFor(chat);
                             mount(agent, chat);
                             /** 工具异步挂载：等挂完再开轮，否则第一轮工具清单是空的 */
                             await qqToolRegistry.waitFor(agent);
@@ -2650,7 +2677,20 @@ export function apply(ctx) {
                                     return { ok: false, why: '已超时收场', aborted: true };
                                 reminderStore.markSending(r.id);
                                 armed = true;
-                                const raw = await withSpeaker(agent, { chatId: target, bucket }, () => turns.run(agent, text, { source: { kind: 'roost-reminder' } }));
+                                let raw;
+                                try {
+                                    raw = await withSpeaker(agent, { chatId: target, bucket }, () => turns.run(agent, text, { source: { kind: 'roost-reminder' } }));
+                                }
+                                finally {
+                                    /** 088-2a：小闹钟投进目标私聊会话 → meterKey=target，来源 proactive */
+                                    await recordSessionTurn({
+                                        meterKey: chat.chatId,
+                                        sessionId: reminderSid || sessions.get(chat.sessionKey) || '',
+                                        source: 'proactive',
+                                        model: usageModelNameOf(agent, chat.chatId, chat.kind),
+                                        personaId: personaByChat.get(chat.chatId) || '',
+                                    });
+                                }
                                 const rawText = String(raw ?? '');
                                 /** 她决定不说：这条就到这里，别投递、也别重试（advance 会把在途标记清掉） */
                                 if (/<<\s*skip\s*>>/i.test(rawText))
@@ -3340,6 +3380,11 @@ export function apply(ctx) {
          * QQ usage 收进 `mount()` 的 offs，独立会话过滤收进 `agent-v1.js` 的
          * `rec.offs`，工具输出预算收进 mountOffs，撤销路径各自唯一。
          */
+        /**
+         * 088-2a：`/v1/agent.prompt` 当前请求的令牌 extId（只取宿主校验过的
+         * `client.extId`，扩展请求体自报无效）；promptFn 期间可读，请求结束清掉。
+         */
+        const agentPromptExt = new Map();
         const agentV1 = createAgentV1({
             dir: dataDir(), ctx, log,
             /**
@@ -3400,6 +3445,17 @@ export function apply(ctx) {
                         log.warn?.(`独立会话 ${sid} 拿不到活 agent，退回创建句柄：${e?.message ?? e}`);
                     }
                 }
+                /** 088-2a：自驱会话（clientId=autotelic）归 proactive，其余独立会话（/v1/agent.prompt）归 system */
+                let rec = null;
+                try {
+                    rec = agentV1.list().find((x) => x.sessionId === sid) || null;
+                }
+                catch {
+                    rec = null;
+                }
+                const autotelicSession = String(rec?.clientId ?? '') === 'autotelic';
+                const usageSource = autotelicSession ? 'proactive' : 'system';
+                const usageExtId = autotelicSession ? '' : String(agentPromptExt.get(sid) || '');
                 let out;
                 try {
                     out = await turns.run(agent, text, {
@@ -3410,6 +3466,18 @@ export function apply(ctx) {
                 catch (e) {
                     const mapped = modelAvailability.modelFailure(String(modelStateOf('', 'agent').effective?.provider ?? ''), e);
                     throw mapped instanceof ModelUnavailable ? mapped : e;
+                }
+                finally {
+                    if (sid) {
+                        await recordSessionTurn({
+                            meterKey: `agent:${sid}`,
+                            sessionId: sid,
+                            source: usageSource,
+                            extId: usageExtId,
+                            model: usageModelNameOf(agent, '', 'agent') || String(modelStateOf('', 'agent').effective?.model ?? ''),
+                            personaId: '',
+                        });
+                    }
                 }
                 onChunk(out);
                 return out;
@@ -4109,6 +4177,15 @@ export function apply(ctx) {
             modelCatalog,
             /** 这个模块要的是 `(msg) => void`，不是 logger 对象——传错会在成功路径上炸 */
             log: (m) => log.warn(m),
+            /** 088-2a：直调流有 usage 回报才 recordOnce；extId 来自令牌注入或 host-gallery */
+            onUsage: ({ extId, model, usage: u }) => {
+                try {
+                    usage.recordOnce({ source: 'ext-llm', extId, model, usage: u });
+                }
+                catch (e) {
+                    log.debug(`看图用量归集失败：${e?.message ?? e}`);
+                }
+            },
         });
         /**
          * 配置写入的**唯一实现**。面板 `POST /config` 与 `/v1/config` 都调它。
@@ -4470,6 +4547,31 @@ export function apply(ctx) {
                 agent: (a) => {
                     if (a?.key === 'POST /v1/agent.prompt' && masterOff()) {
                         return { status: 409, body: { ok: false, error: 'disabled', message: '总开关关着，先打开再手动触发' } };
+                    }
+                    /**
+                     * 088-2a：`/v1/agent.prompt` 的独立会话用量归 system；extId 只认令牌里的
+                     * `client.extId`，在途期间放进映射供 promptFn 取，结束即清。
+                     */
+                    const apSid = a?.key === 'POST /v1/agent.prompt' ? String(a?.body?.sessionId ?? '') : '';
+                    const apExt = String(a?.client?.extId ?? '').trim();
+                    if (apSid && apExt) {
+                        agentPromptExt.set(apSid, apExt);
+                        const cleanup = () => {
+                            if (agentPromptExt.get(apSid) === apExt)
+                                agentPromptExt.delete(apSid);
+                        };
+                        try {
+                            const out = agentV1.handleHook(a);
+                            if (out && typeof out.then === 'function') {
+                                return out.then((r) => { cleanup(); return r; }, (e) => { cleanup(); throw e; });
+                            }
+                            cleanup();
+                            return out;
+                        }
+                        catch (e) {
+                            cleanup();
+                            throw e;
+                        }
                     }
                     return agentV1.handleHook(a);
                 },
@@ -5325,7 +5427,7 @@ export function apply(ctx) {
                 name: '巩固',
                 preset: 'roost-private',
             };
-            const { agent } = await agentFor(chat);
+            const { agent, sessionId: bgSid } = await agentFor(chat);
             mount(agent, chat);
             /** 工具是异步挂的：等挂完再开这一轮，否则第一轮拿到的工具清单是空的 */
             await qqToolRegistry.waitFor(agent);
@@ -5364,6 +5466,14 @@ export function apply(ctx) {
                  * 消费的残留；关掉开关后哪天它被误当真实会话，还会凭空记一次"问过了"。
                  */
                 followPending.delete(consolidateChat);
+                /** 088-2a：后台巩固/做梦/心智刷新/gist 共用此入口，统一归 background */
+                await recordSessionTurn({
+                    meterKey: consolidateChat,
+                    sessionId: bgSid || sessions.get(chat.sessionKey) || '',
+                    source: 'background',
+                    model: usageModelNameOf(agent, consolidateChat, 'c2c'),
+                    personaId: personaByChat.get(consolidateChat) || '',
+                });
             }
         };
         const consolidate = createConsolidate({
@@ -7898,7 +8008,7 @@ export function apply(ctx) {
                         return '<<skip>>';
                 }
                 const chat = { kind: 'c2c', chatId: owner, sessionKey: owner, name: '主动搭话', preset: 'roost-private' };
-                const { agent } = await agentFor(chat);
+                const { agent, sessionId: awakeSid } = await agentFor(chat);
                 mount(agent, chat);
                 /** 工具是异步挂的：等挂完再开这一轮，否则第一轮拿到的工具清单是空的 */
                 await qqToolRegistry.waitFor(agent);
@@ -7932,6 +8042,14 @@ export function apply(ctx) {
                         cut.off?.();
                     }
                     catch { }
+                    /** 088-2a：觉醒/互动召回（awake.compose 统一走这里）与主人私聊共会话 → proactive */
+                    await recordSessionTurn({
+                        meterKey: chat.chatId,
+                        sessionId: awakeSid || sessions.get(chat.sessionKey) || '',
+                        source: 'proactive',
+                        model: usageModelNameOf(agent, chat.chatId, chat.kind),
+                        personaId: personaByChat.get(chat.chatId) || '',
+                    });
                 }
             },
         });
@@ -7977,6 +8095,83 @@ export function apply(ctx) {
             /** 3.1：这轮 token 在峰还是谷（现评，按记录时刻算，跨午夜不记错档） */
             tierOf: (t) => priceTierOf({ now: Number(t) || Date.now(), holidays: cfg.offpeak?.holidays }),
         });
+        /**
+         * 088-2a：会话型旁路用量归集助手。
+         *
+         * 所有走 DSH 会话的旁路（review / system / background / proactive / 独立会话 /
+         * selftest）都不自己解析事件流里的 token，而是轮结束后读一次 DSH `tokenUsage`
+         * 投影（整会话累计），交给 `usage.record` 按 `chatId`（这里传 `meterKey`）做
+         * `last` 差分——与主轮 `handleTurn` 完全同一本账。
+         *
+         * **`meterKey` 必须等于该 DSH 会话的既有会话键**：
+         *   · 审核 `system:review`、扩展系统轮 `system:<name>`、后台 `consolidateChat`、
+         *     自测 `selftest`；
+         *   · 主动搭话/追问/小闹钟/觉醒与主人私聊共用会话 → `owner`（与主轮同键，
+         *     否则它们的消耗会被下一次主轮误记成 `chat`）；
+         *   · 独立会话 `/v1/agent.prompt` 与自驱 → `agent:<sessionId>`（同一会话共键）。
+         *
+         * 并发同键：投影读的是会话累计值，两轮并发读同一份累计会让差分错。这里按
+         * `meterKey` 做在途去重（后到者跳过并 debug），再叠加既有 reviewQueue / busy
+         * 让路；失败只 `log.debug`，绝不抛错、不断轮。
+         */
+        const sessionUsageInflight = new Set();
+        /** 本轮会话实际生效的模型名：优先问活 agent 的当前选择，其次配置快照 */
+        function usageModelNameOf(agent, chatId = '', kind = '') {
+            try {
+                const cur = typeof agent?.model?.current === 'function' ? agent.model.current() : null;
+                const m = String(cur?.model ?? '').trim();
+                if (m)
+                    return m;
+            }
+            catch { /* 拿不到就退回配置快照 */ }
+            try {
+                return String(modelStateOf(chatId, kind).effective?.model ?? '');
+            }
+            catch {
+                return '';
+            }
+        }
+        async function recordSessionTurn({ meterKey, sessionId, source, extId = '', model = '', personaId = '' }) {
+            const key = String(meterKey ?? '');
+            const sid = String(sessionId ?? '');
+            if (!key || !sid)
+                return false;
+            if (sessionUsageInflight.has(key)) {
+                log.debug(`用量归集让路（${key} 上一轮投影仍在读取）：${String(source)}`);
+                return false;
+            }
+            sessionUsageInflight.add(key);
+            const ac = new AbortController();
+            /**
+             * 用 `timers.after` 而不是裸 `setTimeout`：host.ts 的定时器创建点门禁锁死了
+             * 既有数量，而且登记表本体随插件 teardown 统一清。投影通常毫秒级返回，
+             * 5 秒后迟到的 `abort()` 对已结束的 controller 是空操作（登记表到点自动摘除）。
+             */
+            timers.after(() => ac.abort(), 5000, '用量投影超时');
+            try {
+                const c = controller();
+                if (!c || typeof c.projections !== 'function')
+                    return false;
+                /** 与 compact.ts 同款：`projections(request, signal)` 的 signal 必填 */
+                const v = await c.projections({ sessionId: sid }, ac.signal);
+                const u = readUsage(v);
+                return usage.record({
+                    chatId: key,
+                    usage: u,
+                    model: String(model || ''),
+                    personaId: String(personaId || ''),
+                    source,
+                    extId: String(extId || ''),
+                });
+            }
+            catch (e) {
+                log.debug(`用量归集失败（${String(source)}/${key}，不影响本轮）：${e?.message ?? e}`);
+                return false;
+            }
+            finally {
+                sessionUsageInflight.delete(key);
+            }
+        }
         const compact = createCompact({
             controllerOf: () => controller(),
             workspaceIdOf: () => workspaceId(),
@@ -9317,7 +9512,7 @@ export function apply(ctx) {
                 chatId: `system:${key}`, sessionKey: `system:${key}`,
                 kind: 'system', name: String(windowName || `刷 ${key}`),
             };
-            const { agent } = await agentFor(chat);
+            const { agent, sessionId: sysSid } = await agentFor(chat);
             try {
                 return await turns.run(agent, String(text ?? ''), {
                     source: { kind: 'roost-ext-system', speaker: { role: 'none' } },
@@ -9327,6 +9522,17 @@ export function apply(ctx) {
             catch (e) {
                 const mapped = modelAvailability.modelFailure(String(modelStateOf(chat.chatId, chat.kind).effective?.provider ?? ''), e);
                 throw mapped instanceof ModelUnavailable ? mapped : e;
+            }
+            finally {
+                /** 088-2a：扩展系统轮 → system，extId = name（会话键 `system:<name>`） */
+                await recordSessionTurn({
+                    meterKey: chat.chatId,
+                    sessionId: sysSid || sessions.get(chat.sessionKey) || '',
+                    source: 'system',
+                    extId: key,
+                    model: usageModelNameOf(agent, chat.chatId, chat.kind),
+                    personaId: personaByChat.get(chat.chatId) || '',
+                });
             }
         }
         /** 记忆工具的注册结果（面板要能看见"装上了没"，别静默失败） */
@@ -9740,35 +9946,52 @@ export function apply(ctx) {
                 /** 收流。自己 catch：`llm.stream` 抛错要变成 `exception`，不能冒到外面 */
                 const collect = (async () => {
                     let raw = '';
-                    const stream = llm.stream({
-                        provider: sel.provider,
-                        model: sel.model,
-                        system,
-                        messages: [{
-                                role: 'user',
-                                id: globalThis.crypto?.randomUUID?.() || `script-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-                                content: [{ type: 'text', text }],
-                                source: { kind: 'plugin', plugin: 'dsh-roost' },
-                            }],
-                        maxTokens,
-                        temperature,
-                    });
-                    for await (const chunk of stream) {
-                        if (!chunk)
-                            continue;
-                        if (chunk.type === 'text-delta')
-                            raw += String(chunk.text ?? '');
-                        if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
-                            const f = chunk.reason.failure || {};
-                            const msg = String(f.message || f.code || '模型报错');
-                            /** 040：模型用 finish 报超上下文时同样翻译（判定同一套短语，不额外放宽） */
-                            if (isContextOverflow(msg)) {
-                                return { ok: false, reason: 'context_overflow', message: `超出模型上下文：prompt ${text.length} 字；模型侧：${msg}` };
+                    let billed = null;
+                    try {
+                        const stream = llm.stream({
+                            provider: sel.provider,
+                            model: sel.model,
+                            system,
+                            messages: [{
+                                    role: 'user',
+                                    id: globalThis.crypto?.randomUUID?.() || `script-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                                    content: [{ type: 'text', text }],
+                                    source: { kind: 'plugin', plugin: 'dsh-roost' },
+                                }],
+                            maxTokens,
+                            temperature,
+                        });
+                        for await (const chunk of stream) {
+                            if (!chunk)
+                                continue;
+                            const metered = usageFromStreamChunk(chunk);
+                            if (metered)
+                                billed = metered;
+                            if (chunk.type === 'text-delta')
+                                raw += String(chunk.text ?? '');
+                            if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
+                                const f = chunk.reason.failure || {};
+                                const msg = String(f.message || f.code || '模型报错');
+                                /** 040：模型用 finish 报超上下文时同样翻译（判定同一套短语，不额外放宽） */
+                                if (isContextOverflow(msg)) {
+                                    return { ok: false, reason: 'context_overflow', message: `超出模型上下文：prompt ${text.length} 字；模型侧：${msg}` };
+                                }
+                                return { ok: false, reason: 'model_error', message: msg };
                             }
-                            return { ok: false, reason: 'model_error', message: msg };
+                        }
+                        return { ok: true, text: raw };
+                    }
+                    finally {
+                        /** 088-2a：脚本直调流有服务商回报的 usage 才记，一次一记（recordOnce，不走 last 差值）；extId=脚本 id */
+                        if (billed) {
+                            try {
+                                usage.recordOnce({ source: 'ext-llm', extId: String(id ?? ''), model: sel.model, usage: billed });
+                            }
+                            catch (e) {
+                                log.debug(`脚本 ${id} 用量归集失败：${e?.message ?? e}`);
+                            }
                         }
                     }
-                    return { ok: true, text: raw };
                 })().catch((e) => {
                     const msg = String(e?.message ?? e);
                     /** 040：`llm.stream` 直接抛的超上下文 → `context_overflow`；其余照旧 `exception` */
@@ -15421,7 +15644,76 @@ export function apply(ctx) {
                              * 由上面的 `audit()` 记一行，参数内容不进日志。
                              */
                             case 'extensions.get': {
-                                return send(res, 200, { ok: true, ...extPanel.usageRows(), status: extPanel.status(), loadErrors: extHealth.list() });
+                                /**
+                                 * 093（U58-min）：只读地给每个已装扩展补一个 `serviceState`
+                                 * （disabled > broken > unconfigured > ok），并在顶层加 `health`
+                                 * 计数汇总。既有 `rows` 字段、`problems`、`loadErrors`、`status`、
+                                 * `enabled`、`strictRequired` 一律原样保留；不写盘、不改旧结构。
+                                 *
+                                 * 输入全部来自既有信号：行里的 `configStatus/hasToken/foreign`、
+                                 * `extHealth.get(id)`（预热失败）、`manifestStateOf(id)`（安装后
+                                 * 清单是否被改，只在这里打开面板时读一次）、`forceDeny` 里的
+                                 * `mcp__<id>__*`（撤回/停用）、`clientStore` 的 `ext:<id>`（令牌停用）。
+                                 */
+                                const usage = extPanel.usageRows();
+                                let forceDenyRules = [];
+                                try {
+                                    const fd = capStore.get()?.forceDeny;
+                                    forceDenyRules = Array.isArray(fd) ? fd : [];
+                                }
+                                catch {
+                                    forceDenyRules = [];
+                                }
+                                const rows = (Array.isArray(usage?.rows) ? usage.rows : []).map((row) => {
+                                    const id = String(row?.id ?? '');
+                                    let loadError = null;
+                                    try {
+                                        loadError = extHealth.get(id);
+                                    }
+                                    catch {
+                                        loadError = null;
+                                    }
+                                    let manifestOk;
+                                    try {
+                                        manifestOk = extRegistry.manifestStateOf(id)?.ok === true;
+                                    }
+                                    catch {
+                                        manifestOk = undefined;
+                                    }
+                                    let disabledToken = false;
+                                    try {
+                                        const rec = extClientStore?.get?.(`ext:${id}`);
+                                        disabledToken = Boolean(rec) && isOff(rec.enabled);
+                                    }
+                                    catch {
+                                        disabledToken = false;
+                                    }
+                                    /**
+                                     * 只用明确存在的字段装配入参（不写 `k: cond ? v : undefined`：
+                                     * T9 守卫禁止对象字面量出现三元 undefined；缺的字段让纯函数按未知处理）。
+                                     */
+                                    const extInput = {
+                                        foreign: row?.foreign === true,
+                                        loadError,
+                                        manifestOk,
+                                        disabledTools: forceDenyRules.includes(`mcp__${id}__*`),
+                                        disabledToken,
+                                    };
+                                    if (typeof row?.hasToken === 'boolean')
+                                        extInput.hasToken = row.hasToken;
+                                    if (Array.isArray(row?.configStatus?.missing))
+                                        extInput.configMissing = row.configStatus.missing;
+                                    const serviceState = classifyExtension(extInput);
+                                    return { ...row, serviceState };
+                                });
+                                return send(res, 200, {
+                                    ok: true,
+                                    ...usage,
+                                    rows,
+                                    health: summarizeHealth(rows.map((r) => r.serviceState)),
+                                    status: extPanel.status(),
+                                    loadErrors: extHealth.list(),
+                                });
                             }
                             case 'extensions.usage.save': {
                                 const r = extPanel.saveUsage(arg?.id, arg?.usage);
@@ -15880,7 +16172,43 @@ export function apply(ctx) {
                                     category: String(arg?.category ?? ''),
                                     tag: String(arg?.tag ?? ''),
                                 });
-                                return send(res, 200, r);
+                                /**
+                                 * 093（U58-min）：只对 `installed === true` 的脚本行补 `serviceState`
+                                 * （未装行不加字段）。输入来自市场行既有字段 + 监督层同源状态
+                                 * （`scriptSupervisor.stateOf` 的 crashStreak/hangStreak/nextWarmAt，
+                                 * 与 `/status.scriptHealth` 同源）+ 脚本总开关。旧字段原样保留。
+                                 */
+                                const perScript = cfg?.scripts?.perScript || {};
+                                const scripts = (Array.isArray(r?.scripts) ? r.scripts : []).map((x) => {
+                                    if (x?.installed !== true)
+                                        return x;
+                                    const per = perScript?.[String(x.id ?? '')] || {};
+                                    let st = null;
+                                    try {
+                                        st = scriptSupervisor.stateOf(x.id);
+                                    }
+                                    catch {
+                                        st = null;
+                                    }
+                                    const serviceState = classifyScript({
+                                        installed: true,
+                                        disabled: x.disabled === true || per?.disabled === true,
+                                        disabledReason: String(x.disabledReason || per?.disabledReason || ''),
+                                        revoked: x.revoked === true,
+                                        runtime: x.runtime,
+                                        scriptsEnabled: (() => { try {
+                                            return scriptsEnabled(cfg);
+                                        }
+                                        catch {
+                                            return true;
+                                        } })(),
+                                        crashStreak: st?.crashStreak,
+                                        hangStreak: st?.hangStreak,
+                                        nextWarmAt: st?.nextWarmAt,
+                                    });
+                                    return serviceState ? { ...x, serviceState } : x;
+                                });
+                                return send(res, 200, Array.isArray(r?.scripts) ? { ...r, scripts } : r);
                             }
                             case 'extensions.market.progress': {
                                 /** 只读、不触发安装；面板装的时候按 400ms 轮询 */
@@ -16390,7 +16718,19 @@ export function apply(ctx) {
                                 if (!provider || !model)
                                     return send(res, 400, { ok: false, message: '要 provider 和 model' });
                                 try {
-                                    const r = await pingModel(() => ctx.get?.('llm'), { provider, model });
+                                    const r = await pingModel(() => ctx.get?.('llm'), {
+                                        provider,
+                                        model,
+                                        /** 088-2a：模型测速直调流有 usage 回报才记（无扩展归属，extId 留空） */
+                                        onUsage: (u) => {
+                                            try {
+                                                usage.recordOnce({ source: 'ext-llm', model, usage: u });
+                                            }
+                                            catch (e) {
+                                                log.debug(`模型测速用量归集失败：${e?.message ?? e}`);
+                                            }
+                                        },
+                                    });
                                     return send(res, 200, { ok: true, ms: r.ms, text: r.text });
                                 }
                                 catch (e) {
@@ -21035,6 +21375,15 @@ export function apply(ctx) {
                         instruction: String(body?.instruction || ''),
                         section: String(body?.section || ''),
                         personaName: p?.label || p?.name || '',
+                        /** 088-2a：人格润色直调流有 usage 回报才记（无扩展归属，extId 留空） */
+                        onUsage: (u) => {
+                            try {
+                                usage.recordOnce({ source: 'ext-llm', model: String(sel?.model || ''), usage: u });
+                            }
+                            catch (e) {
+                                log.debug(`人格润色用量归集失败：${e?.message ?? e}`);
+                            }
+                        },
                     });
                     return send(res, r.ok ? 200 : 400, r);
                 }),
@@ -23677,7 +24026,7 @@ export function apply(ctx) {
                             kind: 'c2c', chatId: 'selftest', sessionKey: 'selftest',
                             name: '自测', preset: 'roost-private',
                         };
-                        const { agent } = await agentFor(chat);
+                        const { agent, sessionId: selfTestSid } = await agentFor(chat);
                         mount(agent, chat);
                         /** 工具是异步挂的：等挂完再开这一轮，否则第一轮拿到的工具清单是空的 */
                         await qqToolRegistry.waitFor(agent);
@@ -23700,6 +24049,14 @@ export function apply(ctx) {
                                 cut.off?.();
                             }
                             catch { }
+                            /** 088-2a：面板自测 → system（无扩展令牌，extId 留空） */
+                            await recordSessionTurn({
+                                meterKey: chat.chatId,
+                                sessionId: selfTestSid || sessions.get(chat.sessionKey) || '',
+                                source: 'system',
+                                model: usageModelNameOf(agent, chat.chatId, chat.kind),
+                                personaId: personaByChat.get(chat.chatId) || '',
+                            });
                         }
                         addLog('info', 'selftest', `自测通过：${reply.slice(0, 80)}`);
                         return send(res, 200, { ok: true, reply, ms: Date.now() - started });
