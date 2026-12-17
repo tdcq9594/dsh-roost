@@ -10793,6 +10793,34 @@ window.__ModuleLoader__.load({
              * 「面板渲染出错」——「排障」和「上下文」两页都会中。
              */
             const ut = usageInfo?.total || {};
+            /**
+             * 088-2b：按来源（近 7 天）。`bySource` 由服务端 `usage.summary()` 给出
+             * （key 为来源枚举，可能含 `unknown` 残差）；旧服务端可能缺字段、
+             * 中间层可能给数组/非对象——一律当「无来源明细」，不能把整节打崩。
+             */
+            const bySrc = usageInfo?.bySource && typeof usageInfo.bySource === 'object' && !Array.isArray(usageInfo.bySource)
+                ? usageInfo.bySource
+                : null;
+            const SRC_LABELS = {
+                chat: '主对话',
+                review: '发送前审核',
+                system: '系统',
+                proactive: '主动',
+                background: '后台整理',
+                'ext-llm': '扩展直调',
+                other: '其它',
+                unknown: '未分来源（旧数据）',
+            };
+            const srcEntries = bySrc
+                ? Object.entries(bySrc)
+                    .map(([key, v], i) => ({ key, v, i, billed: billedOf(v) }))
+                    .sort((a, b) => (b.billed - a.billed) || (a.i - b.i))
+                : [];
+            const totalBilled = Number(billedOf(ut));
+            /** 金额列只在服务端明确声明有价（priced === true）的来源存在时才出现 */
+            const srcShowCost = srcEntries.some(({ v }) => v?.cost && v.cost.priced === true);
+            const srcTh = { textAlign: 'left', padding: '4px 8px', fontWeight: 600, borderBottom: '1px solid var(--line-soft)' };
+            const srcTd = { padding: '4px 8px', borderBottom: '1px solid var(--line-soft)' };
             return h('div', null, h(Sec, { n: numbered ? '01' : null, title: '窗口占用', right: h('button', { type: 'button', className: 'roost-btn', onClick: reload }, '刷新') }, pct == null
                 ? h('div', { className: 'roost-empty' }, '读不到占用。服务商还没回报过用量时会这样——这时按轮数兜底：聊到 ', h('span', { className: 'roost-code' }, th.maxTurns ?? 40), ' 轮会压一次。')
                 : h('div', null, h('div', { className: 'roost-mood-row', style: { marginBottom: 6 } }, h('span', { className: 'roost-mood-k' }, '占用'), h(Bar, { v: pct / 100 }), h('span', { className: 'roost-mood-w' }, pct.toFixed(1) + '%')), h('div', { className: 'roost-note' }, `已用 ${(p.projected || p.tokens || 0).toLocaleString()} / ${(p.window || 0).toLocaleString()} tokens`)), h('div', { className: 'roost-note' }, 
@@ -10853,7 +10881,11 @@ window.__ModuleLoader__.load({
                     + ` · 命中 ${ut.cacheHit == null ? '—' : ut.cacheHit + '%'}`), h(Row, { k: '轮数' }, String(ut.turns || 0)), Object.entries(usageInfo.chats || {})
                     .sort((a, b) => billedOf(b[1]) - billedOf(a[1]))
                     .slice(0, 3)
-                    .map(([cid, v], i) => h(Row, { k: i === 0 ? '最多' : '' }, `${String(cid).slice(0, 8)} · ${v.turns} 轮 · 计费 ${Number(billedOf(v)).toLocaleString()}`))), h('div', { className: 'roost-note' }, '这里只统计 token，不折算金额——订阅制或免费额度下算出来的美元数不是账单。'
+                    .map(([cid, v], i) => h(Row, { k: i === 0 ? '最多' : '' }, `${String(cid).slice(0, 8)} · ${v.turns} 轮 · 计费 ${Number(billedOf(v)).toLocaleString()}`)), h('div', { style: { marginTop: 10 } }, h('div', { className: 'roost-muted', style: { fontSize: 12, marginBottom: 4 } }, '按来源（近 7 天）'), !bySrc || Object.keys(bySrc).length === 0
+                    ? h('div', { className: 'roost-muted' }, '暂无按来源明细（旧记录未分来源）')
+                    : h('div', { style: { maxHeight: 220, overflow: 'auto', border: '1px solid var(--line-soft)', borderRadius: 8 } }, h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: 12 } }, h('thead', null, h('tr', null, h('th', { style: srcTh }, '来源'), h('th', { style: srcTh }, '轮次'), h('th', { style: srcTh }, '计费 token'), h('th', { style: srcTh }, '占比'), h('th', { style: srcTh }, '命中'), srcShowCost ? h('th', { style: srcTh }, '金额') : null)), h('tbody', null, srcEntries.map(({ key, v, billed }) => h('tr', { key }, h('td', { style: srcTd }, SRC_LABELS[key] || key), h('td', { style: srcTd }, String(v?.turns || 0)), h('td', { style: srcTd }, Number(billed).toLocaleString()), h('td', { style: srcTd }, totalBilled > 0 ? `${(billed / totalBilled * 100).toFixed(1)}%` : '—'), h('td', { style: srcTd }, v?.cacheHit == null ? '—' : `${v.cacheHit}%`), srcShowCost
+                        ? h('td', { style: srcTd }, v?.cost && v.cost.priced === true ? `¥${Number(v.cost.yuan || 0).toFixed(2)}` : '—')
+                        : null))))))), h('div', { className: 'roost-note' }, '这里只统计 token，不折算金额——订阅制或免费额度下算出来的美元数不是账单。'
                 + '按「天 × 会话」记在 data/usage.json，只存数字不存内容。')));
         }
         /* ---------------- 会话 ---------------- */
