@@ -367,6 +367,7 @@ import { createSubscriptionHub, isValidOrigin, roomKeyOf, normalizeOrigin } from
 import { createSubscriptionStore } from './subscriptions-store.js';
 import { boardView, targetsView } from './subscriptions-view.js';
 import { SUBSCRIPTION_TOOLS, subscriptionAudit, canManageSubscriptions, registerSubscriptionTools } from './subscription-tools.js';
+import { classifyExtension, classifyScript, summarizeHealth } from './ext-health-view.js';
 /**
  * 归到「翻记忆」这一项配额的工具名。
  *
@@ -15421,7 +15422,76 @@ export function apply(ctx) {
                              * 由上面的 `audit()` 记一行，参数内容不进日志。
                              */
                             case 'extensions.get': {
-                                return send(res, 200, { ok: true, ...extPanel.usageRows(), status: extPanel.status(), loadErrors: extHealth.list() });
+                                /**
+                                 * 093（U58-min）：只读地给每个已装扩展补一个 `serviceState`
+                                 * （disabled > broken > unconfigured > ok），并在顶层加 `health`
+                                 * 计数汇总。既有 `rows` 字段、`problems`、`loadErrors`、`status`、
+                                 * `enabled`、`strictRequired` 一律原样保留；不写盘、不改旧结构。
+                                 *
+                                 * 输入全部来自既有信号：行里的 `configStatus/hasToken/foreign`、
+                                 * `extHealth.get(id)`（预热失败）、`manifestStateOf(id)`（安装后
+                                 * 清单是否被改，只在这里打开面板时读一次）、`forceDeny` 里的
+                                 * `mcp__<id>__*`（撤回/停用）、`clientStore` 的 `ext:<id>`（令牌停用）。
+                                 */
+                                const usage = extPanel.usageRows();
+                                let forceDenyRules = [];
+                                try {
+                                    const fd = capStore.get()?.forceDeny;
+                                    forceDenyRules = Array.isArray(fd) ? fd : [];
+                                }
+                                catch {
+                                    forceDenyRules = [];
+                                }
+                                const rows = (Array.isArray(usage?.rows) ? usage.rows : []).map((row) => {
+                                    const id = String(row?.id ?? '');
+                                    let loadError = null;
+                                    try {
+                                        loadError = extHealth.get(id);
+                                    }
+                                    catch {
+                                        loadError = null;
+                                    }
+                                    let manifestOk;
+                                    try {
+                                        manifestOk = extRegistry.manifestStateOf(id)?.ok === true;
+                                    }
+                                    catch {
+                                        manifestOk = undefined;
+                                    }
+                                    let disabledToken = false;
+                                    try {
+                                        const rec = extClientStore?.get?.(`ext:${id}`);
+                                        disabledToken = Boolean(rec) && isOff(rec.enabled);
+                                    }
+                                    catch {
+                                        disabledToken = false;
+                                    }
+                                    /**
+                                     * 只用明确存在的字段装配入参（不写 `k: cond ? v : undefined`：
+                                     * T9 守卫禁止对象字面量出现三元 undefined；缺的字段让纯函数按未知处理）。
+                                     */
+                                    const extInput = {
+                                        foreign: row?.foreign === true,
+                                        loadError,
+                                        manifestOk,
+                                        disabledTools: forceDenyRules.includes(`mcp__${id}__*`),
+                                        disabledToken,
+                                    };
+                                    if (typeof row?.hasToken === 'boolean')
+                                        extInput.hasToken = row.hasToken;
+                                    if (Array.isArray(row?.configStatus?.missing))
+                                        extInput.configMissing = row.configStatus.missing;
+                                    const serviceState = classifyExtension(extInput);
+                                    return { ...row, serviceState };
+                                });
+                                return send(res, 200, {
+                                    ok: true,
+                                    ...usage,
+                                    rows,
+                                    health: summarizeHealth(rows.map((r) => r.serviceState)),
+                                    status: extPanel.status(),
+                                    loadErrors: extHealth.list(),
+                                });
                             }
                             case 'extensions.usage.save': {
                                 const r = extPanel.saveUsage(arg?.id, arg?.usage);
@@ -15880,7 +15950,43 @@ export function apply(ctx) {
                                     category: String(arg?.category ?? ''),
                                     tag: String(arg?.tag ?? ''),
                                 });
-                                return send(res, 200, r);
+                                /**
+                                 * 093（U58-min）：只对 `installed === true` 的脚本行补 `serviceState`
+                                 * （未装行不加字段）。输入来自市场行既有字段 + 监督层同源状态
+                                 * （`scriptSupervisor.stateOf` 的 crashStreak/hangStreak/nextWarmAt，
+                                 * 与 `/status.scriptHealth` 同源）+ 脚本总开关。旧字段原样保留。
+                                 */
+                                const perScript = cfg?.scripts?.perScript || {};
+                                const scripts = (Array.isArray(r?.scripts) ? r.scripts : []).map((x) => {
+                                    if (x?.installed !== true)
+                                        return x;
+                                    const per = perScript?.[String(x.id ?? '')] || {};
+                                    let st = null;
+                                    try {
+                                        st = scriptSupervisor.stateOf(x.id);
+                                    }
+                                    catch {
+                                        st = null;
+                                    }
+                                    const serviceState = classifyScript({
+                                        installed: true,
+                                        disabled: x.disabled === true || per?.disabled === true,
+                                        disabledReason: String(x.disabledReason || per?.disabledReason || ''),
+                                        revoked: x.revoked === true,
+                                        runtime: x.runtime,
+                                        scriptsEnabled: (() => { try {
+                                            return scriptsEnabled(cfg);
+                                        }
+                                        catch {
+                                            return true;
+                                        } })(),
+                                        crashStreak: st?.crashStreak,
+                                        hangStreak: st?.hangStreak,
+                                        nextWarmAt: st?.nextWarmAt,
+                                    });
+                                    return serviceState ? { ...x, serviceState } : x;
+                                });
+                                return send(res, 200, Array.isArray(r?.scripts) ? { ...r, scripts } : r);
                             }
                             case 'extensions.market.progress': {
                                 /** 只读、不触发安装；面板装的时候按 400ms 轮询 */

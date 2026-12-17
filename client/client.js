@@ -20074,6 +20074,45 @@ window.__ModuleLoader__.load({
                 ? h('div', { className: 'roost-list' }, diag.recent.slice(0, 5).map((r, i) => h('div', { key: i, className: 'diag-item' }, h('div', { className: 't' }, `${r.tool}${toolNote(r.tool) ? ' ' + toolNote(r.tool) : ''} · ${EXT_BUCKET_LABEL[r.bucket] || r.bucket}`), h('div', { className: 'd' }, `${EXT_LAYER_LABEL[r.layer] || r.layer}：${r.rule}`))))
                 : h('div', { className: 'roost-empty' }, '最近没有拒绝记录。')));
         }
+        /**
+         * U58（093）：后端 `serviceState` → 面板徽章的短文本 / 颜色 / title。
+         * `ok` 与无效输入返回 null（不画）；行上没有 `serviceState` 时由调用方回退旧字段。
+         * 文案与 092 §4.3 短文本一致；`title` 直接取服务端固定中文 `reason`（不含原始异常）。
+         */
+        function serviceBadgeOf(st) {
+            if (!st || typeof st !== 'object')
+                return null;
+            const state = String(st.state || '');
+            const code = String(st.code || '');
+            const title = String(st.reason || '');
+            if (state === 'ok')
+                return null;
+            if (state === 'broken') {
+                const text = code === 'manifest_changed' ? '故障（清单被改）'
+                    : code === 'manifest_invalid' ? '故障（清单无效）'
+                        : code === 'crash' ? '故障（崩溃）'
+                            : code === 'hang' ? '故障（卡住）'
+                                : '故障';
+                return { text, color: 'var(--bad)', title, cfgLink: false };
+            }
+            if (state === 'unconfigured') {
+                if (code === 'config_missing') {
+                    const m = /缺\s*(\d+)\s*项/.exec(title);
+                    return { text: m ? `没配 · 缺 ${m[1]} 项` : '没配', color: 'var(--warn)', title, cfgLink: true };
+                }
+                const text = code === 'requires_unmet' ? '没配（缺依赖）'
+                    : code === 'token_missing' ? '没配（未授权）'
+                        : '没配';
+                return { text, color: 'var(--warn)', title, cfgLink: true };
+            }
+            if (state === 'disabled') {
+                const text = code === 'disabled_revoked' ? '已停用（已撤回）' : '已停用';
+                return { text, color: 'var(--muted, #888)', title, cfgLink: false };
+            }
+            if (state === 'unknown')
+                return { text: '未检测', color: 'var(--muted, #888)', title, cfgLink: false };
+            return null;
+        }
         /** 设置页：扩展清单 + usage 预览编辑 + 两个凭据状态。 */
         function ExtSettingsBlock({ toast, part = 'all', reloadExtPages }) {
             /**
@@ -21101,10 +21140,19 @@ window.__ModuleLoader__.load({
                         ? h('div', { className: 'roost-list', style: { marginTop: 6 } }, market.scripts.map((x) => h('div', { key: `script-${x.id}`, className: 'ext-row' }, h('span', { className: 't' }, `${x.name || x.id} · ${x.id}`, x.version ? h('span', { className: 'd' }, ` · v${x.version}`) : null, h('span', { className: 'd' }, ` · ${x.size ? `${Math.round((x.size / 1024) * 10) / 10} KB` : '大小未知'}`), h('span', { className: 'd' }, x.runtime === 'worker' ? ' · worker' : ' · 进程内'), x.revoked ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ' · 已撤回') : null, x.updateAvailable ? h('span', { className: 'd', style: { color: 'var(--warn)' } }, ' · 有更新') : null, x.installed ? h('span', { className: 'd' }, ' · 已装') : null, 
                         /** 条目不合规的原因（超 256KB / 未知权限 / 缺 sha256）直接摆出来 */
                         x.label ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ` · ${x.label}`) : null, 
-                        /** 054：监督层停用（崩溃 / 卡住）红徽章 */
-                        x.disabled
-                            ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ` · 已停用（${x.disabledReason === 'hang' ? '卡住' : '崩溃'}）`)
-                            : null), x.description ? h('span', { className: 'd' }, x.description) : null, h('span', { className: 'd', style: { display: 'block', marginTop: 3 } }, (x.permLines || []).length
+                        /** 054：监督层停用（崩溃 / 卡住）红徽章；093：有 serviceState 时按其分类渲染，无则回退旧文案 */
+                        (() => {
+                            const svc = x.serviceState;
+                            if (svc && typeof svc === 'object') {
+                                const b = serviceBadgeOf(svc);
+                                return b
+                                    ? h('span', { className: 'd', style: { color: b.color }, title: b.title }, ` · ${b.text}`)
+                                    : null;
+                            }
+                            return x.disabled
+                                ? h('span', { className: 'd', style: { color: 'var(--bad)' } }, ` · 已停用（${x.disabledReason === 'hang' ? '卡住' : '崩溃'}）`)
+                                : null;
+                        })()), x.description ? h('span', { className: 'd' }, x.description) : null, h('span', { className: 'd', style: { display: 'block', marginTop: 3 } }, (x.permLines || []).length
                             ? `权限：${x.permLines.map((p) => p.label).join('、')}`
                             : '权限：无（拿不到文件 / 网络 / 模型 / 记忆）'), h('div', { style: { display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' } }, x.revoked
                             ? h('span', { className: 'd' }, '拒绝安装')
@@ -21251,13 +21299,32 @@ window.__ModuleLoader__.load({
                      * 042 之后「要不要拦」由上面那个严格模式开关决定，而红点点名的
                      * 与拒绝时点名的是**同一份** `missing`。
                      */
-                    x.configStatus && x.configStatus.ok === false
-                        ? h('span', {
-                            className: 'roost-warn-dot',
-                            title: `缺 ${x.configStatus.missing.length} 项必填：${x.configStatus.missing.join('、')}（点击展开设置）`,
-                            onClick: () => openCfg(x.id),
-                        }, `配置不完整 · 缺 ${x.configStatus.missing.length} 项`)
-                        : null), h('textarea', {
+                    /**
+                     * 093（U58-min）：行上有 `serviceState` 时按分类渲染徽章（ok 不画；
+                     * title 用服务端固定 reason，没配可点开设置）；没有该字段（旧后端）
+                     * 时严格回退原来的 `configStatus` 红点逻辑。
+                     */
+                    (() => {
+                        const svc = x.serviceState;
+                        if (svc && typeof svc === 'object') {
+                            const b = serviceBadgeOf(svc);
+                            if (!b)
+                                return null;
+                            return h('span', {
+                                className: 'roost-warn-dot',
+                                style: { color: b.color, cursor: b.cfgLink ? 'pointer' : 'default' },
+                                title: b.title,
+                                onClick: b.cfgLink ? () => openCfg(x.id) : undefined,
+                            }, b.text);
+                        }
+                        return x.configStatus && x.configStatus.ok === false
+                            ? h('span', {
+                                className: 'roost-warn-dot',
+                                title: `缺 ${x.configStatus.missing.length} 项必填：${x.configStatus.missing.join('、')}（点击展开设置）`,
+                                onClick: () => openCfg(x.id),
+                            }, `配置不完整 · 缺 ${x.configStatus.missing.length} 项`)
+                            : null;
+                    })()), h('textarea', {
                         className: 'roost-input', rows: 2, style: { width: '100%', marginTop: 6 },
                         value: drafts[x.id] ?? '', spellCheck: false, disabled: x.foreign,
                         onChange: (e) => setDrafts({ ...drafts, [x.id]: e.target.value }),
