@@ -434,6 +434,12 @@ lastChatOf = () => '', log = () => { }, } = {}) {
                 owner = Boolean(String(setup.roostOwner?.() ?? '').trim());
             }
             catch { /* 未就绪 */ }
+            /**
+             * 可选目标列表（D4）：只给脱敏 label + 宿主已认的别名 `owner`
+             * （`resolveExtTarget` 解析成主人私聊），**绝不回 openid / QQ 号 / uins**。
+             * 没配主人时为空数组：扩展可据此隐藏「发给主人」的选项。
+             */
+            const targets = owner ? [{ label: '主人私聊', target: 'owner' }] : [];
             return {
                 status: 200,
                 body: {
@@ -444,6 +450,7 @@ lastChatOf = () => '', log = () => { }, } = {}) {
                         roostOwner: owner,
                         ownersConfigured: Boolean(setup.ownersConfigured),
                     },
+                    targets,
                     /**
                      * 档位只给「最近一次真实说话的档位」，并显式标注它不是当前请求的。
                      * 扩展没有 QQ 身份，硬编一个档位回去只会让人误会。

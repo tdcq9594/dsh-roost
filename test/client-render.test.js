@@ -3538,8 +3538,8 @@ test('扩展页管理 + 跟随主题：偏好放行 ext key，个性化页能排
   /** iframe 主题发送：onLoad + 白名单变量 */
   assert.match(src, /onLoad: sendTheme/, 'iframe 加载后才发主题，垫片监听这时才挂上')
   assert.match(src, /type: 'roost:theme', vars: themeVars/, '主题消息走独立类型，不碰 quick 回信')
-  assert.match(src, /'--card-fill': cardFill\.replace\(\/var\\\(--accent\\\)\/g, accent\.dark\)/,
-    '卡片底里的 var(--accent) 要换成实际值，iframe 里取不到宿主变量')
+  assert.match(src, /'--card-fill': String\(cardFill == null \? '' : cardFill\)\.replace\(\/var\\\(--accent\\\)\/g, resolved\)/,
+    '卡片底里的 var(--accent) 要换成解析后的实际值，iframe 里取不到宿主变量')
   /** 个性化页有开关 */
   assert.match(src, /label: '扩展页面跟随主题'[\s\S]*?onToggle: \(\) => patch\(\{ extTheme: uiPref\.extTheme !== true \}\)/,
     '个性化页要有扩展跟主题的开关')

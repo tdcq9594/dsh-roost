@@ -50,7 +50,10 @@ window.addEventListener("message", function (e) {
     var vals = d.vars && typeof d.vars === "object" ? d.vars : {};
     var applied = 0;
     for (var k in vals) {
-      if (!Object.prototype.hasOwnProperty.call(vars, k)) continue;
+      if (!Object.prototype.hasOwnProperty.call(vals, k)) continue;
+      /** D2：宿主 --dsw-alias-* 令牌快照按前缀放行，原有 3 个键照旧 */
+      var isAlias = k.indexOf("--dsw-alias-") === 0;
+      if (!Object.prototype.hasOwnProperty.call(vars, k) && !isAlias) continue;
       var v = String(vals[k] == null ? "" : vals[k]);
       /** 只挡注入通道（多写声明 / url 外链 / 尖括号）；color-mix 嵌套括号放行 */
       if (!v || /[;{}<>"']/.test(v) || /url|expression/i.test(v)) continue;

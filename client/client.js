@@ -24729,6 +24729,19 @@ window.__ModuleLoader__.load({
                 catch { /* 页面已走 */ }
             };
             /**
+             * D3：已挂载期间主题快照变化再发一次（首挂载由 iframe onLoad 负责）。
+             * 用序列化 key 而不是 themeVars 对象身份当依赖：父组件每次重渲染都会
+             * 重新构造对象，按身份比会每次都重发。
+             */
+            const themeKey = themeVars ? JSON.stringify(themeVars) : '';
+            const lastThemeKeyRef = useRef(themeKey);
+            useEffect(() => {
+                if (lastThemeKeyRef.current === themeKey)
+                    return;
+                lastThemeKeyRef.current = themeKey;
+                sendTheme();
+            }, [themeKey]);
+            /**
              * 沙箱页面的**唯一通道**。
              *
              * 页面是 opaque origin（`sandbox` 没给 `allow-same-origin`），它既读不到
@@ -25423,6 +25436,65 @@ window.__ModuleLoader__.load({
             { id: 'magenta', label: '洋红', dark: '#e85a8a', light: '#be185d' },
         ]);
         const accentOf = (id) => ACCENT_PRESETS.find((a) => a.id === id) || ACCENT_PRESETS[0];
+        /**
+         * 扩展页主题快照（D1/D2）：`accent='host'`（或预设色为空）时解析宿主实际强调色，
+         * 并附带一批宿主 `--dsw-alias-*` 令牌——沙箱 iframe 是 opaque origin，读不到
+         * 父文档 CSS 变量，只能由宿主读好后随 `roost:theme` 递过去。
+         *
+         * 读 CSS 一律带 `document` / `getComputedStyle` 守卫 + try/catch：Node 渲染夹具
+         * 没有真实 DOM，取不到时回退默认色（`#2563eb`，与宿主 `--accent` 兜底同源）或跳过。
+         */
+        const EXT_THEME_FALLBACK_ACCENT = '#2563eb';
+        const EXT_THEME_TOKENS = Object.freeze([
+            '--dsw-alias-label-primary',
+            '--dsw-alias-label-secondary',
+            '--dsw-alias-label-tertiary',
+            '--dsw-alias-bg-base',
+            '--dsw-alias-bg-l1',
+            '--dsw-alias-bg-layer-2',
+            '--dsw-alias-border-secondary',
+            '--dsw-alias-state-danger',
+            '--dsw-alias-state-success',
+            '--dsw-alias-button-primary-fill',
+            '--dsw-alias-fill-secondary',
+            '--dsw-alias-interactive-bg-hover',
+            '--dsw-alias-brand-primary',
+            '--dsw-alias-label-primary-foreground',
+            '--dsw-alias-markdown-code-block',
+        ]);
+        function hostThemeVar(name) {
+            try {
+                if (typeof document === 'undefined' || !document)
+                    return '';
+                const root = document.documentElement;
+                if (!root || typeof getComputedStyle !== 'function')
+                    return '';
+                const v = getComputedStyle(root).getPropertyValue(name);
+                return String(v == null ? '' : v).trim();
+            }
+            catch {
+                return '';
+            }
+        }
+        function extThemeVarsOf(accent, cardFill) {
+            const preset = accent && typeof accent === 'object' ? accent : {};
+            const resolved = String(preset.dark || '').trim()
+                || hostThemeVar('--dsw-alias-brand-primary')
+                || EXT_THEME_FALLBACK_ACCENT;
+            /** 宿主没有单独的浅色变体 token：跟随宿主时浅色强调色与主色同值（合法 CSS） */
+            const resolvedLight = String(preset.light || '').trim() || resolved;
+            const vars = {
+                '--accent': resolved,
+                '--accent-light': resolvedLight,
+                '--card-fill': String(cardFill == null ? '' : cardFill).replace(/var\(--accent\)/g, resolved),
+            };
+            for (const name of EXT_THEME_TOKENS) {
+                const v = hostThemeVar(name);
+                if (v)
+                    vars[name] = v;
+            }
+            return vars;
+        }
         /** 页签中文名（查不到就退回 key，`TABS` 是唯一来源） */
         const tabLabel = (id) => (TABS.find(([x]) => x === id) || [])[1] || String(id);
         /** 个性化偏好的键。**只存这台浏览器**：纯显示层，不进 config（进 config 要同步
@@ -27444,15 +27516,10 @@ window.__ModuleLoader__.load({
                 ? h(ExtUiPage, {
                     id: String(tab).slice(4), toast,
                     /**
-                     * 扩展页面跟随主题：把已经算好的强调色/卡片底递过去。
-                     * cardFill 里的 `var(--accent)` 在 iframe 里取不到宿主变量，
-                     * 这里换成实际 hex；`--dsw-alias-bg-l1` 自带 fallback 链，留着即可。
+                     * 扩展页面跟随主题：把解析后的强调色/卡片底 + 宿主 `--dsw-alias-*`
+                     * 令牌快照递过去（`host` 预设去读宿主实际值，空则回退安全默认色）。
                      */
-                    themeVars: uiPref.extTheme === true ? {
-                        '--accent': accent.dark,
-                        '--accent-light': accent.light,
-                        '--card-fill': cardFill.replace(/var\(--accent\)/g, accent.dark),
-                    } : null,
+                    themeVars: uiPref.extTheme === true ? extThemeVarsOf(accent, cardFill) : null,
                 })
                 : null, 
             /**
@@ -27729,6 +27796,8 @@ window.__ModuleLoader__.load({
         exports.apply = apply;
         exports.inject = inject;
         exports.RoostPage = RoostPage;
+        /** 扩展页面组件导出给单测（D3：主题快照变化重发的 effect） */
+        exports.ExtUiPage = ExtUiPage;
         exports.RoostIcon = RoostIcon;
         exports.ConfigTab = ConfigTab;
         exports.WorkspaceCard = WorkspaceCard;
@@ -27813,6 +27882,9 @@ window.__ModuleLoader__.load({
         exports.readUiPref = readUiPref;
         exports.PROTECTED_TABS = PROTECTED_TABS;
         exports.ACCENT_PRESETS = ACCENT_PRESETS;
+        /** 扩展页主题快照（D1/D2）纯函数 + 令牌清单，导出给单测 */
+        exports.EXT_THEME_TOKENS = EXT_THEME_TOKENS;
+        exports.extThemeVarsOf = extThemeVarsOf;
         exports.starScoreOf = starScoreOf;
         exports.mergeClientPage = mergeClientPage;
         exports.buildStarMap = buildStarMap;
