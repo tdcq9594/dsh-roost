@@ -1,6 +1,47 @@
 import { randomUUID } from 'node:crypto';
 import { pickModelFor } from './model-pick.js';
 /**
+ * 088-2a：从直调流（`llm.stream`）的 chunk 里提取「服务商回报的一次调用用量」。
+ *
+ * 为什么做成容错探针：DSH 不同版本的回报形态不完全一致——已知三种：
+ *   1. 独立 `usage` chunk（aurabot beta `src/core/llm/usage/proxy.ts:16` 的口径）；
+ *   2. `finish` chunk 顶层带 `usage` / `tokenUsage`；
+ *   3. `finish.reason` 里带 `usage`。
+ * 字段名同时认 DSH `tokenUsage` 的 `uncachedInputTokens/cacheReadTokens/...`、
+ * 模型适配层的 `inputTokens/outputTokens/...` 与 snake_case。
+ *
+ * **没有就是没有**：一个数字都没有（或全为 0/非法）返回 `null`，调用方不记、不估算。
+ */
+export function usageFromStreamChunk(chunk) {
+    if (!chunk || typeof chunk !== 'object')
+        return null;
+    const raw = chunk.type === 'usage'
+        ? chunk.usage
+        : chunk.type === 'finish'
+            ? (chunk.usage ?? chunk.tokenUsage ?? chunk.reason?.usage ?? null)
+            : (chunk.usage && typeof chunk.usage === 'object' ? chunk.usage : null);
+    if (!raw || typeof raw !== 'object')
+        return null;
+    const pick = (...keys) => {
+        for (const k of keys) {
+            const v = raw[k];
+            if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) >= 0) {
+                return Number(v);
+            }
+        }
+        return 0;
+    };
+    const usage = {
+        uncached: pick('uncached', 'uncachedInputTokens', 'uncached_input_tokens', 'inputTokens', 'input_tokens', 'prompt_tokens'),
+        cacheRead: pick('cacheRead', 'cacheReadTokens', 'cache_read_tokens', 'cache_read_input_tokens'),
+        cacheWrite: pick('cacheWrite', 'cacheWriteTokens', 'cache_write_tokens', 'cache_creation_input_tokens'),
+        output: pick('output', 'outputTokens', 'output_tokens', 'completion_tokens'),
+    };
+    if (!usage.uncached && !usage.cacheRead && !usage.cacheWrite && !usage.output)
+        return null;
+    return usage;
+}
+/**
  * 让模型看一眼**外部图片**（扩展抽的视频帧），换一段文字回来。
  *
  * 为什么放在宿主：DSH 的图片要先经附件服务登记（`attachments.admitPromptContent`），
@@ -20,7 +61,7 @@ import { pickModelFor } from './model-pick.js';
  *   log?: Function,
  * }} [o]
  */
-export function createLlmVision({ getCtx = () => null, cfgOf = () => ({}), modelCatalog = null, log = () => { }, } = {}) {
+export function createLlmVision({ getCtx = () => null, cfgOf = () => ({}), modelCatalog = null, log = () => { }, onUsage = null, } = {}) {
     /**
      * 调用方可能传进来一个 `{ info, warn }` 的 logger 对象（宿主那边就是这种），
      * 也可能什么都不传。**这行日志只在看图成功之后才打**，一旦它抛
@@ -101,6 +142,7 @@ export function createLlmVision({ getCtx = () => null, cfgOf = () => ({}), model
         }
         const started = Date.now();
         let text = '';
+        let billed = null;
         try {
             const stream = llm.stream({
                 provider: sel.provider,
@@ -129,6 +171,9 @@ export function createLlmVision({ getCtx = () => null, cfgOf = () => ({}), model
             for await (const chunk of stream) {
                 if (!chunk)
                     continue;
+                const metered = usageFromStreamChunk(chunk);
+                if (metered)
+                    billed = metered;
                 if (chunk.type === 'text-delta')
                     text += String(chunk.text ?? '');
                 if (chunk.type === 'finish' && chunk.reason && chunk.reason.kind === 'error') {
@@ -139,6 +184,20 @@ export function createLlmVision({ getCtx = () => null, cfgOf = () => ({}), model
         }
         catch (e) {
             return { ok: false, message: `看画面失败：${e?.message ?? e}` };
+        }
+        finally {
+            /**
+             * 088-2a：直调流有服务商回报的用量才回调宿主记 `recordOnce`；
+             * 回调失败只吞掉（不能因为记账把刚看懂的图判成失败）。
+             */
+            if (billed && typeof onUsage === 'function') {
+                try {
+                    onUsage({ extId: String(body?.extId || ''), model: sel.model, usage: billed });
+                }
+                catch (e) {
+                    say(`看图用量归集失败：${e?.message ?? e}`);
+                }
+            }
         }
         const out = text.trim();
         say(`扩展 ${String(body?.extId ?? '?')} 看图：${images.length} 张，${out.length} 字，${Date.now() - started}ms`);

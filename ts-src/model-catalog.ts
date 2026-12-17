@@ -24,6 +24,8 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { usageFromStreamChunk } from './ext-llm.js';
+
 /** 清单与能力的缓存时长。太长会让「新装的模型不出现」，太短就白缓存了 */
 const TTL_MS = 10 * 60_000;
 
@@ -169,7 +171,7 @@ export function createModelCatalog({ getLlm = () => null, log = () => {}, now = 
  * @param {{provider?:string, model?:string}} sel
  * @returns {Promise<{ms:number, text:string}>}
  */
-export async function pingModel(getLlm, { provider, model }: any = {}) {
+export async function pingModel(getLlm, { provider, model, onUsage = null }: any = {}) {
   const llm = getLlm();
   if (!llm || typeof llm.stream !== 'function') throw new Error('宿主没有暴露 llm.stream，测不了速');
   const p = String(provider || '').trim();
@@ -178,6 +180,7 @@ export async function pingModel(getLlm, { provider, model }: any = {}) {
 
   const started = Date.now();
   let out = '';
+  let billed = null;
   const stream = llm.stream({
     provider: p,
     model: m,
@@ -192,14 +195,23 @@ export async function pingModel(getLlm, { provider, model }: any = {}) {
     temperature: 0,
   });
 
-  for await (const chunk of stream) {
-    if (!chunk) continue;
-    if (chunk.type === 'text-delta') out += String(chunk.text ?? '');
-    if (chunk.type === 'finish' && chunk.reason && chunk.reason.kind === 'error') {
-      const f = chunk.reason.failure || {};
-      const error: any = new Error(`模型报错：${f.message || f.code || '未知'}`);
-      if (f.code) error.code = f.code;
-      throw error;
+  try {
+    for await (const chunk of stream) {
+      if (!chunk) continue;
+      const metered = usageFromStreamChunk(chunk);
+      if (metered) billed = metered;
+      if (chunk.type === 'text-delta') out += String(chunk.text ?? '');
+      if (chunk.type === 'finish' && chunk.reason && chunk.reason.kind === 'error') {
+        const f = chunk.reason.failure || {};
+        const error: any = new Error(`模型报错：${f.message || f.code || '未知'}`);
+        if (f.code) error.code = f.code;
+        throw error;
+      }
+    }
+  } finally {
+    /** 088-2a：有服务商回报的用量才回调；无回报不估算 */
+    if (billed && typeof onUsage === 'function') {
+      try { onUsage(billed); } catch { /* 记账失败不影响测速结果 */ }
     }
   }
   return { ms: Date.now() - started, text: out.trim().slice(0, 40) };
