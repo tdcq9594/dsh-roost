@@ -3,6 +3,7 @@
  * 纯逻辑 T1–T5 + 重试判定 T8 + 接线源码切片 T6/T7
  */
 
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -212,7 +213,7 @@ test('T6 host.ts 接线切片：失败/异常两分支 recordFail、成功 recor
 });
 
 test('T7 client.ts 接线切片：已装扩展页同组件含 loadErrors 与 extensions.retry', () => {
-  const raw = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const raw = readClientSource('client-src/client.ts');
   const client = stripComments(raw);
 
   const block = sliceClientFn(client, 'ExtSettingsBlock');

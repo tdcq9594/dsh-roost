@@ -1,5 +1,6 @@
 // 205 · U67b P-3/P-4：本地账本媒体回填（零网络）模块 + host 路由 + 文案求真。
 // A1–A7 对应 task.md §C；修前红树缺模块/缺路由/缺 sha16 透传必红。
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -639,7 +640,7 @@ test('A6 限频：非法参数不耗令牌；第 3 次合法请求触发 429 rat
 
 /* ------------------------------------------------------------------ */
 test('A7 P-4 文案求真：面板不再声称“可重建”，手册补本地回填（零网络/非远程重建）', () => {
-  const client = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const client = readClientSource('client-src/client.ts');
   const built = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   for (const s of [client, built]) {
     assert.equal(/可重建 \$\{/.test(s), false, '不得再显示“可重建 N 条”');

@@ -14,6 +14,7 @@
  *
  * 仅改 ts-src 后 build:ts；测试一律 import 构建产物 src/*.js（同现有测试惯例）。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs';
@@ -30,7 +31,7 @@ import { isForcedDelegationActive } from '../src/delegation-tool.js';
 
 const ROOT = new URL('../', import.meta.url);
 const readSrc = (p) => readFileSync(new URL(p, ROOT), 'utf8');
-const clientSrc = readSrc('client-src/client.ts');
+const clientSrc = readClientSource('client-src/client.ts');
 const hostSrc = readSrc('ts-src/host.ts');
 const apiMd = readSrc('docs/API.md');
 const readmeMd = readSrc('README.md');

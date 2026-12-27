@@ -1,5 +1,5 @@
 /**
- * 端到端：真起 `createInboundServer`，把 16 条 `/v1` 端点全打一遍。
+ * 端到端：真起 `createInboundServer`，把注册的 `/v1` 端点全打一遍。
  *
  * 这条测试的目的是锁住**文档状态列 == 真实行为**：
  *   · 标 ✅ 的必须是 2xx（或 4xx = 参数/权限问题，不是「没实现」）；
@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { createInboundServer } from '../src/server.js';
+import { controlledFixture } from './controlled-turn-fixture.js';
 import { createExtPromptContexts } from '../src/ext-prompt.js';
 import { createExtRules } from '../src/ext-rules.js';
 import {
@@ -32,17 +33,15 @@ import { createExtObserve } from '../src/ext-observe.js';
 import { createExtAct } from '../src/ext-act.js';
 import { createSubscriptionApiHooks } from '../src/ext-subscriptions-hooks.js';
 
-function tmpHome() {
-  const d = fs.mkdtempSync(join(os.tmpdir(), 'roost-v1-live-'));
-  return d;
-}
-
-test('全部端点：已实现的不是 501，未实现/不开放的才是 501', async (t) => {
-  const dir = tmpHome();
+function tmpHome(t) {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'roost-v1-live-'));
   t.after(() => {
     try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* 忽略 */ }
   });
+  return dir;
+}
 
+function probeClient(dir) {
   const store = createClientStore({ dir });
   const token = 'live-endpoint-token-1234567890';
   store.add({
@@ -50,9 +49,12 @@ test('全部端点：已实现的不是 501，未实现/不开放的才是 501',
     hash: createHash('sha256').update(token).digest('hex'),
     scopes: [...V1_SCOPES], enabled: true,
   });
+  return { store, token };
+}
 
+function hostHooks(dir) {
   // 全套假依赖：这条测试验的是「接线 + 鉴权 + 状态码」，不是宿主内部逻辑。
-  const hooks = createExtApiHooks({
+  return createExtApiHooks({
     /**
      * `ext.data.*` 三条要一个真目录，否则 `ext.data.path` 会回 500
      * （「宿主数据目录不可用」）—— 那不算 501，但也不是「真的能用」。
@@ -86,7 +88,9 @@ test('全部端点：已实现的不是 501，未实现/不开放的才是 501',
     lastBucketOf: () => '',
     setupOf: () => ({ roostOwner: () => '', ownersConfigured: false }),
   });
+}
 
+function personaAndConfigHooks() {
   /**
    * 人格与配置这两组用**真实现 + 内存桩**，不用「一律 200」的占位：
    * 它们的行为（404 / 400 / 409 / 403）正是这条测试要锁的东西，桩掉就等于没测。
@@ -107,7 +111,10 @@ test('全部端点：已实现的不是 501，未实现/不开放的才是 501',
     readConfig: () => ({ config: { memory: { injectCount: 12 } }, revision: 'rev-live' }),
     applyPatch: () => ({ status: 200, body: { ok: true, config: { memory: { injectCount: 8 } }, revision: 'rev-live' } }),
   });
+  return { ...personaHooks, ...configHooks };
+}
 
+function memoryAndActionHooks() {
   /** 记忆 / 观察 / 动作三组同样用真实现 + 内存桩，理由同上 */
   const memoryEditHooks = createExtMemoryEdit({
     memoryOf: () => ({
@@ -132,53 +139,74 @@ test('全部端点：已实现的不是 501，未实现/不开放的才是 501',
     roostOf: () => ({ rpc: async () => ({ ok: true }) }),
     cfgOf: () => ({ tts: {} }),
   });
+  return { ...memoryEditHooks, ...observeHooks, ...actHooks };
+}
 
-  const api = createApiV1({
-    dir, clientStore: store, auditFn: () => {},
-    hooks: {
-      // 真实宿主里这三个由 agentV1 / extMemory / ext-llm 提供，这里给占位
-      agent: async () => ({ status: 200, body: { ok: true, sessions: [] } }),
-      'memory.ext.add': async () => ({ status: 200, body: { ok: true } }),
-      /** 看图：参数不合法时给 400，重点是「不是 501」 */
-      'llm.vision': async () => ({ status: 400, body: { ok: false, message: '没有可用的图片' } }),
-      /** 099 D6：纯文本生成同样给 400（缺 prompt），重点是「不是 501」 */
-      'llm.text': async () => ({ status: 400, body: { ok: false, message: '缺 prompt' } }),
-      ...hooks,
-      ...personaHooks,
-      ...configHooks,
-      ...memoryEditHooks,
-      ...observeHooks,
-      ...actHooks,
-      /** 订阅中心 S5：探针令牌没绑 extId，会得到 403（不是 501）；这里不需要真 hub */
-      ...createSubscriptionApiHooks().hooks,
-    },
-  });
+function probeHooks(dir, controlled) {
+  return {
+    'turn-request': controlled.hook,
+    // 真实宿主里这几个由 agentV1 / extMemory / ext-llm 提供，这里给占位
+    agent: async () => ({ status: 200, body: { ok: true, sessions: [] } }),
+    'memory.ext.add': async () => ({ status: 200, body: { ok: true } }),
+    /** 看图：参数不合法时给 400，重点是「不是 501」 */
+    'llm.vision': async () => ({ status: 400, body: { ok: false, message: '没有可用的图片' } }),
+    /** 099 D6：纯文本生成同样给 400（缺 prompt），重点是「不是 501」 */
+    'llm.text': async () => ({ status: 400, body: { ok: false, message: '缺 prompt' } }),
+    ...hostHooks(dir),
+    ...personaAndConfigHooks(),
+    ...memoryAndActionHooks(),
+    /** 订阅中心 S5：探针令牌没绑 extId，会得到 403（不是 501）；这里不需要真 hub */
+    ...createSubscriptionApiHooks().hooks,
+  };
+}
 
-  const port = 34000 + Math.floor(Math.random() * 2000);
+async function startApi(t, { dir, store, hooks }, basePort) {
+  const api = createApiV1({ dir, clientStore: store, auditFn: () => {}, hooks });
+  const port = basePort + Math.floor(Math.random() * 2000);
   const inst = createInboundServer({
     port, ports: [port, port + 1, port + 2], token: '',
     onInbound: () => {}, onV1: (req, res, url, h) => api.handle(req, res, url, h), log: () => {},
   });
   t.after(() => { try { inst.server.close(); } catch { /* 已关 */ } });
   await new Promise((r) => { if (inst.server.listening) return r(); inst.server.once('listening', r); });
-  const at = inst.actualPort();
+  const origin = `http://127.0.0.1:${inst.actualPort()}`;
+  return async (token, method, path, body) => {
+    const headers = { authorization: `Bearer ${token}` };
+    if (method === 'POST') headers['content-type'] = 'application/json';
+    const res = await fetch(origin + path, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+}
 
+async function probeRoutes(call, token) {
   const rows = [];
-  for (const [key] of Object.entries(V1_ROUTES)) {
+  for (const key of Object.keys(V1_ROUTES)) {
     const [method, path] = key.split(' ');
     // GET 端点的参数只能走 query（没有 body），这也是被测行为的一部分
     const qs = method === 'GET' ? '?chatId=g1' : '';
-    const res = await fetch(`http://127.0.0.1:${at}${path}${qs}`, {
-      method,
-      headers: method === 'POST'
-        ? { authorization: `Bearer ${token}`, 'content-type': 'application/json' }
-        : { authorization: `Bearer ${token}` },
-      body: method === 'POST' ? JSON.stringify({ chatId: 'g1', target: 'g1', text: '你好', fact: '哦' }) : undefined,
-    });
-    const body = await res.json().catch(() => ({}));
-    rows.push({ key, status: res.status, error: body.error ?? '' });
+    const input = method === 'POST' ? { chatId: 'g1', target: 'g1', text: '你好', fact: '哦' } : undefined;
+    const { status, body } = await call(token, method, path + qs, input);
+    rows.push({ key, status, error: body.error ?? '' });
   }
+  return rows;
+}
 
+async function assertTurnRequest(rows, call, { store, token, controlled }) {
+  assert.equal(rows.find(r => r.key === 'POST /v1/turn-request').status, 403, '无绑定扩展不得请求回合');
+  assert.equal(controlled.calls.length, 0);
+  assert.equal(controlled.sent.length, 0);
+  store.add({ ...store.get('probe'), extId: 'fixture' });
+  controlled.client = store.get('probe');
+  const ask = await call(token, 'POST', '/v1/turn-request', controlled.body);
+  assert.equal(ask.status, 200);
+  assert.deepEqual(ask.body, { ok: true, state: 'sent' });
+  assert.equal(controlled.calls.length, 1);
+  assert.equal(controlled.sent.length, 1);
+}
+
+function assertRouteStatus(rows) {
   const not501 = rows.filter((r) => r.status !== 501);
   const only501 = rows.filter((r) => r.status === 501);
 
@@ -213,6 +241,16 @@ test('全部端点：已实现的不是 501，未实现/不开放的才是 501',
    */
   const implemented = Object.keys(V1_ROUTES).filter((k) => isRouteImplemented(k)).length;
   assert.equal(not501.length, implemented, `非 501 的端点数应等于已实现数 ${implemented}，实际 ${not501.length}`);
+}
+
+test('全部端点：已实现的不是 501，未实现/不开放的才是 501', async (t) => {
+  const dir = tmpHome(t);
+  const { store, token } = probeClient(dir);
+  const controlled = controlledFixture(dir);
+  const call = await startApi(t, { dir, store, hooks: probeHooks(dir, controlled) }, 34000);
+  const rows = await probeRoutes(call, token);
+  await assertTurnRequest(rows, call, { store, token, controlled });
+  assertRouteStatus(rows);
 });
 
 /**
@@ -224,10 +262,7 @@ test('全部端点：已实现的不是 501，未实现/不开放的才是 501',
  * 请求体上限、鉴权、错误码这些只有真链路才有的东西。
  */
 test('ext.data.* 全链路：拿路径 → 写 → 读 → 越界拒 → 缺 scope 拒', async (t) => {
-  const dir = tmpHome();
-  t.after(() => {
-    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* 忽略 */ }
-  });
+  const dir = tmpHome(t);
 
   const store = createClientStore({ dir });
   const token = 'ext-data-live-token-1234567890';
@@ -239,28 +274,12 @@ test('ext.data.* 全链路：拿路径 → 写 → 读 → 越界拒 → 缺 sco
   });
 
   const hooks = createExtApiHooks({ dataDirOf: () => dir, log: () => {} });
-  const api = createApiV1({ dir, clientStore: store, auditFn: () => {}, hooks });
+  const call = await startApi(t, { dir, store, hooks }, 36000);
+  await assertDataReadWrite(call, token, dir);
+  await assertDataIsolation(call, token, store);
+});
 
-  const port = 36000 + Math.floor(Math.random() * 2000);
-  const inst = createInboundServer({
-    port, ports: [port, port + 1, port + 2], token: '',
-    onInbound: () => {}, onV1: (req, res, url, h) => api.handle(req, res, url, h), log: () => {},
-  });
-  t.after(() => { try { inst.server.close(); } catch { /* 已关 */ } });
-  await new Promise((r) => { if (inst.server.listening) return r(); inst.server.once('listening', r); });
-  const at = inst.actualPort();
-
-  const call = async (tk, method, path, body) => {
-    const res = await fetch(`http://127.0.0.1:${at}${path}`, {
-      method,
-      headers: method === 'POST'
-        ? { authorization: `Bearer ${tk}`, 'content-type': 'application/json' }
-        : { authorization: `Bearer ${tk}` },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    return { status: res.status, body: await res.json().catch(() => ({})) };
-  };
-
+async function assertDataReadWrite(call, token, dir) {
   // ① 拿路径
   const p = await call(token, 'GET', '/v1/ext.data.path');
   assert.equal(p.status, 200, `拿路径失败：${p.status} ${p.body?.message ?? ''}`);
@@ -273,7 +292,9 @@ test('ext.data.* 全链路：拿路径 → 写 → 读 → 越界拒 → 缺 sco
   const r = await call(token, 'POST', '/v1/ext.data.read', { path: 'docs/a.md' });
   assert.equal(r.status, 200);
   assert.equal(r.body.text, '# 退款流程');
+}
 
+async function assertDataIsolation(call, token, store) {
   // ③ 越界拒（走真实 HTTP，不是直调 hook）
   for (const bad of ['../../x.json', '\\\\?\\C://Windows//win.ini', '//server/share/x.json']) {
     const rr = await call(token, 'POST', '/v1/ext.data.read', { path: bad });
@@ -294,4 +315,4 @@ test('ext.data.* 全链路：拿路径 → 写 → 读 → 越界拒 → 缺 sco
   // ⑤ 跨扩展隔离：只读令牌读别人目录里的东西
   const cross = await call(token2, 'POST', '/v1/ext.data.read', { path: '../kb/docs/a.md' });
   assert.equal(cross.status, 400, '不能读别的扩展那一格');
-});
+}

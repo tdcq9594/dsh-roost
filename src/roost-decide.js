@@ -950,6 +950,36 @@ export function createDecider({ cfg, now = () => Date.now(), random = Math.rando
     }
     return {
         check,
+        /** 无入站消息的受控群回合：只准走旁听分支，不伪造 @、场景、主人或续接豁免。
+         * 生成前后传回同一次随机数，复核期间不再抽签。真人批次始终先行。 */
+        checkInitiative(chatId, roll = random()) {
+            const root = cfg();
+            const policy = resolvePolicy(root, chatId);
+            const s = stOf(chatId);
+            const t = now();
+            const block = reason => ({ go: false, reason, roll });
+            if (isOff(root.enabled) || policy.responseMode !== 'chat')
+                return block('disabled');
+            if (s.pending.length)
+                return block('busy');
+            if (isMuted(chatId) || paceOf(chatId) === 'quiet')
+                return block('muted');
+            let mood = Number(moodChatty());
+            if (!Number.isFinite(mood) || mood <= 0)
+                mood = 1;
+            policy.interjectChance = Math.min(1, policy.interjectChance * Math.max(0.4, Math.min(1.5, mood)));
+            const decision = decideGroupReply({
+                policy, scene: { kind: 'interject', reason: '受控群回合' },
+                now: t, hour: new Date(t).getHours(), rand: () => roll,
+                interjectTimes: s.interjectTimes, botReplyTimes: s.botReplyTimes,
+            });
+            return { go: decision.reply, reason: decision.reason, roll };
+        },
+        /** 独立记群预算，绝不消费回合生成期间到达的用户 pending。 */
+        noteInitiative(chatId) {
+            const t = now();
+            recordReplyMode(stOf(chatId), 'interject', t, t - 3_600_000);
+        },
         /**
          * V2 `joinTopic(room)`：加入话题，3 分钟内 `joined = true`（普通群消息按 engaged 接话）。
          * 仅群聊生效：`kind` 显式传入且不是 `group` 时为空操作（默认按群聊调用）。

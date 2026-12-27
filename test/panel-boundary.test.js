@@ -10,11 +10,11 @@
  *
  * 跑法：node --test test/panel-boundary.test.js
  */
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 
-const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const src = readClientSource('client-src/client.ts');
 const squash = (s) => s.replace(/\s+/g, '');
 
 test('T10 守护：面板两条 RenderBoundary 结构都在', () => {

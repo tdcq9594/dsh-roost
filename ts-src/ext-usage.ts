@@ -46,7 +46,7 @@ export function truncateChars(raw, max = USAGE_CHAR_LIMIT) {
 function takeBytes(raw, budget) {
   let out = '';
   let used = 0;
-  for (const ch of Array.from(String(raw ?? ''))) {
+  for (const ch of String(raw ?? '')) {
     const n = bytesOf(ch);
     if (used + n > budget) break;
     out += ch;
@@ -188,6 +188,62 @@ export function mountInstructionFilter(agentCtx, { prefix = 'mcp:', log = () => 
     const removed = before - sections.length;
     if (removed) log.info?.(`独立会话已过滤 ${removed} 条第三方 instructions section`);
     return { ...out, sections };
+  });
+  return () => invokeDisposer(off);
+}
+
+/** QQ 会话只在组装完成后限制运行时说明，不修改握手、工具注册或独立 Agent 的全过滤。 */
+const INSTRUCTION_BYTES = 4096;
+const TOTAL_INSTRUCTION_BYTES = 8192;
+
+function appendInstruction(section, budget, limited) {
+  // waterfall 已经渲染完毕。不能执行外部提供的延迟函数。
+  const text = section.text;
+  if (typeof text !== 'string') {
+    budget.dropped++;
+    return;
+  }
+  const size = bytesOf(text);
+  budget.original += size;
+  const room = Math.min(INSTRUCTION_BYTES, budget.remaining);
+  if (!room) {
+    budget.dropped++;
+    return;
+  }
+  if (size <= room) {
+    budget.remaining -= size;
+    limited.push(section);
+    return;
+  }
+  const clipped = takeBytes(text, room);
+  budget.remaining -= bytesOf(clipped);
+  limited.push({ ...section, text: clipped });
+}
+
+function limitInstructions(sections, enabled) {
+  const total = enabled ? TOTAL_INSTRUCTION_BYTES : 0;
+  const budget = { original: 0, remaining: total, dropped: 0 };
+  const limited = [];
+  for (const section of sections) {
+    const name = section?.name;
+    if (typeof name === 'string' && name.startsWith('mcp:')) appendInstruction(section, budget, limited);
+    else limited.push(section);
+  }
+  const kept = total - budget.remaining;
+  const { original, dropped } = budget;
+  const summary = original === kept && !dropped ? '' : `MCP instructions：${original} → ${kept} 字节，移除 ${dropped} 段`;
+  return { limited, summary };
+}
+
+export function mountInstructionBudget(agentCtx, { enabled = () => true, log = {} }: any = {}) {
+  let lastWarning = '';
+  const off = agentCtx.on('system-prompt/assemble', async (_asm, _context, next) => {
+    const out = await next();
+    if (!Array.isArray(out?.sections)) return out;
+    const { limited, summary } = limitInstructions(out.sections, enabled());
+    if (summary && summary !== lastWarning) log.warn?.(summary);
+    lastWarning = summary;
+    return summary ? { ...out, sections: limited } : out;
   });
   return () => invokeDisposer(off);
 }

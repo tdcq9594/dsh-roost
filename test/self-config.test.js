@@ -7,6 +7,7 @@
  * 白名单必须写死：`qq.methods` 有 70+ 方法，按 group 字符串过滤等于把
  * 「框架改个分组名就多放行几个方法」的风险留给未来。
  */
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
@@ -15,7 +16,7 @@ import { SELF_CONFIG_METHODS } from '../src/host.js';
 
 const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 const HOST = read('../ts-src/host.ts');
-const CLIENT = read('../client-src/client.ts');
+const CLIENT = readClientSource('client-src/client.ts');
 const CAPS = read('../ts-src/roost-capabilities.ts');
 /** 框架仓是另一个仓库，单独 clone dsh-roost 跑 CI 时不在同级目录 */
 const FRAMEWORK_API = new URL('../../bot/src/api.js', import.meta.url);

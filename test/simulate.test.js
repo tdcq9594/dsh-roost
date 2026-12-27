@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import { fixedLocalTime } from './fixtures.js';
 import { simulate, buildFakeEvent, formatSimulation, SIM_LAYERS, LAYER_TITLES } from '../src/simulate.js';
 import { DEFAULT_POLICY } from '../src/roost-decide.js';
 
@@ -179,8 +180,8 @@ function runGroupSim(quietHours, now) {
   return { r, d: r.steps.find((s) => s.layer === 'decide') };
 }
 
-test('静默时段：本地凌晨 3:30 固定 now 下 [1,8) 拦截，[0,0] 回到本次旁听', () => {
-  const now = new Date(2026, 0, 1, 3, 30).getTime();
+test('静默时段：本地凌晨 3:30 固定 now 下 [1,8) 拦截，[0,0] 回到本次旁听', (t) => {
+  const now = fixedLocalTime(t, 3, 30)();
   const on = runGroupSim([1, 8], now);
   assert.equal(on.d.ok, false);
   assert.equal(on.d.reason, '静默时段');
@@ -194,11 +195,17 @@ test('静默时段：本地凌晨 3:30 固定 now 下 [1,8) 拦截，[0,0] 回�
   assert.doesNotMatch(off.r.summary, /静默时段/);
 });
 
-test('静默时段：跨零点 [23,2) 在本地 0:30 也命中', () => {
-  const now = new Date(2026, 0, 1, 0, 30).getTime();
+test('静默时段：跨零点 [23,2) 在本地 0:30 也命中', (t) => {
+  const now = fixedLocalTime(t, 0, 30)();
   const { d } = runGroupSim([23, 2], now);
   assert.equal(d.ok, false);
   assert.equal(d.reason, '静默时段');
+});
+
+test('跨夜静默边界按本地整点判定，结束时立即恢复概率判定', (t) => {
+  const atEnd = fixedLocalTime(t, 2, 0, 'America/New_York')();
+  assert.equal(runGroupSim([23, 2], atEnd - 1).d.reason, '静默时段');
+  assert.equal(runGroupSim([23, 2], atEnd).d.reason, '本次旁听');
 });
 
 test('summary 是给顶栏看的一句话，不回时要带原因', () => {

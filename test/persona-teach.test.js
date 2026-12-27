@@ -1,6 +1,7 @@
 /**
  * U40 批 A · 人格现场教学单测（纯函数 + 编排 + 工具/宿主/配置/客户端切片）。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
@@ -792,7 +793,7 @@ test('切片：产物/工具已接线；客户端批 B 只读小节出现且无�
   const hostJs = readFileSync(new URL('../src/host.js', import.meta.url), 'utf8');
   assert.match(hostJs, /personaSupplement: \(args, toolCtx\) => personaTeach\.execute\(args, toolCtx\)/);
   assert.match(hostJs, /formatSupplementBlocks/);
-  const clientSrc = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const clientSrc = readClientSource('client-src/client.ts');
   assert.equal(clientSrc.includes('persona_supplement'), false, '面板不暴露模型工具名');
   assert.match(clientSrc, /已教规则（补全）/);
   assert.ok(clientSrc.includes("get('/personas/supplement?id='"), '批 B：进入编辑拉补全');

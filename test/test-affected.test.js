@@ -287,13 +287,12 @@ test('TA-14 formatSummary / formatList 摘要可 grep，CLI --list 退出码与�
   assert.equal(bad.status, 2, '未知参数应以退出码 2 拒绝');
 });
 
-test('TA-15 package.json 脚本契约：test 未改、新增 3 个脚本、新脚本不进包', () => {
+test('TA-15 package.json 脚本契约：test 未改、并行与分片共用入口、新脚本不进包', () => {
   assert.equal(PKG.scripts.test, 'node --test "test/**/*.test.js"', 'test 脚本必须保持原样');
   assert.equal(PKG.scripts['test:affected'], 'node scripts/test-affected.mjs');
-  assert.equal(
-    PKG.scripts['test:parallel'],
-    'node --test --test-concurrency=4 --test-timeout=120000 "test/**/*.test.js"',
-  );
+  assert.equal(PKG.scripts['test:parallel'], 'node scripts/test-suite.mjs');
+  assert.equal(PKG.scripts['test:shard'], 'node scripts/test-suite.mjs --shard');
+  assert.ok(!PKG.files.includes('scripts/test-suite.mjs'));
   assert.equal(PKG.scripts['test:serial'], 'node --test --test-concurrency=1 "test/**/*.test.js"');
 
   assert.ok(Array.isArray(PKG.files));
@@ -728,4 +727,83 @@ test('TA-27 字面量命中与不可求值拼接并存仍全量回退；简单�
   const simple = analyzeTestRefs('test/sample.test.js', 'await import(`../${dir}/x.js`);', pathIndex, basenameIndex);
   assert.ok(simple.hits.has('ts-src/x.ts'));
   assert.equal(simple.unresolvable.length, 0, '简单标识符插值沿用 037 保守超集，不触发全量回退');
+});
+
+test('TA-28 缓存参数不改 URL 路径；未绑定和被重写的 URL 仍回退', () => {
+  const tests = ['test/a.test.js', 'test/b.test.js'];
+  const select = code => selectTests({ tests, changedFiles: ['src/x.js'], readText: file => file === tests[0] ? code : '' });
+  for (const code of [
+    "const u = new URL('../src/x.js', import.meta.url); u.searchParams.set('v', Date.now()); await import(u.href);",
+    "await import('../src/x.js?t=' + Date.now());",
+  ]) {
+    const r = select(code);
+    assert.equal(r.mode, 'affected', r.reason);
+    assert.deepEqual(r.selected, [tests[0]]);
+  }
+  for (const code of ['import(u.href)', "const u = new URL('../src/x.js', import.meta.url); u.pathname = pick(); import(u.href);"]) {
+    assert.equal(select(code).mode, 'full');
+  }
+});
+
+test('TA-29 删除源码旧路径仍命中，动态读盘保守包含使用者，静态拼接通用名精确命中', () => {
+  const texts = [
+    "fs.readFileSync('src/deep/' + 'index.js')",
+    "await fs.promises.readFile(resolve(root, folder, name))",
+    "await import('../src/deep/index.js')",
+    "fs.readFileSync('src/other/index.js')",
+  ];
+  const tests = texts.map((_, i) => 'test/r' + i + '.test.js');
+  const result = selectTests({ tests, changedFiles: ['ts-src/deep/index.ts'], readText: f => texts[tests.indexOf(f)] });
+  assert.equal(result.mode, 'affected');
+  assert.deepEqual(result.selected, tests.slice(0, 3));
+});
+
+test('TA-30 未知配置和清单回退全集；读测试失败不能返回残缺集合', () => {
+  for (const file of ['src/manifest.json', 'tsconfig.build.json', '.github/workflows/ci.yml', 'plugins/a/manifest.json', 'unknown.ini']) {
+    assert.deepEqual(selectTests({ tests: UNIVERSE, changedFiles: [file] }).selected, [...UNIVERSE].sort());
+  }
+  const orphan = selectTests({ tests: UNIVERSE, changedFiles: ['src/orphan.js'], readText, expandSources: files => files });
+  assert.equal(orphan.mode, 'full', '没有可追踪的引用不能只跑 smoke');
+  const r = selectTests({ tests: UNIVERSE, changedFiles: ['src/x.js'], readText: () => { throw Error('fixture missing'); } });
+  assert.equal(r.mode, 'full');
+  assert.match(r.reason, /fixture missing/);
+});
+
+test('TA-31 真实 git 删除、间接导入和失效清单：不漏转导出，不对空全集报绿', () => {
+  const dir = makeIsolatedRepo('ta-delete-');
+  try {
+    for (const sub of ['src', 'test']) fs.mkdirSync(path.join(dir, sub));
+    const put = (name, code) => fs.writeFileSync(path.join(dir, name), code);
+    put('src/removed.js', 'export const name = 1;');
+    put('src/consumer.js', "export * from './removed.js';");
+    put('src/cycle.js', "export * from './consumer.js';");
+    fs.appendFileSync(path.join(dir, 'src/consumer.js'), "export * from './cycle.js';");
+    put('test/consumer.test.js', "import '../src/consumer.js'");
+    put('test/cycle.test.js', "import '../src/cycle.js'");
+    put('test/unrelated.test.js', "import 'node:test'");
+    gitIn(dir, ['add', '.']);
+    gitIn(dir, ['commit', '-qm', 'base']);
+    fs.unlinkSync(path.join(dir, 'src/removed.js'));
+    const cli = runScriptCli(dir, ['--base', 'HEAD', '--list']);
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.match(cli.stdout, /mode=affected/);
+    assert.match(cli.stdout, /test\/consumer\.test\.js/);
+    assert.match(cli.stdout, /test\/cycle\.test\.js/);
+    assert.doesNotMatch(cli.stdout, /test\/unrelated\.test\.js/);
+    fs.unlinkSync(path.join(dir, 'test/consumer.test.js'));
+    fs.unlinkSync(path.join(dir, 'test/cycle.test.js'));
+    fs.unlinkSync(path.join(dir, 'test/unrelated.test.js'));
+    assert.equal(runScriptCli(dir, ['--full']).status, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('TA-32 读盘参数里嵌套的动态导入仍会触发全量回退', () => {
+  const tests = ['test/read.test.js', 'test/other.test.js'];
+  const code = 'fs.readFile((await import /* nested */ (unknown)).path)';
+  const r = selectTests({ tests, changedFiles: ['src/x.js'], readText: file => file === tests[0] ? code : '' });
+  assert.equal(r.mode, 'full');
+  assert.match(r.reason, /unresolvable dynamic path ref in test\/read/);
+  assert.deepEqual(r.selected, [...tests].sort());
 });

@@ -2,6 +2,7 @@
 // 覆盖：48/8/40 计数、memory-extra 6、两工具 TOKEN_ESTIMATES 实测与公式一致、
 //       isAlwaysTool / RESERVED_ALWAYS 兼容、默认关注册集合、开启后 memory_review 延迟加载、
 //       roost_task 常驻、目录摘要、文档/README/面板文案口径、无过期注释、estimateSavedTokens / loaderPolicyFor。
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -199,7 +200,7 @@ test('F8 README 与面板文案口径同步（8 个常驻 + load_tools；非只�
   assert.ok(line);
   assert.ok(!/只常驻 7 个核心工具/.test(line));
   assert.match(line, /常驻 8 个|roost_task/);
-  const clientTs = readRoot('client-src/client.ts');
+  const clientTs = readClientSource('client-src/client.ts');
   assert.ok(!clientTs.includes('只常驻 7 个核心工具与 load_tools'));
   assert.match(clientTs, /常驻 8 个工具|roost_task/);
   const clientJs = readRoot('client/client.js');

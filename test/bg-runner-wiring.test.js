@@ -2,6 +2,7 @@
 // 完成回执经 sendOut + U15 恰一次、启动恢复不重跑、热关开关回旧路、失败回执与权限。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -117,7 +118,7 @@ async function boot({
     model: { current: () => ({ provider: 'stub', model: 'stub-model' }) },
     ctx: {
       systemPrompt: { context: noopOff },
-      tools: { schemas: () => ['qq_send', 'chat_look'], restrict: noopOff },
+      ...toolScope(['qq_send', 'chat_look']),
     },
     async followup(payload) {
       modelCalls += 1;

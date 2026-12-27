@@ -2,6 +2,7 @@
  * 054 · C1b PR3 监督层：纯逻辑 T20–T25 + 接线源码断言 T30
  */
 
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -134,7 +135,7 @@ test('T25 isDisabled 为真时 canWarm 返 disabled（即使 crashStreak 为 0�
 
 test('T30 接线源码断言（切片）：四处判据 / 重试路由 / 面板 / 新文件无 undefined 三元', () => {
   const host = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
-  const client = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const client = readClientSource('client-src/client.ts');
   const sup = readFileSync(new URL('../ts-src/ext-script-supervise.ts', import.meta.url), 'utf8');
 
   assert.ok(host.includes('setWorkerCrashHandler('), 'host.ts 必须注册 setWorkerCrashHandler(');

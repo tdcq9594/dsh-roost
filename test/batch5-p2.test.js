@@ -10,9 +10,10 @@
  * 跑法：node --test test/batch5-p2.test.js
  */
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -21,7 +22,7 @@ import { buildToolDefs } from '../src/tools.js';
 import { cleanBotText, pickRevocationTargets } from '../src/journal-bridge.js';
 import { createJournal } from '../src/journal.js';
 
-const clientSrc = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const clientSrc = readClientSource('client-src/client.ts');
 
 /* ---------- 批次 4：手动巩固 toast ---------- */
 

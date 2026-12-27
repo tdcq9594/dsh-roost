@@ -1,6 +1,7 @@
 /**
  * 默认工作区叫「Roost·QQ」，但只在第一次创建 / 还带着自动名时生效。
  */
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -47,7 +48,7 @@ test('只改名字：DEFAULTS.name 仍为空、目录与文件根白名单没动
 });
 
 test('向导：默认值、改名回落、说明都是 Roost·QQ', () => {
-  const client = src('client-src/client.ts');
+  const client = readClientSource('client-src/client.ts');
   assert.ok(client.includes("const DEFAULT_WORKSPACE_TITLE = 'Roost·QQ'"), '前端要有同一份默认名');
   assert.ok(client.includes('r.configured?.name || DEFAULT_WORKSPACE_TITLE'), '向导预填默认名');
   assert.ok(client.includes('title: name.trim() || DEFAULT_WORKSPACE_TITLE'), '改名回落也要换');

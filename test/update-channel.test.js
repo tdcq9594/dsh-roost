@@ -1,4 +1,5 @@
 // 5.8 测试版通道：按 latest / beta 挑版本，beta 没发布时回落。
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -34,7 +35,7 @@ test('通道名是 beta 而不是 next：远端读 dist-tags.beta，别再留旧
 });
 
 test('配置与面板：默认稳定版，更新页能切通道', () => {
-  const client = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const client = readClientSource('client-src/client.ts');
   assert.ok(client.includes("h('option', { value: 'beta' }, '测试版 beta')"), '更新页要有通道选项');
   assert.equal(client.includes("'测试版 next'"), false, '旧文案要清掉');
   assert.ok(client.includes("localStorage.setItem('roost.update.channel'"), '切换要记住');

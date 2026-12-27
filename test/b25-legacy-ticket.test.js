@@ -5,6 +5,7 @@
  *          needsSnapshot 为真时 legacy:true 不能绕过 216 证据快照/窗口签名/房间校验。
  * 跑法：node --test test/b25-legacy-ticket.test.js
  */
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -120,7 +121,7 @@ test('批25 1B：b19 豁免表已收敛（EXEMPT 不含四项，仍含其余豁�
 });
 
 test('批25 1B：面板清数据文案提到纯缓存/诊断，且保留原有类别关键字', () => {
-  const client = readSrc('client-src/client.ts');
+  const client = readClientSource('client-src/client.ts');
   const line = client.split('\n').find((l) => l.includes('记忆 / 日志 / 图库'));
   assert.ok(line, '找不到清数据文案行');
   assert.match(line, /群印象/);
@@ -286,7 +287,7 @@ test('批25 2C 源码契约：autotelic 严格 legacy !== true 门槛 + host 路
   assert.match(hBlock, /Array\.isArray\(ticket\.steps\)/);
   assert.match(hBlock, /r\.ok \? 200 : 409/, '路由状态码逻辑不变（rejected 由 409 透传）');
 
-  const client = readSrc('client-src/client.ts');
+  const client = readClientSource('client-src/client.ts');
   const uAt = client.indexOf('执行行动单（贴 JSON');
   assert.ok(uAt > 0, '找不到执行行动单文案');
   const uBlock = client.slice(uAt, uAt + 500);

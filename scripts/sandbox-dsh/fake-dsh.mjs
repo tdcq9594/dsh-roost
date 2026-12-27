@@ -8,6 +8,7 @@
  *   · `ctx.agents`：内存 agent 注册表；fake agent 的 `followup()` 按脚本回
  *     纯文本（`assistant/message` + `turn/end` 经 `ctx.on('session/event')` 派发）；
  *   · `ctx.sessions`：内存 map（get/list/create/flush/remove/set）；
+ *   · `agent.ctx.tools`：按会话注册、收权、校验和撤销，只记录声明，不执行工具；
  *   · `ctx.systemPrompt.context`：收集注册项并返回释放函数；
  *   · `ctx.webServer.register`：内存路由表（不绑 DSH 真端口）；
  *   · `ctx.effect` / `ctx.on`：收集全部 cleanup，`cleanup()` **逆序**执行；
@@ -28,6 +29,83 @@ function once(fn) {
     done = true;
     result = fn(...args);
     return result;
+  };
+}
+
+// 每个 agent 独立持有一层。restrict 只裁剪继承项，本层由 include 来源决定
+// 是否可见。变更通知必须同步且允许抛错，不能经会吞异常的 session/event 分发。
+export function toolScope(names, { onRegister, onRestrict, current = () => undefined } = {}) {
+  const inherited = new Map(names.map(name => [name, { name }]));
+  const masks = new Set();
+  const sources = new Set();
+  const changes = new Set();
+  const guards = new Set();
+  const admitted = name => ![...masks].some(mask => mask.has(name));
+
+  function notify() {
+    for (const fn of [...changes]) fn();
+  }
+  function publish(set, item, record) {
+    set.add(item);
+    try {
+      notify();
+      record();
+    } catch (error) {
+      set.delete(item);
+      throw error;
+    }
+    return once(() => { if (set.delete(item)) notify(); });
+  }
+  function include(source) {
+    const entries = source.getAll();
+    for (const tool of entries) {
+      if ([...sources].some(other => other.get(tool.name))) throw new Error('工具名重复：' + tool.name);
+    }
+    return publish(sources, source, () => {
+      for (const tool of entries) onRegister?.(tool);
+    });
+  }
+  function getAll(scope = current()) {
+    const visible = new Map([...inherited].filter(([name]) => admitted(name)));
+    for (const source of sources) {
+      for (const tool of source.getAll(scope)) visible.set(tool.name, tool);
+    }
+    return [...visible.values()];
+  }
+  const tools = {
+    include, getAll,
+    guard(fn) { guards.add(fn); return () => guards.delete(fn); },
+    // 模拟器只检查守卫，不调用真实工具体。
+    checkGuards(exec) {
+      for (const guard of guards) {
+        const denial = guard(exec);
+        if (denial !== undefined) return typeof denial === 'string' ? { reason: denial } : denial;
+      }
+    },
+    register(tool) {
+      return include({ get: n => n === tool.name ? tool : undefined, getAll: () => [tool] });
+    },
+    get(name, scope = current()) {
+      for (const source of sources) {
+        const hit = source.get(name, scope);
+        if (hit) return hit;
+      }
+      if (admitted(name)) return inherited.get(name);
+    },
+    restrict(filter) {
+      return publish(masks, new Set(filter.deny), () => onRestrict?.(filter));
+    },
+  };
+  return {
+    tools,
+    on(event, fn) {
+      if (event !== 'tools/change') throw new Error('未知事件 ' + event);
+      changes.add(fn);
+      return () => changes.delete(fn);
+    },
+    disposeTools() {
+      for (const set of [changes, guards, masks, sources, inherited]) set.clear();
+    },
   };
 }
 
@@ -129,6 +207,14 @@ export function createFakeDsh({ dataDir = '', root = '', reply = '这是假模�
   function makeAgent(sessionId, { source = 'controller' } = {}) {
     const id = String(sessionId || `sandbox-session-${++sidSeq}`);
     let turnNo = 0;
+    const scope = toolScope(pool, {
+      current: () => agent,
+      onRestrict: filter => restricts.push({ sessionId: id, ...filter }),
+      onRegister: tool => registeredTools.push({ sessionId: id, name: tool.name }),
+    });
+    // 保留模拟器的旧查询入口，始终从同一份已裁剪声明读取。
+    const list = () => scope.tools.getAll(agent).map(tool => tool.name);
+    pushCleanup(`tools:${id}`, scope.disposeTools);
     const agent = {
       id: `mock-agent-${id}`,
       session: { id },
@@ -147,23 +233,12 @@ export function createFakeDsh({ dataDir = '', root = '', reply = '这是假模�
             return offNoop;
           },
         },
-        tools: {
-          schemas: () => [...pool],
-          list: () => [...pool],
-          get: () => undefined,
-          restrict: (arg) => {
-            restricts.push({ sessionId: id, ...arg });
-            return offNoop;
-          },
-          register: (def) => {
-            registeredTools.push({ sessionId: id, name: def?.name ?? def });
-            return offNoop;
-          },
-        },
+        tools: { ...scope.tools, list, schemas: list },
+        on: scope.on,
       },
       async followup(payload) {
         const textIn = textOfPayload(payload);
-        followups.push({ sessionId: id, payload, text: textIn, at: Date.now() });
+        followups.push({ sessionId: id, payload, text: textIn, tools: list(), at: Date.now() });
         if (agentMode === 'throw') {
           const err = new Error('sandbox mock agent followup 抛错（预期异常路径）');
           err.code = 'SANDBOX_AGENT_THROW';

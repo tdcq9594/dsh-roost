@@ -36,6 +36,7 @@ import { randomUUID, createHash } from 'node:crypto';
 
 import { writeJsonAtomic } from './atomic.js';
 import { normalizeObserveChatId } from './autotelic-observe.js';
+import { tryRevisit } from './autotelic-revisit.js';
 import { parseConstraintRules, check as constraintCheck } from './autotelic-constraint.js';
 
 import {
@@ -535,6 +536,329 @@ export function constraintLines(rules = '') {
     .slice(0, 50);
 }
 
+function recordStepSuccess({ state, c, now, saveState, file, noteDecision, manual, sid }, text) {
+  const out = String(text ?? '').slice(0, c.maxOutputChars).trim();
+  state.failures = 0;
+  state.lastNote = out.slice(0, 400);
+  state.lastTickAt = now();
+  saveState();
+  appendLedger(file(), {
+    kind: 'step',
+    payload: {
+      project: state.project.text,
+      chars: out.length,
+      allowAct: c.allowAct,
+      by: manual ? 'manual' : 'tick',
+    },
+    note: out,
+    at: now(),
+    sessionId: sid,
+    tag: '推进',
+    verdict: 'pass',
+    source: manual ? 'panel' : 'tick',
+  });
+  void noteDecision('review', {
+    project: state.project.text, chars: out.length, verdict: 'pass',
+    round: Number(state.project.steps) || 0,
+  });
+  return { ok: true, text: out, project: state.project };
+}
+
+function recordStepFailure({ state, c, now, saveState, file, manual, sid }, e) {
+  state.failures += 1;
+  const limit = c.failLimit;
+  const stuck = state.failures >= limit;
+  if (stuck) state.stuckUntil = now() + c.stuckHours * HOUR_MS;
+  saveState();
+  appendLedger(file(), {
+    kind: stuck ? 'stuck' : 'step',
+    payload: { project: state.project.text, failed: true, failures: state.failures, by: manual ? 'manual' : 'tick' },
+    note: String(e?.message || e).slice(0, 500),
+    at: now(),
+    sessionId: sid,
+    tag: '推进',
+    verdict: stuck ? 'park' : 'reject',
+    source: manual ? 'panel' : 'tick',
+  });
+  return {
+    ok: false,
+    reason: stuck
+      ? `连续失败 ${state.failures} 次，卡住 ${c.stuckHours} 小时：${e?.message || e}`
+      : `这一轮失败了（第 ${state.failures} 次）：${e?.message || e}`,
+  };
+}
+
+function onWaitingList(path, signature) {
+  return readWaitingObservations(path).some(r => r.signature === signature);
+}
+
+function selectDecisionWindow(rows, { waitingPath, state, manual }) {
+  const windows = buildObservationWindows(rows, { maxRows: WINDOW_MAX_ROWS });
+  if (!windows.length) {
+    return {
+      ok: false, outcome: 'skipped-no-observation',
+      why: '没有可用的观察窗口（同一房间或本地来源需 ≥2 条且至少 2 个不同时间戳）',
+      windows: 0,
+    };
+  }
+  const waitingSet = new Set(readWaitingObservations(waitingPath()).map((x) => x.signature));
+  const notBlocked = windows.filter((w) => !waitingSet.has(w.signature));
+  if (!notBlocked.length) {
+    return {
+      ok: false, outcome: 'skipped-blocked', blocked: true,
+      why: '可用窗口签名都在等待名单中（窗口未出现新观察，不重复尝试）',
+      windows: windows.length,
+    };
+  }
+  state.cursor = normalizeCursor(state.cursor);
+  const seenSet = new Set(state.cursor.seen);
+  const pool = manual ? notBlocked : notBlocked.filter((w) => !seenSet.has(w.signature));
+  if (!pool.length) {
+    return {
+      ok: false, outcome: 'skipped-seen',
+      why: '所有可用观察窗口都已规划过（定时决策不重复；窗口出现新观察后再试）',
+      windows: windows.length,
+    };
+  }
+  return { ok: true, window: pool[0] };
+}
+
+/** 行动单逐张落账，单张写失败不影响其余行动单。 */
+function recordPlannedTickets(tickets, { round, file, now, log }) {
+  for (const t of tickets) {
+    try {
+      appendLedger(file(), {
+        kind: 'ticket',
+        payload: {
+          id: t.id, intent: t.intent, tag: t.tag, round, status: 'pending',
+          chatId: t.chatId, windowKind: t.windowKind, windowSignature: t.windowSignature,
+        },
+        note: String(t.intent || '').slice(0, 200),
+        at: now(),
+      });
+    } catch (e) { log(`行动单落账失败（不影响本轮）：${e?.message || e}`); }
+  }
+}
+
+function validSnapshotShape(rawSnap) {
+  if (!rawSnap || typeof rawSnap !== 'object' || Array.isArray(rawSnap)) return false;
+  if (typeof rawSnap.signature !== 'string' || !rawSnap.signature.trim()) return false;
+  return Array.isArray(rawSnap.items);
+}
+
+function freezeTicketSnapshot(rawSnap, kind, chatId) {
+  const items = rawSnap.items
+    .filter((i) => i && typeof i === 'object' && String(i.id ?? '').trim())
+    .map((i) => Object.freeze({
+      id: String(i.id),
+      at: Number(i.at) || 0,
+      source: String(i.source ?? ''),
+      text: String(i.text ?? '').slice(0, 120),
+    }));
+  return Object.freeze({
+    signature: rawSnap.signature,
+    kind, chatId,
+    items: Object.freeze(items),
+  });
+}
+
+function rejectTicket(why) {
+  return { ok: false as const, status: 'rejected', why };
+}
+
+function validateTicketSnapshot(ticket, rawSnap, rawEvidence) {
+  if (!validSnapshotShape(rawSnap)) {
+    return rejectTicket('行动单缺少不可变证据快照，拒绝执行（216）');
+  }
+  const kind = rawSnap.kind === 'room' ? 'room' : 'local';
+  const chatId = kind === 'room' ? normalizeObserveChatId(rawSnap.chatId) : '';
+  if (kind === 'room' && !chatId) {
+    return rejectTicket('房间窗口证据快照缺少 chatId，拒绝执行（216）');
+  }
+  if (ticket?.windowSignature && String(ticket.windowSignature) !== rawSnap.signature) {
+    return rejectTicket('行动单窗口签名与证据快照不一致，拒绝执行（216）');
+  }
+  if (ticket?.chatId && normalizeObserveChatId(ticket.chatId) !== chatId) {
+    return rejectTicket('行动单房间与证据快照房间不一致，拒绝执行（216）');
+  }
+  const safeSnap = freezeTicketSnapshot(rawSnap, kind, chatId);
+  const ids = new Set(safeSnap.items.map((i) => i.id));
+  if (rawEvidence && !rawEvidence.every((id) => ids.has(id))) {
+    return rejectTicket('证据 id 不在当前证据快照内（伪造/窗口外证据），拒绝执行（216）');
+  }
+  return { ok: true as const, safeSnap };
+}
+
+function verifyTicketWindow(safeSnap, { observe, observeRows, roomAllowedNow }) {
+  if (!observe || typeof observe.list !== 'function') {
+    return { ok: false, why: '观察层未接线，无法复核证据窗口（保守 blocked）' };
+  }
+  const rows = observeRows(500);
+  const windows = buildObservationWindows(rows, { maxRows: WINDOW_MAX_ROWS });
+  const cur = windows.find(w => w.kind === safeSnap.kind && w.chatId === safeSnap.chatId);
+  if (!cur) {
+    return { ok: false, why: '证据窗口已不存在（观察不足或被过滤），blocked 不执行' };
+  }
+  if (cur.signature !== safeSnap.signature) {
+    return { ok: false, why: '证据窗口签名已变化（出现新观察或窗口内容变动），blocked 不执行旧证据' };
+  }
+  if (safeSnap.kind !== 'room') return { ok: true };
+  const allow = roomAllowedNow(safeSnap.chatId);
+  if (!allow.allowed) {
+    return { ok: false, why: `房间 ${safeSnap.chatId} 不再允许（${allow.reason || '已关闭'}），blocked 不执行` };
+  }
+  return { ok: true };
+}
+
+function ticketBudgetDenial(c, recent) {
+  /**
+   * 动作数/小时（budgetActionsPerHour）：执行器之外的一道 mechanistic 闸，
+   * 数账本近 1 小时的 ticket/step 行——面板手动触发也走这里，堵住绕过。
+   * 只数已落账的动作，pending 的确认队列不算（还没真动手）。
+   */
+  const cap = Number(c.budgetActionsPerHour) || 12;
+  const since = Date.now() - 3_600_000;
+  const used = recent(500).rows.filter((r) =>
+    ['ticket', 'step'].includes(String(r?.kind)) && Number(r?.at || 0) > since).length;
+  if (used >= cap) {
+    return rejectTicket(`动作预算到顶（${used}/${cap}/小时），这一小时不再动手`);
+  }
+  return null;
+}
+
+function prepareTicket(ticket, cfg, recent) {
+  /**
+   * 216 证据快照硬校验：带快照/房间/证据的行动单一律只认不可变快照；
+   * 伪造窗口外 id、窗口签名不一致、缺快照 → 直接拒绝（不执行任何一步）。
+   *
+   * 批24 · 239（231 B-08 边界固化）+ 批25 · 2C（收口）：以下五类触发字段
+   * （evidenceSnapshot / chatId / windowSignature / windowKind / 非空 evidence）
+   * 全缺/全空的「旧式 steps-only 工单」走 legacy 兼容路径：不校验证据快照、
+   * 不注入 `verify`，**不受 216 房间/窗口签名/等待名单守卫保护**；仅受总开关
+   * `masterOff()`、面板路由权限与执行器三级分级/硬禁区/确认队列保护。
+   * 批25 起无快照旧式单**必须显式 `legacy: true`（严格布尔）**才放行，否则按缺快照
+   * 同形状拒绝（`ok:false, status:'rejected'`）；`legacy:true` 仅代表这条无 216 守卫的
+   * 兼容路径，needsSnapshot 为真时仍按 216 守卫校验（证据快照/窗口签名/房间），不能绕过。
+   */
+  const rawSnap = ticket?.evidenceSnapshot;
+  const rawEvidence = Array.isArray(ticket?.evidence) ? ticket.evidence.map((x) => String(x)) : null;
+  const scoped = Boolean(ticket?.chatId || ticket?.windowSignature || ticket?.windowKind);
+  const needsSnapshot = Boolean(rawSnap) || scoped || Boolean(rawEvidence?.length);
+  let safeSnap = null;
+  if (needsSnapshot) {
+    const checked = validateTicketSnapshot(ticket, rawSnap, rawEvidence);
+    if (checked.ok === false) return checked;
+    safeSnap = checked.safeSnap;
+  } else if (ticket?.legacy !== true) {
+    /**
+     * 批25 · 2C（主人拍板）：无快照旧式 steps-only 工单不再默认放行——必须显式
+     * `legacy: true`（严格布尔 true）才走 legacy 兼容路径；否则与缺快照同形状拒绝。
+     * `legacy: true` 只对「五类触发字段全缺」生效；needsSnapshot 为真时上面的 216
+     * 守卫照常执行，不能绕过证据快照/窗口签名/房间校验。
+     */
+    return rejectTicket('旧式无快照行动单需显式 legacy:true 才允许执行（216 证据快照校验）');
+  }
+  const c = cfg();
+  const denial = ticketBudgetDenial(c, recent);
+  if (denial) return denial;
+  /** 约束全文带进行动单，执行器把它放进每步上下文头部（§3.7 注入位置二） */
+  const withRules: any = {
+    ...ticket,
+    constraintRulesText: constraintLines(c.constraintRules).map((x) => `- ${x}`).join('\n'),
+  };
+  if (needsSnapshot) {
+    withRules.evidenceSnapshot = safeSnap;
+    if (rawEvidence) withRules.evidence = [...new Set(rawEvidence)];
+  }
+  return { ok: true as const, withRules, safeSnap };
+}
+
+function recordBlockedTicket(safeSnap, r, alreadyWaitingSeen, { waitingPath, now, log }) {
+  const rec = recordWaitingObservation(waitingPath(), {
+    signature: safeSnap.signature,
+    chatId: safeSnap.chatId,
+    why: r?.why || 'blocked',
+    at: now(),
+  });
+  const already = rec.added === false || alreadyWaitingSeen;
+  log(`自驱 blocked：${r?.why || ''}（等待名单${rec.added ? '已记录' : '已有该签名'}）`);
+  return {
+    ok: false, ...r, blocked: true,
+    waitingAdded: rec.added === true && !alreadyWaitingSeen,
+    alreadyWaiting: already,
+    signature: safeSnap.signature,
+  };
+}
+
+function ticketGuard(safeSnap, ctx) {
+  /**
+   * 216 执行前/异步步骤返回后复核：重读观察窗口（同 scope 窗口签名）、房间允许、等待名单。
+   * 任一不符 → 守卫返回 ok:false，执行器按 blocked 收场且不再往下跑；执行器只拿快照证据。
+   */
+  let alreadyWaitingSeen = false;
+  const verify = async () => {
+    if (onWaitingList(ctx.waitingPath(), safeSnap.signature)) {
+      alreadyWaitingSeen = true;
+      return { ok: false, alreadyWaiting: true, why: '该证据签名已在等待名单中（窗口未出现新观察），blocked 不重复执行' };
+    }
+    return verifyTicketWindow(safeSnap, ctx);
+  };
+  return {
+    verify,
+    blocked: result => recordBlockedTicket(safeSnap, result, alreadyWaitingSeen, ctx),
+  };
+}
+
+function decisionRequest(window, scope, c, round) {
+  const observations = window.rows.map((r) => ({
+    id: String(r.id), at: Number(r.at) || 0, source: String(r.source || 'observe'),
+    text: String(r.text || '').slice(0, 200), tag: String(r.tag || ''),
+  }));
+  return {
+    round,
+    persona: { summary: '', instinctExtra: '' },
+    constraintRulesText: constraintLines(c.constraintRules).map((x) => `- ${x}`).join('\n'),
+    observations,
+    /** 一轮最多立项数透传给 parseIntents（它原来硬截 4，配 5 不生效） */
+    maxCandidates: c.maxCandidates ?? 3,
+    ticketBudget: { maxSteps: c.maxSteps ?? 4, timeoutMs: 120_000 },
+    /** 216 窗口范围：房间窗口下 planner 用房间前缀（不拼全局人格/技能）并在 prompt 标注房间 */
+    scope,
+  };
+}
+
+/** 心跳间隔为零是手动模式，不立项、不推进也不尝试回访。 */
+function heartbeatGate(ctx) {
+  const { enabled, heartbeatMin } = ctx.cfg();
+  if (!enabled || heartbeatMin <= 0) return { ok: false, reason: '没开自动心跳' };
+  const t = ctx.now();
+  const { lastTickAt } = ctx.state;
+  if (lastTickAt && t - lastTickAt < heartbeatMin * 60_000) {
+    return { ok: false, reason: '还没到下一次心跳' };
+  }
+  return ctx.gate(t);
+}
+
+/** 没有回访候选才继续普通推进。读取或校验失败时本轮停在这里。 */
+async function runHeartbeat(ctx) {
+  const gate = heartbeatGate(ctx);
+  if (!gate.ok) return { ok: false, reason: gate.reason };
+  if (!ctx.state.project) return ctx.think({ manual: false });
+  if (!ctx.revisit) return ctx.step({ manual: false });
+  try {
+    const result = await tryRevisit({
+      ...ctx, file: ctx.file(), windows: buildObservationWindows,
+      quiet: () => inQuietHours(ctx.cfg(), new Date(ctx.now()).getHours()),
+      waiting: sig => onWaitingList(ctx.waitingPath(), sig),
+    });
+    if (result) return result;
+  } catch {
+    ctx.log('回访读取或校验失败，取消本轮');
+    return { ok: false, outcome: 'revisit_error' };
+  }
+  return ctx.step({ manual: false });
+}
+
 /**
  * 引擎主体。
  *
@@ -590,6 +914,7 @@ export function createAutotelic({
   isChatAllowed = null,
   /** 216 等待名单路径（默认 dataDir/waiting-observations.json；测试可注入） */
   waitingFile = '',
+  revisit = null,
 }: any = {}) {
   /** 决策阶段落账：写失败不阻断业务（审计是旁路，与主账本 appendLedger 的语义一致） */
   const noteDecision = async (phase, payload) => {
@@ -793,73 +1118,17 @@ export function createAutotelic({
 
     try {
       const text = await run(prompt, { sessionId: sid, allowAct: c.allowAct });
-      const out = String(text ?? '').slice(0, c.maxOutputChars).trim();
-      state.failures = 0;
-      state.lastNote = out.slice(0, 400);
-      state.lastTickAt = now();
-      saveState();
-      appendLedger(file(), {
-        kind: 'step',
-        payload: {
-          project: state.project.text,
-          chars: out.length,
-          allowAct: c.allowAct,
-          by: manual ? 'manual' : 'tick',
-        },
-        note: out,
-        at: now(),
-        sessionId: sid,
-        tag: '推进',
-        verdict: 'pass',
-        source: manual ? 'panel' : 'tick',
-      });
-      void noteDecision('review', {
-        project: state.project.text, chars: out.length, verdict: 'pass',
-        round: Number(state.project.steps) || 0,
-      });
-      return { ok: true, text: out, project: state.project };
+      return recordStepSuccess({ state, c, now, saveState, file, noteDecision, manual, sid }, text);
     } catch (e) {
-      state.failures += 1;
-      const limit = c.failLimit;
-      const stuck = state.failures >= limit;
-      if (stuck) state.stuckUntil = now() + c.stuckHours * HOUR_MS;
-      saveState();
-      appendLedger(file(), {
-        kind: stuck ? 'stuck' : 'step',
-        payload: { project: state.project.text, failed: true, failures: state.failures, by: manual ? 'manual' : 'tick' },
-        note: String(e?.message || e).slice(0, 500),
-        at: now(),
-        sessionId: sid,
-        tag: '推进',
-        verdict: stuck ? 'park' : 'reject',
-        source: manual ? 'panel' : 'tick',
-      });
-      return {
-        ok: false,
-        reason: stuck
-          ? `连续失败 ${state.failures} 次，卡住 ${c.stuckHours} 小时：${e?.message || e}`
-          : `这一轮失败了（第 ${state.failures} 次）：${e?.message || e}`,
-      };
+      return recordStepFailure({ state, c, now, saveState, file, manual, sid }, e);
     }
   }
 
-  /**
-   * 心跳：自动判断该不该跑。
-   *
-   * `heartbeatMin = 0` 时**什么都不做**——手动模式，只能从面板点。
-   * 这是默认值，所以「装了插件她就自己在后台跑」这件事不会发生。
-   */
-  async function tick() {
-    const c = cfg();
-    if (!c.enabled || c.heartbeatMin <= 0) return { ok: false, reason: '没开自动心跳' };
-    const t = now();
-    if (state.lastTickAt && t - state.lastTickAt < c.heartbeatMin * 60_000) {
-      return { ok: false, reason: '还没到下一次心跳' };
-    }
-    const g = gate(t);
-    if (!g.ok) return { ok: false, reason: g.reason };
-    return state.project ? step({ manual: false }) : think({ manual: false });
-  }
+  // reload 会替换 state，每次心跳取当前引用。
+  const tick = () => runHeartbeat({
+    cfg, now, state, gate, think, step, log, revisit, file, saveState, noteDecision, feedback, hideText,
+    waitingPath, roomAllowed: id => !!isChatAllowed && roomAllowedNow(id).allowed,
+  });
 
   /** 每日复盘：把今天的账本收成一段人话（不调模型，纯统计）。「今天」按本地日期 */
   function review() {
@@ -976,50 +1245,13 @@ export function createAutotelic({
     }
     const c = cfg();
     const rows = observeRows(maxObservations);
-    const windows = buildObservationWindows(rows, { maxRows: WINDOW_MAX_ROWS });
-    if (!windows.length) {
-      return {
-        ok: false, outcome: 'skipped-no-observation',
-        why: '没有可用的观察窗口（同一房间或本地来源需 ≥2 条且至少 2 个不同时间戳）',
-        windows: 0,
-      };
-    }
-    const waitingSet = new Set(readWaitingObservations(waitingPath()).map((x) => x.signature));
-    const notBlocked = windows.filter((w) => !waitingSet.has(w.signature));
-    if (!notBlocked.length) {
-      return {
-        ok: false, outcome: 'skipped-blocked', blocked: true,
-        why: '可用窗口签名都在等待名单中（窗口未出现新观察，不重复尝试）',
-        windows: windows.length,
-      };
-    }
-    state.cursor = normalizeCursor(state.cursor);
-    const seenSet = new Set(state.cursor.seen);
-    const pool = manual ? notBlocked : notBlocked.filter((w) => !seenSet.has(w.signature));
-    if (!pool.length) {
-      return {
-        ok: false, outcome: 'skipped-seen',
-        why: '所有可用观察窗口都已规划过（定时决策不重复；窗口出现新观察后再试）',
-        windows: windows.length,
-      };
-    }
-    const window = pool[0];
+    const selected = selectDecisionWindow(rows, { waitingPath, state, manual });
+    if (!selected.ok) return selected;
+    const { window } = selected;
     const scope = { kind: window.kind, chatId: window.kind === 'room' ? window.chatId : '' };
-    const observations = window.rows.map((r) => ({
-      id: String(r.id), at: Number(r.at) || 0, source: String(r.source || 'observe'),
-      text: String(r.text || '').slice(0, 200), tag: String(r.tag || ''),
-    }));
-    const r = await planner.decideRound({
-      round,
-      persona: { summary: '', instinctExtra: '' },
-      constraintRulesText: constraintLines(c.constraintRules).map((x) => `- ${x}`).join('\n'),
-      observations,
-      /** 一轮最多立项数透传给 parseIntents（它原来硬截 4，配 5 不生效） */
-      maxCandidates: c.maxCandidates ?? 3,
-      ticketBudget: { maxSteps: c.maxSteps ?? 4, timeoutMs: 120_000 },
-      /** 216 窗口范围：房间窗口下 planner 用房间前缀（不拼全局人格/技能）并在 prompt 标注房间 */
-      scope,
-    });
+    const request = decisionRequest(window, scope, c, round);
+    const { observations } = request;
+    const r = await planner.decideRound(request);
     /**
      * 216 证据不可变快照：绑定到每张行动单；执行器/复核轮只认快照里的证据 id，
      * 执行前重读窗口签名/房间允许/等待名单，不满足按 blocked 处理。
@@ -1033,34 +1265,13 @@ export function createAutotelic({
       evidenceSnapshot: snapshot,
     }));
     if (r.outcome !== 'error') rememberSeen(snapshot.signature);
-    /**
-     * 立项落账（多任务缺口的最小闭环）：planner 产出的每张 ticket 都进哈希链账本，
-     * 面板能逐条查/逐张执行；以前 tickets 只用于展示，重启即丢。
-     * 写失败不阻断业务——账本与决策链都是旁路审计，同 appendLedger 既有语义。
-     */
-    for (const t of tickets) {
-      try {
-        appendLedger(file(), {
-          kind: 'ticket',
-          payload: {
-            id: t.id, intent: t.intent, tag: t.tag, round, status: 'pending',
-            chatId: scope.chatId, windowKind: scope.kind, windowSignature: snapshot.signature,
-          },
-          note: String(t.intent || '').slice(0, 200),
-          at: now(),
-        });
-      } catch (e) { log(`行动单落账失败（不影响本轮）：${e?.message || e}`); }
-    }
+    recordPlannedTickets(tickets, { round, file, now, log });
     return {
       ok: r.outcome !== 'error', ...r, tickets, persisted: tickets.length,
       window: { kind: window.kind, chatId: scope.chatId, signature: snapshot.signature, count: observations.length },
     };
   }
 
-  /**
-   * 执行一张行动单（阶段 4）：走注入的 createExecV5，三级分级/硬禁区/确认队列在
-   * 执行器里机械判定。没注入就明确说不可用——不静默假装执行了。
-   */
   /**
    * 主人纠偏（阶段 4）：「别做 X」→ 抑制表，「多干这种」→ 偏好表。
    * 走 feedback.ingestCorrection，tag 从文本里带出（可显式传）。
@@ -1089,146 +1300,20 @@ export function createAutotelic({
     };
   }
 
+  /** 执行一张行动单。分级、硬禁区和确认队列由注入的 createExecV5 判定。 */
   async function execute(ticket) {
     if (!executor || typeof executor.run !== 'function') {
       return { ok: false, status: 'aborted', why: '执行器未接线（executor 未注入）' };
     }
-    /**
-     * 216 证据快照硬校验：带快照/房间/证据的行动单一律只认不可变快照；
-     * 伪造窗口外 id、窗口签名不一致、缺快照 → 直接拒绝（不执行任何一步）。
-     *
-     * 批24 · 239（231 B-08 边界固化）+ 批25 · 2C（收口）：以下五类触发字段
-     * （evidenceSnapshot / chatId / windowSignature / windowKind / 非空 evidence）
-     * 全缺/全空的「旧式 steps-only 工单」走 legacy 兼容路径：不校验证据快照、
-     * 不注入 `verify`，**不受 216 房间/窗口签名/等待名单守卫保护**；仅受总开关
-     * `masterOff()`、面板路由权限与执行器三级分级/硬禁区/确认队列保护。
-     * 批25 起无快照旧式单**必须显式 `legacy: true`（严格布尔）**才放行，否则按缺快照
-     * 同形状拒绝（`ok:false, status:'rejected'`）；`legacy:true` 仅代表这条无 216 守卫的
-     * 兼容路径，needsSnapshot 为真时仍按 216 守卫校验（证据快照/窗口签名/房间），不能绕过。
-     */
-    const rawSnap = ticket?.evidenceSnapshot;
-    const rawEvidence = Array.isArray(ticket?.evidence) ? ticket.evidence.map((x) => String(x)) : null;
-    const needsSnapshot = Boolean(rawSnap) || Boolean(ticket?.chatId) || Boolean(ticket?.windowSignature)
-      || Boolean(ticket?.windowKind) || (rawEvidence !== null && rawEvidence.length > 0);
-    let safeSnap = null;
-    if (needsSnapshot) {
-      if (!rawSnap || typeof rawSnap !== 'object' || Array.isArray(rawSnap)
-        || typeof rawSnap.signature !== 'string' || !rawSnap.signature.trim()
-        || !Array.isArray(rawSnap.items)) {
-        return { ok: false, status: 'rejected', why: '行动单缺少不可变证据快照，拒绝执行（216）' };
-      }
-      const kind = rawSnap.kind === 'room' ? 'room' : 'local';
-      const chatId = kind === 'room' ? normalizeObserveChatId(rawSnap.chatId) : '';
-      if (kind === 'room' && !chatId) {
-        return { ok: false, status: 'rejected', why: '房间窗口证据快照缺少 chatId，拒绝执行（216）' };
-      }
-      if (ticket?.windowSignature && String(ticket.windowSignature) !== rawSnap.signature) {
-        return { ok: false, status: 'rejected', why: '行动单窗口签名与证据快照不一致，拒绝执行（216）' };
-      }
-      if (ticket?.chatId && normalizeObserveChatId(ticket.chatId) !== chatId) {
-        return { ok: false, status: 'rejected', why: '行动单房间与证据快照房间不一致，拒绝执行（216）' };
-      }
-      const items = rawSnap.items
-        .filter((i) => i && typeof i === 'object' && String(i.id ?? '').trim())
-        .map((i) => Object.freeze({
-          id: String(i.id),
-          at: Number(i.at) || 0,
-          source: String(i.source ?? ''),
-          text: String(i.text ?? '').slice(0, 120),
-        }));
-      safeSnap = Object.freeze({
-        signature: rawSnap.signature,
-        kind, chatId,
-        items: Object.freeze(items),
-      });
-      const ids = new Set(safeSnap.items.map((i) => i.id));
-      if (rawEvidence && !rawEvidence.every((id) => ids.has(id))) {
-        return { ok: false, status: 'rejected', why: '证据 id 不在当前证据快照内（伪造/窗口外证据），拒绝执行（216）' };
-      }
-    } else if (ticket?.legacy !== true) {
-      /**
-       * 批25 · 2C（主人拍板）：无快照旧式 steps-only 工单不再默认放行——必须显式
-       * `legacy: true`（严格布尔 true）才走 legacy 兼容路径；否则与缺快照同形状拒绝。
-       * `legacy: true` 只对「五类触发字段全缺」生效；needsSnapshot 为真时上面的 216
-       * 守卫照常执行，不能绕过证据快照/窗口签名/房间校验。
-       */
-      return { ok: false, status: 'rejected', why: '旧式无快照行动单需显式 legacy:true 才允许执行（216 证据快照校验）' };
-    }
-    const c = cfg();
-    /**
-     * 动作数/小时（budgetActionsPerHour）：执行器之外的一道 mechanistic 闸，
-     * 数账本近 1 小时的 ticket/step 行——面板手动触发也走这里，堵住绕过。
-     * 只数已落账的动作，pending 的确认队列不算（还没真动手）。
-     */
-    const cap = Number(c.budgetActionsPerHour) || 12;
-    const since = Date.now() - 3_600_000;
-    const used = recent(500).rows.filter((r) =>
-      ['ticket', 'step'].includes(String(r?.kind)) && Number(r?.at || 0) > since).length;
-    if (used >= cap) {
-      return { ok: false, status: 'rejected', why: `动作预算到顶（${used}/${cap}/小时），这一小时不再动手` };
-    }
-    /** 约束全文带进行动单，执行器把它放进每步上下文头部（§3.7 注入位置二） */
-    const withRules: any = {
-      ...ticket,
-      constraintRulesText: constraintLines(c.constraintRules).map((x) => `- ${x}`).join('\n'),
-    };
-    if (needsSnapshot) {
-      withRules.evidenceSnapshot = safeSnap;
-      if (rawEvidence) withRules.evidence = [...new Set(rawEvidence)];
-    }
-    /**
-     * 216 执行前/异步步骤返回后复核：重读观察窗口（同 scope 窗口签名）、房间允许、等待名单。
-     * 任一不符 → 守卫返回 ok:false，执行器按 blocked 收场且不再往下跑；执行器只拿快照证据。
-     */
-    let alreadyWaitingSeen = false;
-    const verify = async () => {
-      if (!needsSnapshot) return { ok: true };
-      const waiting = readWaitingObservations(waitingPath());
-      if (waiting.some((x) => x.signature === safeSnap.signature)) {
-        alreadyWaitingSeen = true;
-        return { ok: false, alreadyWaiting: true, why: '该证据签名已在等待名单中（窗口未出现新观察），blocked 不重复执行' };
-      }
-      if (!observe || typeof observe.list !== 'function') {
-        return { ok: false, why: '观察层未接线，无法复核证据窗口（保守 blocked）' };
-      }
-      const rows = observeRows(500);
-      const windows = buildObservationWindows(rows, { maxRows: WINDOW_MAX_ROWS });
-      const cur = windows.find((w) => w.kind === (safeSnap.kind === 'room' ? 'room' : 'local')
-        && (safeSnap.kind === 'room' ? w.chatId === safeSnap.chatId : true));
-      if (!cur) {
-        return { ok: false, why: '证据窗口已不存在（观察不足或被过滤），blocked 不执行' };
-      }
-      if (cur.signature !== safeSnap.signature) {
-        return { ok: false, why: '证据窗口签名已变化（出现新观察或窗口内容变动），blocked 不执行旧证据' };
-      }
-      if (safeSnap.kind === 'room') {
-        const allow = roomAllowedNow(safeSnap.chatId);
-        if (!allow.allowed) {
-          return { ok: false, why: `房间 ${safeSnap.chatId} 不再允许（${allow.reason || '已关闭'}），blocked 不执行` };
-        }
-      }
-      return { ok: true };
-    };
+    const prepared = prepareTicket(ticket, cfg, recent);
+    if (prepared.ok === false) return prepared;
+    const { safeSnap, withRules } = prepared;
+    const guard = safeSnap && ticketGuard(safeSnap, { waitingPath, observe, observeRows, roomAllowedNow, now, log });
     const opts: any = {};
     if (reviewer) opts.plan = { reviewRound: reviewer };
-    if (needsSnapshot) opts.verify = verify;
+    if (guard) opts.verify = guard.verify;
     const r = await executor.run(withRules, opts);
-    if (needsSnapshot && (r?.status === 'blocked' || r?.blocked === true)) {
-      const rec = recordWaitingObservation(waitingPath(), {
-        signature: safeSnap.signature,
-        chatId: safeSnap.chatId,
-        why: r?.why || 'blocked',
-        at: now(),
-      });
-      const already = rec.added === false || alreadyWaitingSeen;
-      log(`自驱 blocked：${r?.why || ''}（等待名单${rec.added ? '已记录' : '已有该签名'}）`);
-      return {
-        ok: false, ...r, blocked: true,
-        waitingAdded: rec.added === true && !alreadyWaitingSeen,
-        alreadyWaiting: already,
-        signature: safeSnap.signature,
-      };
-    }
+    if (guard && (r?.status === 'blocked' || r?.blocked === true)) return guard.blocked(r);
     /**
      * 投递记账不在这里做——已下移到执行器 settle()（唯一终态出口），
      * 否则「排队→主人确认→真发出」这条默认路径永远记不到。

@@ -4,6 +4,7 @@
 // 写法变了、框架没装、DSH 从没崩过（日志目录是空的）。这些都不会抛异常，
 // 只会让弹窗里显示一句错的话，而用户正是「出问题的时候」才打开它。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, readFileSync } from 'node:fs';
@@ -235,7 +236,7 @@ test('大小文案与打开命令', () => {
 /* ---------------- 接线纪律 ---------------- */
 
 const HOST = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
-const CLIENT = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT = readClientSource('client-src/client.ts');
 
 test('五条路由必须经 regSupport 注册，并收进 supportOffs 注销', () => {
   for (const p of ['/support/info', '/support/faq', '/support/log-tail', '/support/open', '/support/bundle']) {

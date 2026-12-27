@@ -10,6 +10,7 @@
 // 行为测试沿用 memory-review-panel.test.js 的 React 替身思路：真跑 hook（effect + 保留 state），
 // client.js 通过 `__ModuleLoader__` 加载，fetch 由 globalThis.fetch 打桩。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -161,7 +162,7 @@ const CARD_TITLE = '后台任务';
 /* ① 卡 12 拉取条件：源码 + 产物契约                                  */
 /* ------------------------------------------------------------------ */
 test('176-① 卡 12 拉取源码契约：去掉 pageTab 早退、effect 依赖为 []、注释同步、产物同步', () => {
-  const src = read('client-src/client.ts');
+  const src = readClientSource('client-src/client.ts');
   const at = src.indexOf('const [taskRows, setTaskRows]');
   assert.ok(at > 0, 'client.ts 必须保留 taskRows 状态');
   const region = src.slice(Math.max(0, at - 420), at + 520);

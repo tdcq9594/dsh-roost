@@ -201,11 +201,8 @@ export function buildAtPrefix({ at, kind, markdown = true, parts = 0, senderId =
 function buildSendFileDef({ caller, fileOf }) {
     return {
         name: 'qq_send_file',
-        description: '把一个**已经存在**的本地文件发给对方（图片、文档、表格、压缩包都行，按扩展名自动分类）。'
-            + '参数给绝对路径，比如 C:\\Users\\me\\Desktop\\报告.docx 或 /home/me/a.pdf。'
-            + '一轮最多发 1 个，文件夹不行——要发多个就分几轮说。'
-            + '路径要来自你真正看到过的文件（列过目录、刚生成过），**不要凭印象拼**。'
-            + '文件不存在会当场告诉你；所以别先答应对方「马上发给你」，试过再说。',
+        description: '发送已存在的本地文件，按扩展名分类。每轮最多 1 个，不支持文件夹。'
+            + '只用列过或刚生成的真实文件路径，不得猜测；先试发再确认，文件不存在会报错。',
         parameters: {
             file_path: {
                 type: 'string',
@@ -252,11 +249,8 @@ function buildSendFileDef({ caller, fileOf }) {
 function buildWhoDef({ caller, infoOf }) {
     return {
         name: 'qq_who',
-        description: '查一个人的 QQ 资料：昵称、群昵称、QQ 号、openid、**头像的本地文件路径**。'
-            + '不传 openid 就是查当前正在说话的人。'
-            + '每次调用都会刷新头像缓存，拿最新的那张。'
-            + '要在回复里用他的头像（发图）、或者拿不准「这个人在群里是谁」时用它；'
-            + '昵称不可靠（重名、能随便改），身份以 QQ 号 / openid 为准。',
+        description: '查昵称、群昵称、QQ 号、openid 和头像本地路径，每次刷新头像缓存。'
+            + '可用路径发图。昵称可改且会重名，身份以 QQ 号或 openid 为准。',
         /**
          * 可选参数**不写 `required` 键**——写 `required:false` 会让 DSH 的
          * `defineTool` 抛 `parameters.openid.required must be true when present`：
@@ -266,7 +260,7 @@ function buildWhoDef({ caller, infoOf }) {
         parameters: {
             openid: {
                 type: 'string',
-                description: '要查的人的 openid（消息头括号里那串）。不传就是当前说话的人。',
+                description: '消息头括号中的 openid，默认当前发言人。',
             },
         },
         output: {
@@ -319,11 +313,11 @@ function buildSearchDef({ caller, searchOf }) {
         parameters: {
             q: {
                 type: 'string',
-                description: '关键词，空格分隔多个词（例如「杭州 天气」）。疑问词会被自动剥掉。',
+                description: '关键词以空格分隔，自动去掉疑问词。',
             },
             person: {
                 type: 'string',
-                description: '发言人：昵称 / QQ 号 / openid。只有主人和管理员有效，其他人传了也会被忽略。',
+                description: '发言人昵称、QQ 号或 openid，仅主人和管理员有效。',
             },
             kind: {
                 type: 'string',
@@ -343,16 +337,15 @@ function buildSearchDef({ caller, searchOf }) {
             },
             around: {
                 type: 'number',
-                description: '看某条消息的**前后文**：传搜索结果里那条的 seq。'
-                    + '普通成员只能围绕自己发的消息看前后（别人发的会被拒）。',
+                description: '中心消息的 seq。普通成员只可查自己发的那条，指定他人消息会被拒。',
             },
             before: {
                 type: 'number',
-                description: '配合 around：往前取几条，默认 3，最多 20。',
+                description: 'around 前文条数，默认 3，最多 20。',
             },
             after: {
                 type: 'number',
-                description: '配合 around：往后取几条，默认 3，最多 20。',
+                description: 'around 后文条数，默认 3，最多 20。',
             },
         },
         output: {
@@ -490,7 +483,7 @@ export function buildQqToolDefs({ callerOf, sendOf, closeOf, fileOf, cfgOf, stat
             text: {
                 type: 'string',
                 required: true,
-                description: '要发出去的话。口语、简短；一段一个意思，别把两件事塞进一段',
+                description: '简短口语，一段只说一件事。',
             },
             /**
              * @ 人。**只给「要 @ 谁」，不给「怎么拼标签」**——
@@ -617,18 +610,15 @@ export function buildQqToolDefs({ callerOf, sendOf, closeOf, fileOf, cfgOf, stat
      */
     const retract = {
         name: 'qq_retract',
-        description: '把**你自己**刚发出去的一条消息撤回。'
-            + '只能撤你自己发的，撤不了别人的；官方限 2 分钟内，超时就撤不回来了。'
-            + '说错了、发重了、或者那句话不该出现在这里时用。'
-            + '撤回只是让那条消失，看过的人已经看过了——需要的话补一句说明。',
+        description: '只能撤回你自己在 2 分钟内发错、重复或不宜保留的一条消息。超时无法撤回；看过的人已经看过，必要时补充说明。',
         parameters: {
             index: {
                 type: 'number',
-                description: '撤哪一条：1（默认）= 你最近发的那条，2 = 倒数第二条，最多 5',
+                description: '倒数第几条，默认 1（最近），最多 5',
             },
             why: {
                 type: 'string',
-                description: '为什么要撤，一句话（可不填，只记日志，不会发出去）',
+                description: '可选原因，限一句，仅记日志不发送',
             },
         },
         output: {
@@ -654,10 +644,7 @@ export function buildQqToolDefs({ callerOf, sendOf, closeOf, fileOf, cfgOf, stat
     };
     const close = {
         name: 'qq_close',
-        description: '给这段对话收个尾：记一句「收在哪、下次怎么接」，**不发言、不动记忆**。'
-            + '对方说要睡了/要出门、或者话题自然聊完了的时候用。'
-            + '**对方还在问你问题时不要用**；只有私聊能用。'
-            + '收尾之后这一轮可以什么都不发。',
+        description: '仅私聊自然结束或对方离开时记下收尾和下次话题。对方仍在提问时禁用。**不发言、不动记忆**，本轮可保持沉默。',
         parameters: {
             point: { type: 'string', required: true, description: '这段聊到哪儿停的，一句话' },
             resume: { type: 'string', description: '下次可以怎么接，一句话（可省）' },
@@ -700,15 +687,15 @@ export function buildQqToolDefs({ callerOf, sendOf, closeOf, fileOf, cfgOf, stat
      */
     const setReminder = {
         name: 'qq_set_reminder',
-        description: '给未来的自己定一个小闹钟。到点你会在「当前这个私聊」里主动开口——不是替别人发消息给第三方，对方就是现在跟你说话的人。at 可以写绝对时间 yyyy-mm-dd HH:MM（本地时间），也可以写「一分钟后 / 半小时后 / 2小时」这类相对时间（别再自己心算）。note 是到时要说的由头。不填 repeat 就是一次性；想 recurring 就填 repeat。面板里的小闹钟开关关着时不能用。',
+        description: '设置小闹钟，到时只在当前私聊向对方开口，禁止向第三方传话。面板关闭小闹钟时不可用。',
         parameters: {
-            at: { type: 'string', required: true, description: '第一次触发的绝对时间 yyyy-mm-dd HH:MM（如 2026-11-26 17:30），或相对时间（如「一分钟后」「半小时后」「2小时」）。周期闹钟也是从这个时刻起算' },
+            at: { type: 'string', required: true, description: '首次触发的本地时间 yyyy-mm-dd HH:MM 或相对时间（如一分钟后、半小时后、2小时），周期从此起算' },
             note: { type: 'string', required: true, description: '到时要提醒自己的事' },
             repeat: {
                 type: 'string',
-                description: '重复方式，不填=一次性：daily=每天同一时刻（配 weekdays 指定星期，如 "1,3,5" 表示周一三五；0=周日，不填=每天）；weekdays=每个工作日；interval=每隔 N 分钟（配 intervalMin）',
+                description: '默认一次性。daily=每天同一时刻（可按星期筛选），weekdays=工作日，interval=每隔 intervalMin 分钟',
             },
-            weekdays: { type: 'string', description: 'repeat=daily 时指定星期，逗号分隔 0-6（0=周日），如 "1,3,5"；不填=每天' },
+            weekdays: { type: 'string', description: '仅 daily：逗号分隔 0–6（0=周日，如 1,3,5），默认每天' },
             intervalMin: { type: 'number', description: 'repeat=interval 时的间隔分钟数，默认 60，范围 1-10080' },
             until: { type: 'string', description: '可选的截止时间 yyyy-mm-dd HH:MM，到点后不再重复；不填=一直重复' },
         },
@@ -960,16 +947,14 @@ export function buildGroupToolSelection({ cfgOf, groupOf, callerOf, ledgerOf = n
 function buildPostThreadDef({ postThreadOf }) {
     return {
         name: 'qq_post_thread',
-        description: '在频道的一个版块里发一篇**帖子**（有标题、会一直留着，别人刷版块能看到）。'
-            + '这和 `qq_send` 不是一回事：`qq_send` 是现在这段对话里说一句，说完就过去了。'
-            + '只在主人打开「允许她在对话里发帖」之后可用；发到哪个版块由主人定，你改不了。'
-            + '内容会被审核，所以「已提交」不等于「已经能看见」。'
+        description: '在主人指定的频道版块发布持久帖子，你不能改版块。聊天发言用 qq_send。仅主人开启「允许她在对话里发帖」后可用。'
+            + '提交后须审核，未必已可见。'
             /**
              * 这一句是「链路不通时用户能不能被正确指引」的最后一环：
              * 拒绝时宿主会把「去哪个面板点哪里」写进 `say`，模型只要照读。
              * 不写这句，模型倾向于自己编一句"发帖功能好像没开"——那等于什么都没说。
              */
-            + '**返回 `ok:false` 时，`say` 里已经写好了该告诉主人什么、去哪个面板点哪里——照它复述，不要自己猜原因，也不要编一个。**',
+            + '返回 ok:false 时按 say 告知主人操作步骤，照它复述，不要自己猜或编造原因。',
         parameters: {
             title: {
                 type: 'string',

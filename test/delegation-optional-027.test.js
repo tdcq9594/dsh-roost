@@ -9,6 +9,7 @@
  *   3. 带标记显式 forceDelegate:true 仍按 MAIN_ALLOW_RE 收走工具，读不到清单仍 fail-closed；
  *   4. 非强制轮不注入 TASK_TURN_HINT，强制轮仍注入；工具描述/功能项为长任务按需语义。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -33,7 +34,7 @@ const ROOT = new URL('../', import.meta.url);
 const readSrc = (p) => readFileSync(new URL(p, ROOT), 'utf8');
 const HOST_JS = readSrc('src/host.js');
 const HOST_TS = readSrc('ts-src/host.ts');
-const CLIENT_TS = readSrc('client-src/client.ts');
+const CLIENT_TS = readClientSource('client-src/client.ts');
 const README = readSrc('README.md');
 const MANUAL = readSrc('docs/USER-MANUAL.md');
 

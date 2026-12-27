@@ -15,12 +15,13 @@
  * 测试会先炸，而不是等主人在市场页上发现「怎么没有等级」。
  */
 
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { deriveTier, installNotice } from '../src/ext-tier.js';
 
-const CLIENT = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT = readClientSource('client-src/client.ts');
 const MARKET = readFileSync(new URL('../ts-src/ext-market.ts', import.meta.url), 'utf8');
 const PANEL = readFileSync(new URL('../ts-src/ext-panel.ts', import.meta.url), 'utf8');
 

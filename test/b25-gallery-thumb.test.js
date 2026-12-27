@@ -4,6 +4,7 @@
 // 前端 THUMB_MIN 以前是 700 * 1024，原图 300,001 ~ 716,800 字节既超上限又不生缩略图，
 // 整理永远报「图太大」。这里把阈值 / 常量 / 文案 / 计数全部钉死，防再次漂移。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
@@ -22,7 +23,7 @@ const {
 } = gallery;
 const EXT_LLM_MAX_B64 = extLlm.MAX_B64;
 
-const CLIENT_TS = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT_TS = readClientSource('client-src/client.ts');
 const CLIENT_JS = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
 
 /** 读源码里的 const 数值常量（去掉数字分隔符后按十进制算） */

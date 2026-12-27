@@ -555,22 +555,21 @@ export function buildToolDefs({ journal, graphOf, callerOf, cfgOf, contextOf = n
     };
     const search = {
         name: 'memory_search',
-        description: '在自己过去的记录里检索。当对方提到"上次""之前说过""那个方案"而你没有把握时，用它查，不要凭印象编。'
-            + '只返回真实发生过的对话片段。',
+        description: '对过去的事没把握时检索真实对话片段，不要凭印象编造。',
         /**
          * 扁平参数表——DSH `defineTool` 的原生形状，`required` 写在参数自己身上。
          * 走普通注册时由 `toJsonSchema()` 转成标准 JSON Schema（见 `shapeTool`）。
          */
         parameters: {
-            query: { type: 'string', required: true, description: '要查的内容，用几个关键词就够（如"杭州 搬家""电影 约定"）' },
+            query: { type: 'string', required: true, description: '检索关键词，如「杭州 搬家」' },
             scope: {
                 type: 'string',
                 enum: ['chat', 'global'],
-                description: 'chat=只查当前会话（默认）；global=连跨群的身份事实一起查（只有主人/管理员可用）',
+                description: 'chat=当前会话（默认），global=含跨群身份事实（仅主人或管理员）',
             },
             dryRun: {
                 type: 'boolean',
-                description: 'true=预演：走真实检索但不算访问次数、不影响排序（3.4 召回预览）',
+                description: 'true=真实检索，不计访问次数、不影响排序',
             },
         },
         output: {
@@ -649,8 +648,7 @@ export function buildToolDefs({ journal, graphOf, callerOf, cfgOf, contextOf = n
     };
     const note = {
         name: 'memory_note',
-        description: '把一件值得长期记住的事写进日记。只记关于对方本人的事实、约定、偏好；'
-            + '不要记一次性的闲聊。"非常重要"这一档不能由这个工具写，需要对方明确要求。',
+        description: '只将对方本人的长期事实、约定和偏好写入日记，不记闲聊。工具不能写「非常重要」级别，该级别须对方明确要求。',
         parameters: {
             text: { type: 'string', required: true, description: '一句话，写清楚是什么事（含人名/地点/时间）' },
             level: {
@@ -818,17 +816,14 @@ export function buildToolDefs({ journal, graphOf, callerOf, cfgOf, contextOf = n
          * 然后凭印象回「看不着呀」，一次都没调工具。权限判定在 execute 里做，
          * 描述层不该先替模型把门关上——越界时 execute 会明确拒绝并说明原因。
          */
-        description: '翻聊天记录。被问到"刚才在聊什么""别的群说了啥""上次那个话题"时，'
-            + '先调这个工具再答，不要凭印象说自己看不见。'
-            + '不知道有哪些会话就先用 what=chats 列一遍，拿到 chatId 再查具体内容。'
-            + '时间线用 what=recent（默认）；记得关键词、要找某句原话时用 what=search（可带 today=true 只看今天），'
-            + '再拿命中项的 anchor 用 what=around 摊开前后文。'
-            + '它只覆盖账本保留期（默认 7 天）内的记录；日记摘要检索用 memory_search。',
+        description: '被问到本会话或别处的聊天内容时先查再答，不要凭印象断言看不到。'
+            + '未知会话先用 what=chats 取 chatId。用 search 查原话，再传 anchor 给 around 查前后文。'
+            + '账本仅限保留期内（默认 7 天），日记摘要用 memory_search。',
         parameters: {
             what: {
                 type: 'string',
                 enum: ['recent', 'chats', 'search', 'around'],
-                description: 'recent=某会话最近的记录（默认）；chats=有哪些会话；search=按关键词找原话；around=按 anchor/messageId 摊开前后文',
+                description: 'recent=时间线（默认），chats=会话列表，search=关键词检索，around=前后文',
             },
             chatId: {
                 type: 'string',
@@ -838,32 +833,32 @@ export function buildToolDefs({ journal, graphOf, callerOf, cfgOf, contextOf = n
                  * 开关已经打开，模型却仍凭描述里的旧条件答「看不了呀」。
                  * 能不能看、能看哪些，一律由 execute() 的返回值说明。
                  */
-                description: '要查哪个会话。不传 = 当前会话；能不能查别处、能查哪些，以工具返回值为准',
+                description: '默认本会话，跨会话范围以工具返回值为准',
             },
-            limit: { type: 'number', description: 'recent/search 一次取几条。不传就用设置里的默认条数；上限 50' },
+            limit: { type: 'number', description: 'recent/search 条数，默认按配置，最多 50' },
             cursor: {
                 type: 'string',
-                description: '翻页游标：recent/search 传上一次返回的 next，能一直翻到账本存的最早一条；next 是空串就表示已经到底了，不用再试',
+                description: 'recent/search 翻页传上次的 next，空串表示到底，停止翻页',
             },
             source: {
                 type: 'string',
                 enum: ['ledger', 'journal'],
-                description: 'ledger=账本（全量，默认）；journal=日记（长期，但只含叫过她的轮次；search/around 只查账本）',
+                description: 'ledger=全量账本（默认），journal=长期日记（仅被叫到的轮次）。search/around 只查账本',
             },
             q: {
                 type: 'string',
-                description: 'search 必填：要找的关键词或原话片段（去掉首尾空白后 1–60 字）',
+                description: 'search 必填，关键词或原话去首尾空白后 1–60 字',
             },
             today: {
                 type: 'boolean',
-                description: 'search 可选：true=只看本地当天 00:00 之后的记录；不传=整个账本窗口',
+                description: 'search 传 true 限本地今日零点起，默认整个账本窗口',
             },
             messageId: {
                 type: 'string',
-                description: 'around 必填：中心消息，用 search 返回的 anchor（也认消息 id / msg_id）',
+                description: 'around 必填，传 search 的 anchor 或消息 id / msg_id',
             },
-            before: { type: 'number', description: 'around 可选：往前取几条，默认 5，夹在 0–20' },
-            after: { type: 'number', description: 'around 可选：往后取几条，默认 5，夹在 0–20' },
+            before: { type: 'number', description: 'around 前文 0–20 条，默认 5' },
+            after: { type: 'number', description: 'around 后文 0–20 条，默认 5' },
         },
         output: {
             schema: { type: 'object', additionalProperties: true },
@@ -1251,9 +1246,7 @@ export function buildToolDefs({ journal, graphOf, callerOf, cfgOf, contextOf = n
     const supplement = personaSupplement
         ? {
             name: 'persona_supplement',
-            description: '人格现场教学：只有主人或管理员明确要求「以后怎么接话/待人/用语」时，'
-                + '用 action=teach 把这条要求沉淀进人格补全（原话由宿主从本轮消息里取，不用传）。'
-                + 'action=get 查看当前补全；action=undo 撤销上一次修改（可带 scope=persona|group，默认 persona）。',
+            description: '管理人格补全。仅当主人或管理员明确要求今后的接话、待人或用语方式时才用 teach，宿主自动取本轮原话。',
             parameters: {
                 action: {
                     type: 'string',

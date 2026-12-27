@@ -370,11 +370,11 @@ export async function runSandboxDsh(options = {}) {
     // 等宿主连上假框架 SSE（收到 welcome 后 onState online / caps / ext.register）
     await framework.waitForClient(timeoutMs);
     await framework.waitUntil(
-      () => framework.rpcCalls.some((c) => c.method === 'system.capabilities'),
+      () => framework.rpcCalls.some((c) => c.method === 'system.capabilities')
+        && framework.rpcCalls.some((c) => c.method === 'ext.register'),
       Math.min(timeoutMs, 4000),
-      'system.capabilities',
-    ).catch(() => {});
-    await sleep(30);
+      'system.capabilities + ext.register',
+    );
 
     const info = {
       banner: SANDBOX_BANNER,

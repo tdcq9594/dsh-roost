@@ -18,6 +18,7 @@
  * 跑法：node --test test/ext-source-install.test.js（需先 npm run build:ts）
  */
 
+import { readClientSource } from './client-source.js';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -627,7 +628,7 @@ test('B3-static-2 host.ts / client.ts：devMode 门、审计 note、源码安装
   assert.match(block, /audit\(\{[\s\S]*op:\s*'extensions\.dev\.installSource'[\s\S]*note:/, '成功分支必须写审计 note');
   assert.match(block, /→\$\{|→.*sha|note:.*→/, '审计 note 应为 owner/repo@ref→id@sha12');
 
-  const client = readSrc('client-src/client.ts');
+  const client = readClientSource('client-src/client.ts');
   assert.ok(client.includes("extensions.dev.installSource"), 'client 缺源码安装调用');
   assert.ok(client.includes('开发者 · 源码安装'), 'client 缺源码安装卡片标题');
   const built = readSrc('client/client.js');

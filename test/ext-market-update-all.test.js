@@ -140,14 +140,20 @@ test('U3 单条失败不中断：成功的保持成功，失败项单独回报',
     assert.equal(one.ok, true, one.message);
   }
   await r.publishNew();
+  r.ctl.downloads.length = 0; // 排除初装，独立检查更新阶段的请求顺序和次数。
   const out = await r.market.updateAll();
   assert.equal(out.ok, false, '有失败项时整体 ok=false');
   const byId = new Map(out.results.map((x) => [x.id, x]));
-  assert.equal(byId.get('alpha').ok, true, '前面的成功不能被后面的失败吞掉');
+  const alpha = byId.get('alpha');
+  assert.equal(alpha.ok, true, '前面的成功不能被后面的失败吞掉：' + alpha.reason + ' ' + alpha.message);
   assert.equal(byId.get('broken').ok, false);
   assert.equal(byId.get('broken').reason, 'install_failed');
   assert.match(byId.get('broken').message, /下载失败/);
   assert.equal(r.ctl.downloads.includes('alpha'), true, '失败之后仍要把剩下的跑完');
+  assert.deepEqual(r.ctl.downloads, ['alpha', 'broken']);
+  const body = id => fs.readFileSync(join(r.registry.pathOf(id), 'server.mjs'), 'utf8');
+  assert.equal(body('alpha'), '// new\n');
+  assert.equal(body('broken'), '// old\n');
 });
 
 test('U4 传 ids 时只更新选中的', async () => {

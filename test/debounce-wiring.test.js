@@ -142,26 +142,30 @@ test('031 竞态：await 期间新消息到达，旧判定失效，只 flush 最
   m.dispose();
 });
 
-test('031 竞态：await 期间非 force 新消息到达，旧判定不得提前冲掉合并窗口', async () => {
+test('031 竞态：await 期间非 force 新消息到达，旧判定不得提前冲掉合并窗口', async (ctx) => {
+  // 真实定时器在高负载下可能跨过 50 ms 窗口。只推进合并器时钟，判定仍用真实 Promise。
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1700000000000 });
   let resolveFirst;
   const first = new Promise((r) => { resolveFirst = r; });
   const { m, batches } = harness({
     waitSec: 0.05,
     judgeFragment: () => first,
   });
+  ctx.after(() => m.dispose());
   m.add(evt('第一句'), { force: true });
-  await sleep(10);
-  /** 非 force 消息进入同一批：按 waitSec 等待合并 */
+  ctx.mock.timers.tick(10);
   m.add(evt('第二句'), { force: false });
-  await sleep(20);
+  ctx.mock.timers.tick(20);
   assert.equal(batches.length, 0, '合并窗口未到不应 flush');
   resolveFirst({ incomplete: true, source: 'model' });
-  await sleep(10);
+  await new Promise(resolve => setImmediate(resolve));
+  ctx.mock.timers.tick(29);
   assert.equal(batches.length, 0, '旧判定不得把新批提前冲掉');
-  await sleep(60);
+  ctx.mock.timers.tick(1);
   assert.equal(batches.length, 1, 'waitSec 到期合并 flush 一次');
   assert.equal(batches[0].items.length, 2, '两条都在同一批');
-  m.dispose();
+  ctx.mock.timers.tick(500);
+  assert.equal(batches.length, 1, '迟到判定和硬上限不得重复触发');
 });
 
 test('031 硬上限：模型判没说完时仍受 maxSec 截断', async () => {

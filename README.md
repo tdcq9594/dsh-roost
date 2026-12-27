@@ -173,6 +173,7 @@ dsh plugin --profile web add dsh-roost
 | [使用手册](docs/USER-MANUAL.md)                                             | 配置全文、十二种声音来源、权限页、面板明细、账号迁移、备份、表情包、目录结构、开发测试 |
 | [接入说明](docs/接入说明.md)                                                    | 接入链路与排障（旧版 `/inbound` 契约已废弃，见文首说明）                    |
 | [自驱引擎](docs/自驱引擎.md)                                                   | v1.4.5 起成链：目的引擎默认开、自驱子项默认关；面板入口、配置段、账本     |
+| [群接话设置与回访](docs/接话判定第二波.md) | 主人确认群设置、扩展请求无工具回合、自驱按计划回访原群 |
 | [聊天内切人格指令](docs/聊天内切人格指令.md)                                         | `persona.command`，默认关                       |
 | [面板样式约定](docs/面板样式约定.md)                                            | 面板样式与主题交接契约：令牌体系、外观设置边界、无障碍与验收                |
 | [参与贡献](https://github.com/roost-qq/dsh-roost/blob/main/CONTRIBUTING.md) | 本地跑起来、PR 前检查、代码约定                                   |
@@ -262,12 +263,16 @@ dsh plugin --profile web add dsh-roost
 | 源码（改这里） | 产物（构建生成） | 覆盖范围 |
 |---|---|---|
 | `ts-src/*.ts` | `src/*.js` | 服务端：宿主入口、会话投递、账本、TTS、面板接口 |
-| `client-src/*.ts` | `client/client.js` | 面板前端（浏览器端） |
+| `client-src/modules/*.mts` 与 `client-src/client.ts` 的入口、导出 | `client/client.js` | 面板前端（浏览器端） |
 
 ```bash
-npm run build:ts       # 源码 → 产物
+npm run build:ts       # 面板自动检查类型、在内存中装配并编译为单脚本
 npm run check:ts-sync  # 只校验「产物与源码是否同步」，不写文件（CI 跑这个）
 ```
+
+面板沿用宿主同步加载的单脚本。页面、通用控件、请求与导航只在 `client-src/modules/*.mts` 中维护，使用同名静态导入和末尾具名导出。新增模块时，按初始化顺序在 `client-src/client.ts` 顶部导入一次。入口不直接引用的模块也要写 `import './modules/模块名.mjs'`。构建会检查模块边界和装配后的工厂作用域，不改写入口。提交源码、`client-src/.build-manifest.json` 和 `client/client.js` 即可。
+
+面板同步检查覆盖模块增删、入口、类型声明、装配与编译脚本、配置及单脚本内容。安装开发依赖后还可用 `node client-src/assemble.mts --check` 在内存中重编并逐字核对面板产物（Node 22.18+ 或 24）。
 
 三条要知道的：
 
@@ -276,8 +281,8 @@ npm run check:ts-sync  # 只校验「产物与源码是否同步」，不写文�
 2. **发布物只有产物**：`package.json` 的 `files` 白名单不含 `ts-src` / `client-src`，
    用户装到的全是编译好的 JS——**安装和运行都不需要 TypeScript**（`typescript` 只在
    `devDependencies` 里，供构建与 CI 类型检查用）。
-3. **改代码请改 `*-src/*.ts`**，改完必须 `npm run build:ts`。直接改 `src/*.js` 会被下一次
-   构建整份覆盖；更麻烦的是 `check:ts-sync` 只比源码哈希，**产物被手改过它不会报错**，
+3. **改代码请改源文件**，改完必须 `npm run build:ts`。直接改 `src/*.js` 会被下一次
+   构建整份覆盖。服务端的 `check:ts-sync` 只比源码哈希，**服务端产物被手改过它不会报错**，
    看上去一切正常，实际改动已经丢了。
 
 ---
@@ -360,7 +365,20 @@ QQ 侧依托自家的 [栖 Roost](https://github.com/roost-qq/qq-bot-roost)，�
 
 见 [使用手册 · 开发与测试](docs/USER-MANUAL.md#开发与测试) 与 [CONTRIBUTING.md](https://github.com/roost-qq/dsh-roost/blob/main/CONTRIBUTING.md)。
 
-日常改动用 `npm run test:affected` 按 `git diff`（默认基准 `origin/main` → `main`，均无或 git 查询失败时回退全量并注明）选测受影响测试 + 固定 smoke（可加 `--base <ref>` / `--list` / `--full` / `--files <a,b>`，`--files` 不能为空值或吞下一个 flag，显式 `--base` 不存在时退出码 2）；提 PR / 合并前用 `npm run test:parallel`（4 路并行、单测 120s 超时）或 `npm test`，串行复现用 `npm run test:serial`。选测是保守超集（含固定 smoke；无法界定的动态路径引用也会回退全量），合并前与 CI 仍跑全量。
+日常开发用 `npm run test:affected -- --list` 预览选测，去掉 `--list` 执行。默认基准依次为 `origin/main`、`main`，也可指定 `--base <ref>`、`--files <a,b>` 或 `--full`。显式坏基准或空参数会报错。选测包含固定 smoke，保留重命名两端，追踪运行时静态相对路径和测试中的动态导入、读盘引用。无法静态定位的读盘调用会让该测试随源码改动执行。未知配置、无法界定的动态导入、Git 查询失败、默认基准缺失等情况回退全量。静态扫描不能证明覆盖全部运行时依赖，合并前和 CI 仍须跑全量。
+
+全量用 `npm test` 或 `npm run test:parallel`，串行复现用 `npm run test:serial`。并行入口保留每项 120 秒超时，默认按可用 CPU 数减一调度，最少 1 路、最多 8 路。共享机器可以用 `--jobs 4` 限制并行度。重文件先启动，分片时依次放入预估总耗时最短的一片。
+
+`test:parallel` 和 `test:shard` 自动为每个文件分配独立的用户目录、临时区、离线 npm 缓存和空启动器目录，并通过宿主的离线开关禁用去抖模型自动下载。需要 UTC 时只设 `TZ=UTC`。每个文件另有 120 秒硬上限，可用 `--file-timeout <毫秒>` 单独调整。查看 `[suite]` 的分片、轮次和文件名定位卡住的文件，或查看报告的 `runs[].files`。超时会回收该文件的进程树并记为失败。
+
+```sh
+npm run test:parallel -- --report suite.json
+npm run test:shard -- 1/4 --timings suite.json --list
+npm run test:shard -- 1/4 --timings suite.json --report shard-1.json
+npm run test:parallel -- --repeat 10 --report stress.json test/ext-worker.test.js test/script-wire.test.js
+```
+
+各片须使用同一份测试树与同一份输入报告，按 1/4 到 4/4 分别执行，输出到不同路径。没有报告时用内置估值。报告的 `timings` 为文件平均毫秒数，`runs` 记录每轮用例数、最慢 20 项和失败，`flakes` 列出压力运行中同时有成功与失败的用例。任何一轮失败都会返回非零。报告留在仓库外可避免未跟踪的 JSON 触发全量回退。
 
 </details>
 

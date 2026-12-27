@@ -700,29 +700,29 @@ async function defaultDownloadScript(entry, { guard = {}, onProgress = null } = 
  * @param {object} [o.extPatch]      createExtPatch() 实例（受管块）
  * @param {object} [o.capStore]      createCapabilityStore() 实例（撤回联动）
  */
-export function createExtMarket({ dir = dataDir(), indexUrl = DEFAULT_EXT_INDEX_URL, 
+export function createExtMarket({ dir = dataDir(), indexUrl = DEFAULT_EXT_INDEX_URL,
 /**
  * 数据源：`{ source: 'github' | 'gitee' | 'custom', indexUrl: '自建地址' }`。
  * 传 getter 而不是值——面板上换源不该要求重启进程。
  * 显式传了 `indexUrl` 参数（测试 / 内嵌）时以那个为准。
  */
-marketCfg = () => ({}), 
+marketCfg = () => ({}),
 /**
  * `config.scripts`：脚本总开关。传 getter 而不是值 —— 面板上一键停用之后，
  * 市场段与已装脚本的加载都要立刻跟着变，不能要求重启。
  *
  * 不传 = 按「默认开」处理（与 `DEFAULTS.scripts.enabled` 一致）。
  */
-scriptCfg = () => ({}), 
+scriptCfg = () => ({}),
 /** `null` = 用默认实现（带 SSRF 校验）；注入自定义实现时校验由调用方负责 */
-fetchText = null, download = null, 
+fetchText = null, download = null,
 /** 脚本下载（单文件）。注入自定义实现时校验由调用方负责 */
-downloadScript = null, 
+downloadScript = null,
 /**
  * `config.security.ssrf`：可以是对象，也可以是 getter（配置热更新后即时生效）。
  * 不传 = 按 1.3.1 的老口径（只放行本机回环）。
  */
-ssrf = {}, 
+ssrf = {},
 /**
  * 索引验签钩子（`({url, text}) => {ok, why}`）。
  *
@@ -731,7 +731,7 @@ ssrf = {},
  * 默认开启验签；官方索引当前没有 `.sig` → 缺失降级放行并记状态；
  * 签名存在但验签失败 → `VERIFY_FAILED` 拒绝且不换源。
  */
-verifyIndex = null, 
+verifyIndex = null,
 /**
  * 索引信任配置 getter：`() => ({ verify: true, pubkey: '' })`。
  *
@@ -741,30 +741,30 @@ verifyIndex = null,
  * 地址、会拒绝任何额外请求），这种情况下不自动去拉 `.sig`；宿主与显式
  * 传入 `trustCfg` 的调用方一律默认开启。
  */
-trustCfg = null, 
+trustCfg = null,
 /**
  * 宿主版本 getter：`() => '1.4.13'`。U50 `versions[].minHost` 门槛用。
  * 风格同 `marketCfg` / `ssrf`；不传 / 返回空串 = 跳过 `minHost` 检查
  * （测试与内嵌调用零影响）。
  */
-hostVersion = () => '', 
+hostVersion = () => '',
 /**
  * 固定版本（B1）：`<dataDir>/ext-pins.json` 的**读取器** `() => raw`。
  * 不传 = 无 pin（全部跟随最新）。文件 IO / JSON 损坏容错由调用方（host）负责，
  * 市场这边只做 `normalizePins` 再消费。
  */
-pins = null, 
+pins = null,
 /**
  * 固定版本落盘器：`(normalizedPins) => void`。不传 = 不允许改 pin
  * （`setPin` 返 `pin_unavailable`），既有测试 / 内嵌调用零影响。
  */
-savePins = null, 
+savePins = null,
 /**
  * 客户端记录存储（`ext-registry.js` 的 `createClientStore`）：安装状态机
  * 「先禁用 → 校验清单 → 通过才启用」要改 `ext:<id>` 的 `enabled`。
  * 不传 = 不做状态机（旧行为，既有测试零影响）。
  */
-clientStore = null, registry, extGroups = null, extPatch = null, capStore = null, 
+clientStore = null, registry, extGroups = null, extPatch = null, capStore = null,
 /**
  * 更新已装扩展时，等 DSH 释放扩展目录的最长时间（ms）。
  * Windows 上扩展子进程的 cwd 就在 `<dataDir>/extensions/<id>/`，
@@ -772,7 +772,7 @@ clientStore = null, registry, extGroups = null, extPatch = null, capStore = null
  * 需要一点时间 dispose 连接。超时不硬杀进程（官方 dsh-mcp-client 默认
  * 500ms 自动重连，杀掉只会撞进落位窗口），而是保留原扩展、如实报错。
  */
-pauseTimeoutMs = 5_000, 
+pauseTimeoutMs = 5_000,
 /** 可注入的等待函数：测试不必真等 5 秒 */
 wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log = () => { }, now = () => Date.now(), ttlMs = 5 * 60_000,
 /** 025：进度终态（done/failed/confirm）超过该时长视作 idle，避免面板读到上次动作残留 */
@@ -1069,6 +1069,31 @@ progressTtlMs = 30_000, } = {}) {
                 return { ok: true, hash: gotOld, gotNew };
         }
         return { ok: false, hash: '', gotNew };
+    }
+    function cacheInUse(code) {
+        if (code === 'EBUSY')
+            return true;
+        return process.platform === 'win32' && ['EPERM', 'EACCES'].includes(code);
+    }
+    /** Windows 上读者打开包内文件就可能使父目录改名失败。缓存可省，校验和安装闸不可省。 */
+    async function publishPackage({ partRoot, cacheRoot, key, verifiedHash, legacy, warnings }) {
+        try {
+            fs.renameSync(partRoot, cacheRoot);
+            return { pkgDir: join(cacheRoot, key), partRoot: '' };
+        }
+        catch (error) {
+            if (!cacheInUse(error.code))
+                throw error;
+            // 同名目标冲突时不能复用、覆盖或删除其他写入者的目录。
+            if (fs.existsSync(cacheRoot))
+                throw error;
+        }
+        const pkgDir = join(partRoot, key);
+        const checked = await verifyTree(pkgDir, { want: verifiedHash, legacy });
+        if (checked.hash !== verifiedHash)
+            throw new Error('缓存发布时暂存包哈希变化，拒绝安装');
+        warnings.push('扩展包缓存被占用，本次使用复核过的暂存包，未写入缓存');
+        return { pkgDir, partRoot }; // registry 按原流程复制，finally 只清理本次暂存目录。
     }
     /** 目录体积（du 式递归，只用内置模块）。读不到按 0 算：清理不该因为一个坏目录失败。 */
     function dirBytes(p) {
@@ -1847,7 +1872,7 @@ progressTtlMs = 30_000, } = {}) {
             const cacheRoot = pkgRootOf(key, want);
             usedPkgName = `${key}@${String(want).slice(0, 12)}`;
             /** 落位源必须是「目录名 = id」的那一层（`registry.install` 的 `expectedId`） */
-            const pkgDir = join(cacheRoot, key);
+            let pkgDir = join(cacheRoot, key);
             partRoot = `${cacheRoot}.part`;
             let verifiedHash = '';
             if (fs.existsSync(pkgDir) && pkgMetaOk(cacheRoot, { want, repo: repoNow, branch: branchNow })) {
@@ -1899,8 +1924,7 @@ progressTtlMs = 30_000, } = {}) {
                 writePkgMeta(partRoot, { repo: repoNow, branch: branchNow, sha256: want, version: resolvedVersion, at: now() });
                 /** 同名旧目录（哈希不符 / meta 坏了）先清掉，rename 才是干净的原子替换 */
                 rmrfSync(cacheRoot);
-                fs.renameSync(partRoot, cacheRoot);
-                partRoot = '';
+                ({ pkgDir, partRoot } = await publishPackage({ partRoot, cacheRoot, key, verifiedHash, legacy, warnings }));
             }
             /**
              * 分级确认（2026-11-14 全放开配套）。
@@ -1965,7 +1989,7 @@ progressTtlMs = 30_000, } = {}) {
                 installedAt: now(),
             };
             /**
-             * 落位源直接用缓存目录的 `<id>/` 那层：`registry.install()` 是 `cpSync`
+             * 落位源取缓存或经复核的暂存目录的 `<id>/` 那层：`registry.install()` 是 `cpSync`
              * 拷出来，缓存本身不动 —— 所以同一条目可以被「确认」这一步、乃至下一次
              * 重装反复复用，直到被 `sweepPkg()` 回收。
              */

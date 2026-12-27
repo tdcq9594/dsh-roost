@@ -2,6 +2,7 @@
 // 对齐 179 §2.6 T1–T11：legacy 零变化 / 聚合 manifest 与估算 / 读写分派等价 /
 // 无效参数与 lossless / 只读档位闸 / 能力页映射与迁移 / 折叠联动 /
 // 强制委派与 deny / 提示词面板文档一致性 / 切换回滚与 legacyAlias 共存去重。
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
@@ -923,7 +924,7 @@ test('T10 提示词/面板/文档一致性：907 与 host 不写死旧群管名�
   assert.match(agg.find((d) => d.name === 'qq_group_admin').description, /qq_group/);
 
   // 面板开关：saveGt 只写 chat.groupTools（深合并），不写 legacyAlias
-  const client = readTs('../client-src/client.ts');
+  const client = readClientSource('client-src/client.ts');
   const i = client.indexOf('const saveGt = async');
   assert.ok(i > 0, 'client 缺少 saveGt');
   const seg = client.slice(i, i + 600);

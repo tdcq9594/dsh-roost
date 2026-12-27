@@ -1022,6 +1022,28 @@ export function createExtMarket({
     return { ok: false, hash: '', gotNew };
   }
 
+  function cacheInUse(code: string) {
+    if (code === 'EBUSY') return true;
+    return process.platform === 'win32' && ['EPERM', 'EACCES'].includes(code);
+  }
+
+  /** Windows 上读者打开包内文件就可能使父目录改名失败。缓存可省，校验和安装闸不可省。 */
+  async function publishPackage({ partRoot, cacheRoot, key, verifiedHash, legacy, warnings }) {
+    try {
+      fs.renameSync(partRoot, cacheRoot);
+      return { pkgDir: join(cacheRoot, key), partRoot: '' };
+    } catch (error) {
+      if (!cacheInUse(error.code)) throw error;
+      // 同名目标冲突时不能复用、覆盖或删除其他写入者的目录。
+      if (fs.existsSync(cacheRoot)) throw error;
+    }
+    const pkgDir = join(partRoot, key);
+    const checked = await verifyTree(pkgDir, { want: verifiedHash, legacy });
+    if (checked.hash !== verifiedHash) throw new Error('缓存发布时暂存包哈希变化，拒绝安装');
+    warnings.push('扩展包缓存被占用，本次使用复核过的暂存包，未写入缓存');
+    return { pkgDir, partRoot }; // registry 按原流程复制，finally 只清理本次暂存目录。
+  }
+
   /** 目录体积（du 式递归，只用内置模块）。读不到按 0 算：清理不该因为一个坏目录失败。 */
   function dirBytes(p) {
     let items = [];
@@ -1721,7 +1743,7 @@ export function createExtMarket({
       const cacheRoot = pkgRootOf(key, want);
       usedPkgName = `${key}@${String(want).slice(0, 12)}`;
       /** 落位源必须是「目录名 = id」的那一层（`registry.install` 的 `expectedId`） */
-      const pkgDir = join(cacheRoot, key);
+      let pkgDir = join(cacheRoot, key);
       partRoot = `${cacheRoot}.part`;
 
       let verifiedHash = '';
@@ -1773,8 +1795,7 @@ export function createExtMarket({
         writePkgMeta(partRoot, { repo: repoNow, branch: branchNow, sha256: want, version: resolvedVersion, at: now() });
         /** 同名旧目录（哈希不符 / meta 坏了）先清掉，rename 才是干净的原子替换 */
         rmrfSync(cacheRoot);
-        fs.renameSync(partRoot, cacheRoot);
-        partRoot = '';
+        ({ pkgDir, partRoot } = await publishPackage({ partRoot, cacheRoot, key, verifiedHash, legacy, warnings }));
       }
       /**
        * 分级确认（2026-11-14 全放开配套）。
@@ -1841,7 +1862,7 @@ export function createExtMarket({
         installedAt: now(),
       };
       /**
-       * 落位源直接用缓存目录的 `<id>/` 那层：`registry.install()` 是 `cpSync`
+       * 落位源取缓存或经复核的暂存目录的 `<id>/` 那层：`registry.install()` 是 `cpSync`
        * 拷出来，缓存本身不动 —— 所以同一条目可以被「确认」这一步、乃至下一次
        * 重装反复复用，直到被 `sweepPkg()` 回收。
        */

@@ -12,6 +12,7 @@
  *   8. 请求与 effect（概览挂载只发 1 次 /usage?days=90 + 1 次 /chats；切换范围不新增请求）
  *   9. 回归/无新依赖（host.ts 无新路由、package 零运行依赖、ext-docs:check 绿、client-render 绿）
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -605,7 +606,7 @@ test('T8 请求与 effect：概览挂载只发 1 次 /usage?days=90 + 1 次 /cha
     assert.equal(calls.length, 2, '切回 7 天不发请求');
 
     // 源码约束：只有一个 /usage?days=90 与一个 /usage?days=7（ContextTab），无其它 days
-    const src = read('client-src/client.ts');
+    const src = readClientSource('client-src/client.ts');
     assert.equal((src.match(/get\('\/usage/g) || []).length, 2, "get('/usage 仍 2 处");
     assert.equal((src.match(/\/usage\?days=90/g) || []).length, 1);
     assert.equal((src.match(/\/usage\?days=7/g) || []).length, 1);

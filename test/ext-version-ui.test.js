@@ -7,11 +7,12 @@
  * 保留 version）、降级二次确认与文案、当前版本重装 force、不兼容/已撤回禁用。
  */
 
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const CLIENT = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT = readClientSource('client-src/client.ts');
 const BUILT = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
 
 const MARKET_START = CLIENT.indexOf('marketShown.map((x)');

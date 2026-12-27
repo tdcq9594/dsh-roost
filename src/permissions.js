@@ -148,24 +148,23 @@ function unreadablePlanFailure(reason) {
  * @returns {{ok:true, schemas:any[], via:'schemas'|'getAll'} | {ok:false, code:string, reason:string}}
  */
 export function readToolSchemas(tools, { scope } = {}) {
-    if (!tools || (typeof tools.schemas !== 'function' && typeof tools.getAll !== 'function')) {
-        return { ok: false, code: TOOL_LIST_UNREADABLE, reason: '这个 agent 的 tools 服务既没有 schemas() 也没有 getAll()（版本差异）' };
-    }
-    if (typeof tools.schemas === 'function') {
-        try {
-            return { ok: true, schemas: tools.schemas(), via: 'schemas' };
-        }
-        catch (e) {
-            return { ok: false, code: TOOL_LIST_UNREADABLE, reason: `读不到工具清单：${e?.message || e}` };
-        }
-    }
     try {
-        const list = scope !== undefined && scope !== null ? tools.getAll(scope) : tools.getAll();
-        return { ok: true, schemas: list, via: 'getAll' };
+        if (typeof tools?.schemas === 'function')
+            return { ok: true, schemas: tools.schemas(), via: 'schemas' };
+        if (typeof tools?.getAll !== 'function') {
+            return { ok: false, code: TOOL_LIST_UNREADABLE, reason: '这个 agent 的 tools 服务既没有 schemas() 也没有 getAll()（版本差异）' };
+        }
+        const schemas = scope == null ? tools.getAll() : tools.getAll(scope);
+        return { ok: true, schemas, via: 'getAll' };
     }
     catch (e) {
         return { ok: false, code: TOOL_LIST_UNREADABLE, reason: `读不到工具清单：${e?.message || e}` };
     }
+}
+function schemaName(item) {
+    if (typeof item === 'string')
+        return item;
+    return String(item?.name ?? item?.tool?.name ?? item?.function?.name ?? '');
 }
 /**
  * 读工具名集合（兼容层），实际清单非空后才并入 `extraNames`（167 工具折叠的预知 deferred 名）。
@@ -184,45 +183,221 @@ export function listToolNames(tools, { extraNames = [], scope } = {}) {
     const read = readToolSchemas(tools, { scope });
     if (!read.ok)
         return read;
-    const have = new Set();
-    for (const item of Array.isArray(read.schemas) ? read.schemas : []) {
-        const n = typeof item === 'string'
-            ? item
-            : String(item?.name ?? item?.tool?.name ?? item?.function?.name ?? '');
-        if (n)
-            have.add(n);
-    }
+    const list = Array.isArray(read.schemas) ? read.schemas : [];
+    const have = new Set(list.map(schemaName).filter(Boolean));
     if (!have.size)
         return { ok: false, code: TOOL_LIST_UNREADABLE, reason: `DSH 报不出工具清单（${read.via}() 是空的）` };
     if (Array.isArray(extraNames))
-        for (const n of extraNames)
-            if (n)
-                have.add(String(n));
+        extraNames.filter(Boolean).forEach(n => have.add(String(n)));
     return { ok: true, names: [...have] };
 }
-/**
- * 给 `tools` 服务绑定作用域：`getAll()` 无参时自动传 `scope`，其余方法转发。
- *
- * 为什么需要：`restrictTurnTools` 里 `planDenyTools(t, ...)` / `planNoToolsDeny(t)`
- * 等既有两参调用形状必须保留（既有切片断言），而 `getAll` 需要 agent 作用域。
- * 绑定后的 `t` 与原始服务同形（有 schemas 才有 schemas、有 getAll 才有 getAll、
- * 有 restrict 才有 restrict），转发时保持原服务作 receiver。
- *
- * @param {object} tools agent 的 tools 服务
- * @param {object} [scope] agent（DSH ScopeKey）
- * @returns {object}
- */
+/** 纯清单适配器只转发。可注册或执行的服务必须能同时约束声明与执行。 */
 export function bindToolScope(tools, scope) {
-    if (!tools || scope === undefined || scope === null)
+    if (!tools || scope == null)
         return tools;
+    if (localScopes.has(scope) || exposesTools(tools) || typeof scope.followup === 'function')
+        return scopedView(tools, scope);
     const view = {};
     if (typeof tools.schemas === 'function')
         view.schemas = (...args) => tools.schemas(...args);
     if (typeof tools.getAll === 'function')
-        view.getAll = (...args) => (args.length ? tools.getAll(...args) : tools.getAll(scope));
+        view.getAll = (...args) => tools.getAll(...(args.length ? args : [scope]));
     if (typeof tools.restrict === 'function')
-        view.restrict = (...args) => tools.restrict(...args);
+        view.restrict = filter => tools.restrict(filter);
     return view;
+}
+function exposesTools(tools) {
+    return ['register', 'include', 'get', 'execute'].some(key => typeof tools[key] === 'function');
+}
+function requireToolApi(tools, agent) {
+    for (const method of ['include', 'getAll', 'get', 'restrict', 'guard']) {
+        if (typeof tools?.[method] !== 'function')
+            throw new Error('工具权限不兼容：缺少 tools.' + method);
+    }
+    if (typeof agent.ctx.on !== 'function')
+        throw new Error('工具权限不兼容：无法监听 tools/change');
+}
+const localScopes = new WeakMap();
+function scopeFor(agent) {
+    if (!localScopes.has(agent))
+        localScopes.set(agent, { owned: new Map(), masks: new Set() });
+    return localScopes.get(agent);
+}
+function permitsName(mask, name) {
+    if (mask.denied.has(name))
+        return false;
+    return mask.entries.has(name) || mask.deferred.has(name);
+}
+export function turnToolAllowed(agent, name) {
+    const state = localScopes.get(agent);
+    if (!state)
+        return true;
+    try {
+        requireToolApi(agent.ctx.tools, agent);
+        return [...state.masks].every(mask => permitsName(mask, name));
+    }
+    catch {
+        return false;
+    }
+}
+function permitsEntry(mask, state, tool) {
+    if (!tool || !permitsName(mask, tool.name))
+        return false;
+    const expected = mask.entries.get(tool.name) ?? state.owned.get(tool.name);
+    return expected === tool;
+}
+function toolSource(state, tool) {
+    // 无作用域的内部冲突检查始终需要看到已占用的名字。
+    const visible = scope => scope === undefined || [...state.masks].every(mask => permitsEntry(mask, state, tool));
+    return {
+        get: (key, scope) => key === tool.name && visible(scope) ? tool : undefined,
+        getAll: scope => visible(scope) ? [tool] : [],
+    };
+}
+function registerScopedTool(agent, state, tool) {
+    const tools = agent.ctx.tools;
+    requireToolApi(tools, agent);
+    const name = tool?.name;
+    if (!name || state.owned.has(name))
+        throw new Error('工具名为空或重复：' + name);
+    // include 同步触发 tools/change，监听器此时就要能辨认合法的延迟定义。
+    state.owned.set(name, tool);
+    try {
+        const off = tools.include(toolSource(state, tool));
+        let active = true;
+        return () => {
+            if (!active)
+                return;
+            off();
+            active = false;
+            state.owned.delete(name);
+        };
+    }
+    catch (error) {
+        state.owned.delete(name);
+        throw error;
+    }
+}
+/** 只给宿主注册函数使用。缺少 include 时不把原始注册器交给调用方。 */
+export function toolRegistrationAgent(agent) {
+    const state = scopeFor(agent);
+    const tools = {
+        getAll: () => agent.ctx.tools.getAll(agent),
+        register: tool => registerScopedTool(agent, state, tool),
+    };
+    return { ctx: { tools } };
+}
+function verifyEntries(tools, agent, allowed) {
+    for (const tool of tools.getAll(agent)) {
+        if (!allowed(tool))
+            throw new Error('工具限制未生效或定义已更换：' + tool?.name);
+    }
+}
+function verifyDenied(tools, agent, denied) {
+    // get 与 getAll 可能由不同的来源实现，不能靠声明消失推断执行必被拒绝。
+    for (const name of denied) {
+        if (tools.get(name, agent))
+            throw new Error('工具执行限制未生效：' + name);
+    }
+}
+function removeMask(state, mask, releases) {
+    if (!state.masks.delete(mask))
+        return;
+    const errors = [];
+    // 先摘监听再撤销 restrict，避免把合法恢复误判为新注册。
+    for (const off of releases) {
+        try {
+            off();
+        }
+        catch (error) {
+            errors.push(error);
+        }
+    }
+    if (errors.length)
+        throw new AggregateError(errors, '工具限制释放失败');
+}
+// 用 restrict 自身的同步变更验证监听链。监听缺失时不能靠初始清单判定整轮安全。
+function watchEntries(agent, verify) {
+    let observed = false;
+    let active = false;
+    const off = agent.ctx.on('tools/change', () => {
+        observed = true;
+        if (active)
+            verify();
+    });
+    return {
+        off,
+        activate() {
+            if (!observed)
+                throw new Error('工具权限不兼容：未收到同步 tools/change');
+            verify();
+            active = true;
+        },
+    };
+}
+function executionGuard(tools, agent, allowed) {
+    return exec => {
+        // 内核已判为 UNKNOWN_TOOL 的调用没有 definition，保留原生错误码。
+        if (!exec.definition && !tools.get(exec.name, agent))
+            return;
+        if (!allowed(exec.definition))
+            return '本轮未授权工具：' + exec.name;
+    };
+}
+function installMask(tools, agent, state, mask) {
+    const allowed = tool => permitsEntry(mask, state, tool);
+    const releases = [];
+    function track(off) {
+        if (typeof off !== 'function')
+            throw new Error('工具权限不兼容：缺少撤销句柄');
+        releases.push(off);
+    }
+    state.masks.add(mask);
+    const release = () => removeMask(state, mask, releases);
+    try {
+        const watcher = watchEntries(agent, () => verifyEntries(tools, agent, allowed));
+        track(watcher.off);
+        track(tools.restrict({ deny: [...mask.denied] }));
+        watcher.activate();
+        verifyDenied(tools, agent, mask.denied);
+        track(tools.guard(executionGuard(tools, agent, allowed)));
+        return release;
+    }
+    catch (error) {
+        release();
+        throw error;
+    }
+}
+function scopedView(tools, agent) {
+    const state = scopeFor(agent);
+    try {
+        requireToolApi(tools, agent);
+    }
+    catch (error) {
+        const unavailable = () => { throw error; };
+        return { getAll: unavailable, restrict: unavailable, failure: unreadablePlanFailure(error.message) };
+    }
+    let entries;
+    const getAll = () => {
+        const list = tools.getAll(agent);
+        entries = new Map(list.map(tool => [tool.name, tool]));
+        return list;
+    };
+    function restrict({ deny }, deferred = []) {
+        if (!entries)
+            getAll();
+        return installMask(tools, agent, state, { entries, denied: new Set(deny), deferred: new Set(deferred) });
+    }
+    // 即便池中暂时没有需移除的工具，仍须禁止在策略计算后直接追加新定义。
+    function seal(deferred = []) {
+        try {
+            return { ok: true, nothing: true, off: restrict({ deny: [] }, deferred), names: [] };
+        }
+        catch (error) {
+            return { ok: false, fatal: true, reason: String(error) };
+        }
+    }
+    return { getAll, restrict, seal };
 }
 /**
  * 算出「这些名字里，当前实际挂着的有哪些」。

@@ -12,6 +12,7 @@
  *   8. includeHidden 保留 hidden/aliasOf、去重不重复、>500 截断并标 truncated/total；
  *   9. 安全：白名单映射，截断上限，不透传 secret/path 等额外字段。
  */
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
@@ -407,7 +408,7 @@ test('T6 POST /commands/save 提交 framework: key → 404 unknown_command，不
 /* ---------------- 7. 面板渲染契约（源码 + 产物） ---------------- */
 
 test('T7 面板 CommandsTab：只读区渲染且无编辑/禁用入口，旧框架显示只读说明', () => {
-  const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const src = readClientSource('client-src/client.ts');
   const built = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   const start = src.indexOf('function CommandsTab(');
   const end = src.indexOf('function ConfigTab(', start);

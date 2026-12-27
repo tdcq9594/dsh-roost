@@ -6,6 +6,7 @@
  * 的 sel 与用量回调；面板 UI 静态断言；host 接线与文档同步。
  */
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -647,7 +648,7 @@ test('007-14 host 接线：handleTurn 先转述再投递（images: turnImages）
 });
 
 test('007-15 面板 UI 静态：模型页有「看图模型」下拉（跟随聊天模型 / 能看图提示 / 失效项 / 警告 / 保存载荷）', () => {
-  const ts = readRepo('client-src/client.ts');
+  const ts = readClientSource('client-src/client.ts');
   const js = readRepo('client/client.js');
   for (const [label, src] of [['client-src/client.ts', ts], ['client/client.js', js]]) {
     assert.ok(src.includes("row('看图模型'"), `${label} 缺「看图模型」行`);

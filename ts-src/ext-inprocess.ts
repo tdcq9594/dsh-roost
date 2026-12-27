@@ -1054,152 +1054,138 @@ export function isInProcessWarm(id) {
   return Boolean(rec?.actions);
 }
 
-/**
- * 读一次 inprocess 上下文（**同步**）。
- *
- * 扩展在 `createActions()` 返回的对象里实现一个 `__context({ chatId, userText })`
- * 就能参与每轮注入——返回字符串，宿主拼进 system prompt 的 order 895 那段。
- *
- * 为什么用 `__context` 这个保留名而不是新开一个导出：动作表和上下文都从
- * 同一个 `createActions()` 出来，扩展只写一个入口、宿主只走一条加载路径，
- * 也就不存在「两个入口的 config 是不是同一份」这种问题。
- *
- * 三道防线：
- *   · 没预热过（或预热失败）→ 空串，不阻塞对话；
- *   · 扩展写成 async（返回 Promise）→ 也当空串，绝不让 Promise 混进同步链路；
- *   · 抛错 → 吞掉并返回空串，注入失败不该影响她正常回话。
- *
- * @returns {string} 已经按单段上限截断
- */
-export function readInProcessContext(id, { chatId = '', userText = '' }: any = {}) {
-  const rec = cache.get(id);
-  /**
-   * 脚本没声明 `context:inject` → **连调都不调**（任务 032）。
-   *
-   * 判据取自缓存里上次 `ensureActions` 记下的形态：这里是同步链路，
-   * 没法现读清单。存量扩展 `rec.script === false`，这条路完全不走，
-   * 行为与改动前一致。
-   *
-   * 为什么不「调用后丢弃返回值」：`__context` 是扩展代码，调用本身就可能
-   * 有副作用（写文件、发请求）。没授权就不该让它跑。
-   */
-  if (rec?.script && !hasPerm(rec.perms, 'context:inject')) return '';
-  /** worker 形态（C1b PR1/PR2）：只做同步捞，预取在 onInbound 里接线 */
-  if (rec?.worker) {
-    const key = contextKeyOf(chatId, userText);
-    const out = rec.worker.readContextSync(key);
-    const k = `${String(id)}\x1f${key}`;
-    if (typeof out === 'string' && out) {
-      stats.hit++;
-      const at = ctxSentAt.get(k);
-      if (at !== undefined) {
-        stats.samples.push(Date.now() - at);
-        while (stats.samples.length > 50) stats.samples.shift();
-      }
-      return out.length > MAX_CONTEXT_CHARS ? out.slice(0, MAX_CONTEXT_CHARS) : out;
-    }
-    if (ctxSentAt.has(k)) stats.miss++;
-    else stats.cold++;
+function readWorkerContext(worker, id, key) {
+  const out = worker.readContextSync(key);
+  const at = ctxSentAt.get(`${String(id)}\x1f${key}`);
+  if (typeof out !== 'string' || !out) {
+    if (at === undefined) stats.cold++;
+    else stats.miss++;
     return '';
   }
-  const fn = rec?.actions?.__context;
-  if (typeof fn !== 'function') return '';
+  stats.hit++;
+  if (at !== undefined) {
+    stats.samples.push(Date.now() - at);
+    while (stats.samples.length > 50) stats.samples.shift();
+  }
+  return out;
+}
+
+function readActionContext(actions, chatId, userText) {
   try {
+    // 读取访问器本身也会进入扩展代码。
+    const fn = actions?.__context;
+    if (typeof fn !== 'function') return '';
     const out = fn({ chatId: String(chatId ?? ''), userText: String(userText ?? '') });
-    /**
-     * 返回 thenable 说明扩展把 `__context` 写成了 async —— 这里**必须接住它的
-     * rejection**。Node 22 默认 `--unhandled-rejections=throw`，一个异步抛错
-     * 会把整个宿主进程带下去（2026-12-04 对抗测试实测：`node probe3b.mjs`
-     * 直接 EXIT=1，而仓库里没有任何 `unhandledRejection` 监听）。
-     * 光判断「不是字符串就返回空」是不够的——Promise 被丢弃时拒绝无人接。
-     */
-    if (out && typeof out.then === 'function') {
-      try { out.then(() => {}, () => {}); } catch { /* then 本身抛了也只能算了 */ }
+    // 同步链路不等待 async 扩展，但必须接住拒绝，避免 Node 默认策略终止宿主。
+    if (typeof out?.then === 'function') {
+      out.then(() => {}, () => {});
       return '';
     }
-    if (typeof out !== 'string') return '';
-    return out.length > MAX_CONTEXT_CHARS ? out.slice(0, MAX_CONTEXT_CHARS) : out;
+    return typeof out === 'string' ? out : '';
   } catch {
     return '';
   }
 }
 
 /**
- * 跑一个动作。
- *
+ * 同步读取已预热的动作表或 worker 预取结果。无缓存、异步返回和扩展异常均为空串。
+ * 与动作共用 createActions 实例和配置，读上下文不触发加载。
+ */
+export function readInProcessContext(id, { chatId = '', userText = '' }: any = {}) {
+  const rec = cache.get(id);
+  // 未授予 context:inject 时连访问器都不能读，避免扩展副作用。
+  if (rec?.script && !hasPerm(rec.perms, 'context:inject')) return '';
+  const out = rec?.worker
+    ? readWorkerContext(rec.worker, id, contextKeyOf(chatId, userText))
+    : readActionContext(rec?.actions, chatId, userText);
+  return out.slice(0, MAX_CONTEXT_CHARS);
+}
+
+/**
+ * Promise.race 只停止等待。按动作表实例隔离超时后仍在执行的动作，直至所有
+ * 已超时调用结算；不把超时误作「没实现」再投递给 MCP。重建动作表自然换代。
+ */
+const overdues = new WeakMap<object, Map<string, number>>();
+
+function trackOverdue(actions, action, pending) {
+  const counts = overdues.get(actions) ?? new Map<string, number>();
+  overdues.set(actions, counts);
+  counts.set(action, (counts.get(action) ?? 0) + 1);
+  const release = () => {
+    const remaining = counts.get(action) - 1;
+    if (remaining) counts.set(action, remaining);
+    else counts.delete(action);
+  };
+  void pending.then(release, release);
+}
+
+async function runLocalAction(actions, action, payload, timeoutMs) {
+  if (overdues.get(actions)?.has(action)) {
+    throw Object.assign(new Error(`动作 ${action} 上次超时后仍在执行`), { code: 'E_ACTION_STILL_RUNNING' });
+  }
+  const fn = actions[action];
+  if (typeof fn !== 'function') return { handled: false };
+
+  const waitMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
+  const pending = Promise.resolve().then(() => fn(payload ?? {}));
+  let timer;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      trackOverdue(actions, action, pending);
+      const error = new Error(`动作 ${action} 超过 ${Math.round(waitMs / 1000)} 秒没返回`);
+      reject(Object.assign(error, { code: 'E_ACTION_TIMEOUT' }));
+    }, waitMs);
+  });
+  try {
+    const result = await Promise.race([pending, timeout]);
+    return { handled: true, result };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function runWorkerAction(rec, { action, payload, timeoutMs, config, secrets, env, cfg }) {
+  if (!rec?.worker || !rec.remoteActions?.has(action)) return { handled: false };
+  // maxQueue 只拒绝，不排队。未显式指定超时则由 worker 的 limits.actionMs 兜底。
+  const limit = Number(cfg?.scripts?.limits?.maxQueue);
+  const maxQueue = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 4;
+  if (rec.worker.pendingCount() >= maxQueue) return { handled: false, reason: '队列已满' };
+  return rec.worker.runAction(action, payload, {
+    ...(Number(timeoutMs) > 0 ? { timeoutMs: Number(timeoutMs) } : {}),
+    config, secrets, env,
+  });
+}
+
+function scopeDisposed(rec) {
+  return rec?.scope && rec.scope.state !== 'active';
+}
+
+/**
+ * 跑一个动作。未实现可由调用方回落到 MCP 队列，已执行后超时必须抛错。
  * @returns {Promise<{handled:boolean, result?:any, reason?:string}>}
- *   `handled:false` 表示这个动作模块没实现（或没导出 createActions），
- *   调用方应当回落到 MCP 队列 —— 两种形态可以混着用。
  */
 export async function runInProcessAction({
   id, root, entry, action, payload = null,
   config = {}, secrets = {}, env = {}, log = () => {}, timeoutMs = 0,
-  /** 宿主内部「系统会话轮次」：让进程内扩展像 aurabot 那样直接跑一轮模型 */
-  systemTurn = null,
-  /** 单文件脚本（任务 032）：见 `ensureActions` 的同名参数 */
-  script = false, perms = null, dataDir = '', host = {}, cfg = null,
-  /** 执行形态（C1b PR1）：默认 'inprocess'；不传时下面现有路径逐字不变 */
-  runtime = 'inprocess',
-  /** 037：扩展事件钩子注册表（宿主对进程内扩展传入；脚本不传） */
-  hookRegistry = null,
-  /** 048：扩展可用性判据 / 工厂初始化超时（透传给 ensureActions） */
-  isActive = null, factoryTimeoutMs = 10_000,
+  systemTurn = null, script = false, perms = null, dataDir = '', host = {}, cfg = null,
+  runtime = 'inprocess', hookRegistry = null, isActive = null, factoryTimeoutMs = 10_000,
 }: any = {}) {
   if (!id || !root || !entry) return { handled: false, reason: '缺参数' };
-  /** 054：停用护栏（与 ensureActions 同口径，返回 handled:false） */
   if (cfg?.scripts?.perScript?.[String(id)]?.disabled === true) {
     return { handled: false, reason: '脚本已停用（面板可重试）' };
   }
-  /** U68：作用域已释放则拒绝（失败关闭，不悄悄重建） */
-  const before = cache.get(id);
-  if (before?.scope && before.scope.state !== 'active') {
-    return { handled: false, reason: '扩展资源作用域已释放（E_SCOPE_DISPOSED）' };
-  }
-  if (runtime === 'worker') {
-    const loaded = await ensureActions({
-      id, root, entry, config, secrets, env, log, systemTurn,
-      script, perms, dataDir, host, cfg, runtime, hookRegistry, isActive, factoryTimeoutMs,
-    });
-    if (!loaded.ok) return { handled: false, reason: loaded.reason };
-    const rec = cache.get(id);
-    if (!rec?.worker) return { handled: false };
-    if (!rec.remoteActions || !rec.remoteActions.has(action)) return { handled: false };
-    /** 054：maxQueue 只做拒绝（不排队），在途 >= maxQueue 直接 handled:false */
-    const maxQueueRaw = Number(cfg?.scripts?.limits?.maxQueue);
-    const maxQueue = Number.isFinite(maxQueueRaw) && maxQueueRaw > 0 ? Math.floor(maxQueueRaw) : 4;
-    if (rec.worker.pendingCount() >= maxQueue) {
-      return { handled: false, reason: '队列已满' };
-    }
-    /** 没显式传 timeoutMs 时交给 worker 宿主按 `limits.actionMs` 兜底（053b） */
-    return await rec.worker.runAction(action, payload, {
-      ...(Number(timeoutMs) > 0 ? { timeoutMs: Number(timeoutMs) } : {}),
-      config, secrets, env,
-    });
-  }
+  // U68：释放后禁止懒建；异步加载期间也可能释放，调用本地动作前再查一次。
+  const disposed = { handled: false, reason: '扩展资源作用域已释放（E_SCOPE_DISPOSED）' };
+  if (scopeDisposed(cache.get(id))) return disposed;
   const loaded = await ensureActions({
     id, root, entry, config, secrets, env, log, systemTurn,
-    script, perms, dataDir, host, cfg, hookRegistry, isActive, factoryTimeoutMs,
+    script, perms, dataDir, host, cfg, runtime, hookRegistry, isActive, factoryTimeoutMs,
   });
   if (!loaded.ok) return { handled: false, reason: loaded.reason };
   const rec = cache.get(id);
-  if (rec?.scope && rec.scope.state !== 'active') {
-    return { handled: false, reason: '扩展资源作用域已释放（E_SCOPE_DISPOSED）' };
+  if (runtime === 'worker') {
+    return runWorkerAction(rec, { action, payload, timeoutMs, config, secrets, env, cfg });
   }
-
-  const fn = loaded.actions[action];
-  if (typeof fn !== 'function') return { handled: false };
-
-  const waitMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
-  let timer = null;
-  try {
-    const out = await Promise.race([
-      Promise.resolve().then(() => fn(payload ?? {})),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`动作 ${action} 超过 ${Math.round(waitMs / 1000)} 秒没返回`)), waitMs);
-      }),
-    ]);
-    return { handled: true, result: out };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  if (scopeDisposed(rec)) return disposed;
+  return runLocalAction(loaded.actions, action, payload, timeoutMs);
 }

@@ -14,7 +14,7 @@ import os from 'node:os';
 import { join } from 'node:path';
 
 import {
-  createApiV1, V1_ROUTES, V1_SCOPES, V1_IMPLEMENTED_HOOKS, V1_BUILTIN_ROUTES,
+  createApiV1, V1_ROUTES, V1_SCOPES, V1_IMPLEMENTED_HOOKS, V1_BUILTIN_ROUTES, MAX_BODY_BYTES, IDEMPOTENT_TTL_MS,
   V1_DESIGNED_OFF, isRouteImplemented, isRouteDesignedOff,
 } from '../src/api-v1.js';
 import { createClientStore, createExtSecrets, createExtRegistry, EXT_KIND } from '../src/ext-registry.js';
@@ -74,6 +74,26 @@ function call(api, method, path, { token, body = {}, headers = {} } = {}) {
 }
 
 // ---------------------------------------------------------------- 3.1 鉴权骨架
+
+test('turn-request：主动权限先于业务，来源取自令牌，普通幂等缓存不能冒充受控回合', async (t) => {
+  const seen = [];
+  const f = fixture(t, { hooks: {
+    'turn-request': ({ client }) => {
+      seen.push(client.extId);
+      return { status: 202, body: { ok: true, state: 'review' } };
+    },
+  } });
+  const route = '/v1/turn-request';
+  const opt = { token: f.issued.token, body: { requestId: 'shared' } };
+  const c = f.store.get('ext:bili');
+  f.store.add({ ...c, scopes: ['message:write'] });
+  assert.equal((await call(f.api, 'POST', route, opt)).status, 403);
+  f.store.add({ ...c, scopes: ['proactive:write', 'message:write', 'agent:write'] });
+  await call(f.api, 'GET', '/v1/whoami', { token: opt.token, headers: { 'x-request-id': 'shared' } });
+  assert.equal((await call(f.api, 'POST', route, opt)).status, 202);
+  assert.deepEqual(seen, ['bili']);
+  assert.equal(isRouteImplemented('POST /v1/turn-request'), true);
+});
 
 test('G3-1 401：无 Bearer / 错令牌 / 已禁用客户端，且记 ext.auth_failed 审计', async (t) => {
   const f = fixture(t);
@@ -165,6 +185,95 @@ test('G3-2b agent.* 必须 agent:write：零 scope 客户端被挡，授权客�
   f.store.add({ ...ext2, scopes: [...(ext2.scopes || []), 'say:write'] });
   const say = await call(f.api, 'POST', '/v1/say', { token: f.issued.token });
   assert.notEqual(say.status, 403, '扩展令牌不该再被身份硬隔离挡下');
+});
+
+test('敏感写逐路由核对：仅精确 scope 生效，confirm 和试运行不能代替授权', async (t) => {
+  const cases = [
+    ['/v1/config', 'config:write', 'config.patch'],
+    ['/v1/group/mute', 'group:write', 'group.mute'],
+    ['/v1/group/kick', 'group:write', 'group.kick'],
+    ['/v1/ext.data.write', 'state:write', 'ext.data.write'],
+  ];
+  const seen = [], denied = [];
+  const hooks = Object.fromEntries(cases.map(([, , hook]) => [hook, async ({ client }) => {
+    seen.push([client.extId, hook]);
+    return { body: { ok: true } };
+  }]));
+  const f = fixture(t, { hooks, onReject: e => denied.push(e) });
+  const client = f.store.get('ext:bili');
+  for (const [path, scope, hook] of cases) {
+    assert.deepEqual(V1_ROUTES['POST ' + path], { scope, hook });
+    const req = { token: f.issued.token, body: { confirm: true, dryRun: true, requestId: 'shared' } };
+    f.store.add({ ...client, scopes: [scope] });
+    assert.equal((await call(f.api, 'POST', path, req)).status, 200);
+    assert.equal((await call(f.api, 'POST', path, req)).status, 200);
+    f.store.add({ ...client, scopes: V1_SCOPES.filter(s => s !== scope) });
+    assert.equal((await call(f.api, 'POST', path, req)).status, 403, '已缓存的结果也须重新授权');
+  }
+  assert.deepEqual(seen, cases.map(([, , hook]) => ['bili', hook]));
+  assert.equal(denied.length, cases.length);
+});
+
+test('错误的字符串 scopes 不能靠子串命中敏感写权限', async (t) => {
+  const f = fixture(t, {
+    clientStore: { verify: () => ({ id: 'bad', scopes: 'not-config:write', enabled: true }) },
+    hooks: { 'config.patch': async () => ({ body: { ok: true } }) },
+  });
+  const res = await call(f.api, 'POST', '/v1/config', { token: f.issued.token });
+  assert.equal(res.status, 403);
+});
+
+test('幂等键区分客户端和扩展，正文优先于请求头，重复命中不续期', async (t) => {
+  let clock = 1000;
+  let calls = 0;
+  const client = { id: 'client:1', extId: 'alpha', scopes: ['config:write'] };
+  const f = fixture(t, {
+    now: () => clock,
+    clientStore: { verify: () => client },
+    hooks: { 'config.patch': async () => ({ status: 201, body: { n: ++calls } }) },
+  });
+  const write = async (requestId, header = 'id:1') => {
+    const result = await call(f.api, 'POST', '/v1/config', {
+      token: f.issued.token, body: { requestId }, headers: { 'x-request-id': header },
+    });
+    assert.equal(result.status, 201);
+    return result.body.n;
+  };
+  assert.equal(await write('id:1', 'other'), 1);
+  clock += IDEMPOTENT_TTL_MS;
+  assert.equal(await write(''), 1);
+  clock++;
+  assert.equal(await write(null), 2);
+  client.extId = 'beta';
+  assert.equal(await write('id:1'), 3);
+  client.id = 'client:2';
+  assert.equal(await write('id:1'), 4);
+  assert.equal(await write('id:1'), 4);
+  assert.equal(f.api.stats().idempotentEntries, 3);
+});
+
+test('先鉴权再读 POST，坏 JSON、过大请求和已写流都不进回执缓存', async (t) => {
+  const client = { id: 'stream', scopes: [] };
+  let calls = 0;
+  const f = fixture(t, {
+    clientStore: { verify: () => client },
+    hooks: { 'config.patch': async ({ res }) => { calls++; res.headersSent = true; } },
+  });
+  const post = (readJson) => f.api.handle(
+    { method: 'POST', headers: { authorization: 'Bearer test', 'x-request-id': 'same' } },
+    {}, new URL('http://127.0.0.1/v1/config'), { readJson, send: (status, body) => [status, body.error] },
+  );
+  assert.deepEqual(await post(() => assert.fail('越权请求不能读正文')), [403, 'forbidden']);
+  client.scopes = ['config:write'];
+  assert.deepEqual(await post(limit => {
+    assert.equal(limit, MAX_BODY_BYTES);
+    return { error: 'too_large' };
+  }), [413, 'request_too_large']);
+  assert.deepEqual(await post(() => ({ error: 'bad' })), [400, 'invalid_json']);
+  assert.equal(calls, 0);
+  assert.equal(await post(() => ({ value: {} })), undefined);
+  assert.equal(calls, 1);
+  assert.equal(f.api.stats().idempotentEntries, 0);
 });
 
 test('G3-4 requestId 幂等：重复请求不重复执行 hook，返回首次结果', async (t) => {

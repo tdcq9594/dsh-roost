@@ -11,8 +11,10 @@
  *      查 /mind（st.hits 与 memoryDynamicText）与 /memory/recall-preview（dry 原始召回）。
  */
 
+import { applyOfflineHost } from './offline-host.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -382,7 +384,7 @@ async function bootInboundHost(markerText) {
     id: 'a1',
     ctx: {
       systemPrompt: { context: noopOff },
-      tools: { schemas: () => [{ name: 'qq_send' }], restrict: noopOff, register: noopOff },
+      ...toolScope(['qq_send']),
     },
   };
   const svc = {
@@ -404,7 +406,7 @@ async function bootInboundHost(markerText) {
     dir,
   };
   const host = await import(`../src/host.js?b264=${Date.now()}-${Math.random()}`);
-  host.apply(ctx);
+  applyOfflineHost(host, ctx);
 
   const call = async (path, { method = 'GET', body = undefined } = {}) => {
     const key = `/roost/api${String(path).split('?')[0]}`;

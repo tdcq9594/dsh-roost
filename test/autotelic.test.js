@@ -1,4 +1,5 @@
 // 自驱引擎：账本链要能验、闸门要能拦、失败要能卡住、默认必须关着。
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
@@ -582,7 +583,7 @@ test('不做 presetIdOverride 假控件：我方 DSH 宿主没有 preset 机制'
   const src = readFileSync(join(import.meta.dirname, '..', 'ts-src', 'autotelic.ts'), 'utf8')
   const cfgSrc = readFileSync(join(import.meta.dirname, '..', 'ts-src', 'config.ts'), 'utf8')
   const host = readFileSync(join(import.meta.dirname, '..', 'ts-src', 'host.ts'), 'utf8')
-  const ui = readFileSync(join(import.meta.dirname, '..', 'client-src', 'client.ts'), 'utf8')
+  const ui = readClientSource('client-src/client.ts')
   for (const [name, text] of [['autotelic', src], ['config', cfgSrc], ['host', host], ['client', ui]]) {
     assert.ok(!/presetIdOverride/.test(text), `${name} 不该有 presetIdOverride（preset 是 Cordis 的概念，我方 DSH 没有）`)
   }

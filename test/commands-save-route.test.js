@@ -503,7 +503,7 @@ function makeRoostMock() {
       }
       if (method === 'ext.register') {
         state.lastRegister = params;
-        return jsonRes({ ok: true, data: { renamed: [], rejected: [] } });
+        return jsonRes({ ok: true, data: { renamed: state.renamed ?? [], rejected: [] } });
       }
       if (method === 'roles.resolve') {
         if (state.failRoles) return jsonRes({ ok: false, error: { message: 'roles boom', code: 'ERR' } }, 500);
@@ -536,6 +536,43 @@ async function waitFor(fn, { timeout = 3000, label = '条件' } = {}) {
   }
   throw new Error(`等待超时：${label}`);
 }
+
+test('命令回执：重名后的触发词仍查原命令权限、冷却，伪造或过期改名不生效', async (t) => {
+  const mock = makeRoostMock();
+  mock.state.renamed = [{ plugin: 'dsh', from: 'model', to: 'dsh-model' }];
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = mock.fetchMock;
+  const h = await bootHost({ cfg: { commands: { enabled: true, overrides: {
+    'host:model': { authorities: [4, 5], cooldownSec: 30 },
+  } } } });
+  t.after(async () => {
+    await h.call('/config', { method: 'POST', body: { roostHost: { enabled: false } } });
+    mock.close();
+    h.off?.();
+    globalThis.fetch = savedFetch;
+  });
+  await h.call('/config', { method: 'POST', body: {
+    roostHost: { enabled: true, url: 'http://127.0.0.1:6807', token: 'tk', transport: 'sse' },
+  } });
+  await waitFor(() => mock.state.lastRegister);
+  const send = async (requestId, command) => {
+    mock.pushCommand({ requestId, target: 'host', name: 'model', msg: {
+      command, content: '/' + command, chat: { chatId: 'g1', kind: 'group' }, sender: { openid: 'u1' }, args: [],
+    } });
+    return (await waitFor(() => mock.replies.find((r) => r.requestId === requestId))).reply;
+  };
+  mock.state.roleBucket = 'member';
+  assert.match(await send('member', 'dsh-model'), /权限不够/);
+  mock.state.roleBucket = 'owner';
+  assert.match(await send('owner', 'dsh-model'), /本会话模型/);
+  assert.match(await send('alias', '模型'), /秒后才能再用/);
+  assert.match(await send('unknown', 'other-model'), /已被禁用/);
+  mock.state.renamed = [];
+  const first = mock.state.lastRegister;
+  await h.call('/commands/save', { method: 'POST', body: { key: 'host:effort', override: { aliases: ['思索'] } } });
+  await waitFor(() => mock.state.lastRegister !== first);
+  assert.match(await send('stale', 'dsh-model'), /已被禁用/);
+});
 
 test('宿主接线：extCatalog/reportExtCatalog 上报受禁用名/别名影响；保存后重报一次', async () => {
   const roostMock = makeRoostMock();

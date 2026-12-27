@@ -5,6 +5,7 @@
 // 「悄悄恢复了一个别的版本」这种事后很难追的情况。路由本身在 `apply()` 闭包里
 // 起不来，接线只能靠源码切片钉（和 `backup-wiring.test.js` 同一套做法）。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -57,7 +58,7 @@ test('版本提示：小版本差异说「基本兼容」，大版本差异说�
 /* ---------------- 接线：路由与入口都在，且各走各的路 ---------------- */
 
 const HOST = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
-const CLIENT = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT = readClientSource('client-src/client.ts');
 
 test('接线：两条路由都注册了，且上传那条走二进制接收而不是 readBody', () => {
   const atLocal = HOST.indexOf("route('/backup/restore-local'");

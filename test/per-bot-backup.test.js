@@ -3,6 +3,7 @@
  *
  * 全部用临时目录（mkdtempSync），不碰真实 ~/.dsh；每个用例结束还原 activeBotId。
  */
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -294,7 +295,7 @@ test('T19 per-bot 备份落点与清单隔离：bots/<id>/backups，根 backups 
 /* ---------------- T20 ---------------- */
 
 test('T20 面板源码：向导身份/迁移/回滚卡 + confirm 二次确认 + 备份页 per-bot 文案', () => {
-  const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const src = readClientSource('client-src/client.ts');
   for (const must of [
     "get('/per-bot/status')", "post(kind === 'migrate' ? '/per-bot/migrate' : '/per-bot/rollback'",
     'DSH_ROOST_BOT', 'MIGRATE', 'ROLLBACK', 'pbConfirmText',

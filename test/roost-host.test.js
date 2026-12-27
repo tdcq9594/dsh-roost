@@ -10,7 +10,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { fixedLocalTime, listenLoopback as withFake, waitFor } from './fixtures.js';
 
 import { createRoostHost, protocolAlive } from '../src/roost-host.js';
 import { createRoostHostChannel } from '../src/channel.js';
@@ -27,30 +27,6 @@ import { chatOf, speakerTag } from '../src/inbound.js';
 function json(res, body, code = 200) {
   res.writeHead(code, { 'content-type': 'application/json' });
   res.end(JSON.stringify(body));
-}
-
-/** 起一个假 roost，返回 baseUrl */
-async function withFake(t, handler) {
-  const srv = createServer(handler);
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  /**
-   * 收尾必须强制断开：SSE 是长连接，`server.close()` 会一直等它自己结束，
-   * 而客户端要等 host.stop() 才断——两边互等就死锁。
-   */
-  t.after(() => new Promise((r) => {
-    srv.closeAllConnections?.();
-    srv.close(() => r());
-  }));
-  return `http://127.0.0.1:${srv.address().port}`;
-}
-
-async function waitFor(fn, ms = 3000) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (fn()) return;
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  throw new Error('等待超时');
 }
 
 /* ------------------------------------------------------------------ */
@@ -234,12 +210,12 @@ test('SSE：收到 message 事件、记下 seq、注释行与心跳不捣乱', a
     // 故意不关：模拟真实长连接
   });
   const h = createRoostHost({ baseUrl: base, onMessage: (d) => seen.push(d.content) });
+  t.after(() => h.stop());
   h.start();
   await waitFor(() => seen.length === 1);
   assert.deepEqual(seen, ['你好']);
   assert.equal(h.status().seq, 3, '心跳也会推进 seq，但不会当消息派发');
   assert.equal(h.status().bot.id, 'b1');
-  h.stop();
 });
 
 test('SSE：重连带 since，补拉不会从头再来', async (t) => {
@@ -251,17 +227,17 @@ test('SSE：重连带 since，补拉不会从头再来', async (t) => {
     if (sinces.length === 1) {
       res.write(`id: 7\nevent: message\ndata: ${JSON.stringify({ type: 'event', seq: 7, event: 'message', data: { content: 'a' } })}\n\n`);
       /** 第一轮直接断，逼它重连 */
-      return setTimeout(() => res.end(), 30);
+      return res.end();
     }
     res.write(`id: 8\nevent: message\ndata: ${JSON.stringify({ type: 'event', seq: 8, event: 'message', data: { content: 'b' } })}\n\n`);
   });
   const seen = [];
   const h = createRoostHost({ baseUrl: base, onMessage: (d) => seen.push(d.content), log: () => {} });
+  t.after(() => h.stop());
   h.start();
   await waitFor(() => seen.length >= 2, 5000);
   assert.deepEqual(seen, ['a', 'b']);
   assert.deepEqual(sinces.slice(0, 2), ['0', '7'], '第二次建连要带上一轮的最后 seq');
-  h.stop();
 });
 
 test('SSE 401：停下来并说清是 token 不对，不无限重试', async (t) => {
@@ -273,13 +249,13 @@ test('SSE 401：停下来并说清是 token 不对，不无限重试', async (t)
   });
   const states = [];
   const h = createRoostHost({ baseUrl: base, onState: (s, d) => states.push([s, d]), log: () => {} });
+  t.after(() => h.stop());
   h.start();
   await waitFor(() => states.some(([s]) => s === 'error'));
   assert.match(h.status().lastError, /token/);
   /** 给退避留一点时间，确认它没有再打第二次 */
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(hits, 1, 'token 错了重连一万次还是错，只会刷满日志');
-  h.stop();
 });
 
 test('SSE：gap 帧要让上层知道（丢消息不能静默）', async (t) => {
@@ -289,10 +265,10 @@ test('SSE：gap 帧要让上层知道（丢消息不能静默）', async (t) => 
     res.write(`event: gap\ndata: ${JSON.stringify({ type: 'gap', seq: 99 })}\n\n`);
   });
   const h = createRoostHost({ baseUrl: base, onGap: (f) => gaps.push(f.seq) });
+  t.after(() => h.stop());
   h.start();
   await waitFor(() => gaps.length === 1);
   assert.deepEqual(gaps, [99]);
-  h.stop();
 });
 
 test('事件处理抛错不能把流带崩（后面还有消息要收）', async (t) => {
@@ -310,6 +286,7 @@ test('事件处理抛错不能把流带崩（后面还有消息要收）', async
     },
     log: () => {},
   });
+  t.after(() => h.stop());
   h.start();
   /**
    * 20 秒而不是默认 3 秒：全量测试并发几十个文件时，SSE 建连偶尔要等几百毫秒，
@@ -319,7 +296,6 @@ test('事件处理抛错不能把流带崩（后面还有消息要收）', async
    */
   await waitFor(() => seen.length === 1, 20000);
   assert.deepEqual(seen, ['ok']);
-  h.stop();
 });
 
 /* ---------------- 跨连接重复投递：同一帧只派一次 ---------------- */
@@ -476,12 +452,17 @@ test('textOf：纯语音的正文在 asrText 里，不能读成空串', () => {
   assert.equal(textOf({ content: '', attachments: [] }), '');
 });
 
-test('合并：连发两句只触发一轮，附件跨条合并', async () => {
+function mockMergeClock(ctx) {
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1700000000000 });
+}
+
+test('合并：连发两句只触发一轮，附件跨条合并', (ctx) => {
+  mockMergeClock(ctx);
   const flushed = [];
   const m = createMerger({ waitSec: 0.05, maxSec: 0.3, onFlush: (_id, b) => flushed.push(b) });
   m.add(mkEvt('在吗'));
   m.add(mkEvt('问你个事', { attachments: [{ type: 'image', url: 'u' }] }));
-  await new Promise((r) => setTimeout(r, 150));
+  ctx.mock.timers.tick(150);
 
   assert.equal(flushed.length, 1, '两句合成一轮，否则等于跑两次模型');
   assert.equal(flushed[0].count, 2);
@@ -491,7 +472,8 @@ test('合并：连发两句只触发一轮，附件跨条合并', async () => {
   assert.equal(flushed[0].msg.msgId, 'M-问你个事', '回复要挂最后一条，被动窗口最稳');
 });
 
-test('合并：窗口参数现读，面板改了不用重启 DSH', async () => {
+test('合并：窗口参数现读，面板改了不用重启 DSH', (ctx) => {
+  mockMergeClock(ctx);
   const flushed = [];
   let waitSec = 0.02;
   const m = createMerger({
@@ -499,15 +481,15 @@ test('合并：窗口参数现读，面板改了不用重启 DSH', async () => {
     onFlush: (_id, b) => flushed.push(b),
   });
   m.add(mkEvt('第一批'));
-  await new Promise((r) => setTimeout(r, 60));
+  ctx.mock.timers.tick(60);
   assert.equal(flushed.length, 1, '20ms 的窗口该先放行');
 
   /** 如果是构造时读一次，这里改了也没用，80ms 就会放行 */
   waitSec = 0.25;
   m.add(mkEvt('第二批'));
-  await new Promise((r) => setTimeout(r, 80));
+  ctx.mock.timers.tick(80);
   assert.equal(flushed.length, 1, '改成 250ms 后，80ms 时不该放行');
-  await new Promise((r) => setTimeout(r, 220));
+  ctx.mock.timers.tick(220);
   assert.equal(flushed.length, 2, '250ms 后第二批放行');
   m.dispose();
 });
@@ -521,12 +503,13 @@ test('合并：私聊 / 被 @ 立刻放行，不等那 1.5 秒', () => {
   m.dispose();
 });
 
-test('合并：maxSec 到了必须放行，对方一直发也不能无限等', async () => {
+test('合并：maxSec 到了必须放行，对方一直发也不能无限等', (ctx) => {
+  mockMergeClock(ctx);
   const flushed = [];
   const m = createMerger({ waitSec: 0.5, maxSec: 0.12, onFlush: (_id, b) => flushed.push(b) });
   const t = setInterval(() => m.add(mkEvt('x')), 30);
   try {
-    await new Promise((r) => setTimeout(r, 260));
+    for (let elapsed = 0; elapsed < 260; elapsed += 10) ctx.mock.timers.tick(10);
     assert.ok(flushed.length >= 1, 'maxSec 到点必须交出去');
   } finally {
     clearInterval(t);
@@ -534,12 +517,13 @@ test('合并：maxSec 到了必须放行，对方一直发也不能无限等', a
   }
 });
 
-test('合并：dispose 只清定时器，不往外发', async () => {
+test('合并：dispose 只清定时器，不往外发', (ctx) => {
+  mockMergeClock(ctx);
   const flushed = [];
   const m = createMerger({ waitSec: 0.05, maxSec: 0.1, onFlush: (_id, b) => flushed.push(b) });
   m.add(mkEvt('还没说完'));
   m.dispose();
-  await new Promise((r) => setTimeout(r, 120));
+  ctx.mock.timers.tick(120);
   assert.equal(flushed.length, 0, '插件都卸了，不该再说话');
   assert.equal(m.size, 0);
 });
@@ -727,16 +711,17 @@ test('忙时：steer 失败且 release 抢跑，消息也能放行（不永久�
   m.dispose();
 });
 
-test('忙时：adaptive:false 退回固定窗口 groupWaitSec / groupMaxSec（旧值可配）', async () => {
+test('忙时：adaptive:false 退回固定窗口 groupWaitSec / groupMaxSec（旧值可配）', (ctx) => {
+  mockMergeClock(ctx);
   const flushed = [];
   const m = createMerger({
     waitSec: 0.02, maxSec: 0.05, groupWaitSec: 0.12, groupMaxSec: 0.3, adaptive: false,
     onFlush: (_id, b) => flushed.push(b),
   });
   m.add(mkEvt('群里一句'));
-  await new Promise((r) => setTimeout(r, 70));
+  ctx.mock.timers.tick(70);
   assert.equal(flushed.length, 0, '群聊停顿窗口更长，70ms 还不该放行');
-  await new Promise((r) => setTimeout(r, 90));
+  ctx.mock.timers.tick(90);
   assert.equal(flushed.length, 1, '群聊窗口到点放行');
   m.dispose();
 });
@@ -824,14 +809,13 @@ test('策略：maxPerHour 用满就不接，过一小时恢复', async () => {
   assert.equal(d.check({ chat: { chatId: 'G', kind: 'group' }, sender: { openid: 'U2' }, content: 'x', msgId: 'm3' }).go, true, '过了一小时额度要恢复');
 });
 
-test('策略：静默时段拦普通消息，但 direct 照接', async () => {
+test('策略：静默时段拦普通消息，但 direct 照接', async (t) => {
   const { createDecider, DEFAULT_POLICY } = await import('../src/roost-decide.js');
-  const h = new Date().getHours();
-  const quiet = [h, (h + 2) % 24];
-  if (quiet[0] === quiet[1]) quiet[1] = (h + 1) % 24;
+  const now = fixedLocalTime(t, 0, 30);
+  const quiet = [23, 2];
   const d = createDecider({
     cfg: () => ({ enabled: true, roostHost: { decide: { _schema: 2, policy: { ...DEFAULT_POLICY, interjectChance: 1, cooldownSec: 0, maxPerHour: 100, burstMax: 100, quietHours: quiet }, triggers: { private: true, mention: true, quote: true, name: true, poke: false }, responseMode: 'chat', ignoreWords: ['/'], wakeWords: [], overrides: {}, merge: { waitSec: 1.5, maxSec: 10, adaptive: true } } } }),
-    now: () => Date.now(),
+    now,
     random: () => 0.1,
   });
   const plain = d.check({ chat: { chatId: 'G', kind: 'group' }, sender: { openid: 'U1' }, content: '随便说点什么', msgId: 'q1' });
@@ -1152,8 +1136,7 @@ test('事件通道：退避中 stop→start，旧 pump 不许复活再连一条�
   await waitFor(() => firstClosed && sseHits === 1);
   closeFirst();
   /** 等 pump 进入 reconnecting（此刻正卡在退避 sleep 里） */
-  await waitFor(() => host.status().seq >= 1);
-  await new Promise((r) => setTimeout(r, 30));
+  await waitFor(() => host.status().seq >= 1 && host.status().state === 'reconnecting', 3000, 'SSE 重连退避');
 
   /** 面板重连：stop 紧跟 start，恰好落在退避窗口内 */
   host.stop();

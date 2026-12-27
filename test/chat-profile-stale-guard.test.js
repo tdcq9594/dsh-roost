@@ -9,8 +9,10 @@
  *   · host 路由 chatprofile.save/clear、memory 快照字段、记忆审核 chat.save 回合快照校验；
  *   · 面板群印象卡三态开关 / 清空确认复选 / 空行展示（源码契约）。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -471,7 +473,7 @@ async function bootHost({ ledger = null, chatProfiles = null, reply = null } = {
     model: { current: () => ({ provider: 'stub', model: 'stub-model' }) },
     ctx: {
       systemPrompt: { context: noopOff },
-      tools: { schemas: () => ['qq_send'], register: () => noopOff, restrict: noopOff },
+      ...toolScope(['qq_send']),
     },
     async followup(payload) {
       modelCalls += 1;
@@ -675,7 +677,7 @@ test('217-14：记忆审核 chat.save 按回合快照校验版本，生成期间
 /* ---------------- 8. 面板源码契约 ---------------- */
 
 test('217-15：面板群印象卡三态开关 / 清空确认复选 / 空行占位（源码与产物同步）', () => {
-  const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const src = readClientSource('client-src/client.ts');
   const built = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   for (const [name, text] of [['源码', src], ['产物', built]]) {
     assert.ok(text.includes('自动整理：'), `${name}缺三态开关标签`);

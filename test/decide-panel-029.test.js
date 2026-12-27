@@ -5,13 +5,14 @@
 //   2. 旧判据键名在面板源码与产物里彻底下架（测试会扫）；
 //   3. 按群 / 按频道覆写只剩 4 个键，决策链枚举映射是可直接单测的纯函数。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const ROOT = new URL('../', import.meta.url);
 const readSrc = (p) => readFileSync(new URL(p, ROOT), 'utf8');
-const clientTs = readSrc('client-src/client.ts');
+const clientTs = readClientSource('client-src/client.ts');
 const clientJs = readSrc('client/client.js');
 
 /** 与 client-render.test.js 同款的极简 React 替身，只够把组件跑起来 */

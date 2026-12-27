@@ -1,4 +1,5 @@
 // 171 · 工具定义折叠 B3（savedTokens 估算 / 状态 / host 日志 / 面板卡 / 文档守护）
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -167,7 +168,7 @@ test('S5 host 日志与 /status additive：创建/加载/回收 log.info，状�
 });
 
 test('S6 面板卡源码断言：能力页「工具定义折叠」开关/上限/状态、saveCfg 既有路径、默认关说明', () => {
-  const client = stripComments(readRoot('client-src/client.ts'));
+  const client = stripComments(readClientSource('client-src/client.ts'));
   assert.match(client, /工具定义折叠/);
   assert.match(client, /开启后需模型支持延迟工具，否则退回全量/);
   assert.match(client, /config\?\.chat\?\.toolLoader/);

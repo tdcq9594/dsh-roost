@@ -9,6 +9,7 @@
  *   · 四条入口接线（面板 use/unuse、扩展 onSwitched、聊天 `/persona` 指令）与
  *     resetSessionFor 的模型套用标记清理。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
@@ -249,7 +250,7 @@ test('bySender 优先级与配置不受路由切换影响（只改 byChat/curren
   } finally { h.off?.(); }
 });
 
-test('接线：各切换入口区分 personaKey 与 sessionKey 并走会话重置，且 resetSessionFor 清模型套用状态', () => {
+test('接线：各切换入口区分 personaKey 与 sessionKey 并走会话重置，且 resetSessionFor 清模型套用状态', async () => {
   const src = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
   /** 扩展 onSwitched 改由 runExtPersonaSwitch 收尾后调 resetSessionFor，面板与聊天仍走 resetSessionAfterPersonaSwitch */
   const calls = src.split('resetSessionAfterPersonaSwitch(').length - 1;
@@ -298,11 +299,14 @@ test('接线：各切换入口区分 personaKey 与 sessionKey 并走会话重�
   assert.match(src, /const target = personaSwitchResetTarget\(\{[\s\S]*?enabled: cfg\.persona\?\.switchNewSession === true[\s\S]*?if \(!target\) return '';[\s\S]*?resetSessionFor\(personaKey, target, \[prevPersona, nextPersona\]\)/);
 
   const built = readFileSync(new URL('../src/host.js', import.meta.url), 'utf8');
-  assert.ok(built.includes('function personaSwitchResetTarget'), '产物同步');
+  const moved = readFileSync(new URL('../src/host-persona-switch.js', import.meta.url), 'utf8');
+  assert.ok(moved.includes('export function personaSwitchResetTarget('), '人格模块产物同步');
+  assert.match(built, /export \{[^}]*\bpersonaSwitchResetTarget\b[^}]*\} from '\.\/host-persona-switch\.js'/, '宿主必须保留公开导出');
+  assert.equal((await import('../src/host-persona-switch.js')).personaSwitchResetTarget, personaSwitchResetTarget, '同一函数，不复制实现');
   assert.ok(built.includes('resetSessionAfterPersonaSwitch('), '产物同步');
 
   /** 面板人格页有同一个开关（默认关） */
-  const clientSrc = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const clientSrc = readClientSource('client-src/client.ts');
   assert.ok(clientSrc.includes('换人格时新开 DSH 会话'));
   assert.ok(clientSrc.includes('switchNewSession === true'));
   assert.ok(readFileSync(new URL('../client/client.js', import.meta.url), 'utf8').includes('换人格时新开 DSH 会话'), '客户端产物同步');

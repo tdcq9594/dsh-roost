@@ -94,29 +94,22 @@ export function buildGalleryToolDefs({ listOf, saveOf, editOf, removeOf, showOf 
     };
     const list = {
         name: 'gallery_list',
-        description: '看你的图库里有哪些图。每行是「#序号  文件名  原图宽×高  描述」，序号就是发图时要写的。'
-            + '想知道有哪些图、各是什么用、什么时候该发、该避开什么场合，都看这里；'
-            + '文件名后面那个「宽×高」是原图尺寸，发图时据此决定放多大。'
-            + '要发图时写 `<<image: #序号>>`（图和文字同一条）或 `<<image-alone: #序号>>`（单独一条），'
-            + '末尾可以加 `|宽x高` 指定显示大小，比如 `<<image: #3|320x>>`（只给宽，高按原图比例自动算）、'
-            + '`<<image: #3|320x200>>`（两个都给，可以放大缩小甚至变形）。'
-            + '`<<image:>>` 是**行内插入**：图不另起一行，但它的高度会撑开这一行，'
-            + '想让它和文字齐平就像小表情一样，写 `|x14`（约等于一行汉字高；参考值，可微调）。'
-            + '**图库里的图只写序号，不要自己拼路径**（真路径宿主会换）；'
-            + '要发系统上的其它文件（报表、截图）就直接写路径，那条路也认。'
-            + '要确认某一张的具体画面（图里有没有字、表情什么样子）用 gallery_show。',
+        description: '列出「#序号 文件名 原图宽×高 描述」及适用、避用场合。确认画面用 gallery_show。'
+            + '图库只用序号，禁止拼路径；系统文件用真实路径。'
+            + '`<<image: #序号>>` 行内插图会撑高行，`<<image-alone: #序号>>` 单发。'
+            + '尾加 `|宽x高`，如 `|320x` 等比缩放、`|320x200` 可变形、`|x14` 约一行字高。',
         parameters: {
             cat: {
                 type: 'string',
-                description: '只看某个分类，比如「开心」。不确定有哪些分类就留空，返回里会列出全部分类。',
+                description: '按分类筛选，留空列出全部分类。',
             },
             n: {
                 type: 'string',
-                description: '要列几条，默认 30，最多 60。图很多时它只列最常用的那些。',
+                description: '常用图优先，默认 30 条，最多 60。',
             },
             fresh: {
                 type: 'string',
-                description: '填 "1" 只看从来没用过的图（想找点新鲜的时用）。',
+                description: '"1" 只列从未用过的图。',
             },
         },
         output: {
@@ -153,13 +146,10 @@ export function buildGalleryToolDefs({ listOf, saveOf, editOf, removeOf, showOf 
     const show = showOf
         ? {
             name: 'gallery_show',
-            description: '看一张具体的图。它会把这张图真的给你看，你可以直接回答关于画面的问题。'
-                + '不确定某张图画了什么、想确认细节（图里有没有字、什么表情、什么颜色）时用它；'
-                + '只想浏览有哪些图用 gallery_list，别一张张 show——那是花钱的，一轮最多看 '
-                + `${MAX_SHOW_PER_TURN} 张。`,
+            description: `查看单张图片，确认画面细节。看图有成本，每轮最多 ${MAX_SHOW_PER_TURN} 张，浏览请用 gallery_list。`,
             parameters: {
                 seq: { type: 'string', required: true, description: '要看的序号，比如 3 或 #3' },
-                ask: { type: 'string', description: '想问这张图什么（比如「图里有没有文字」）。不填就让它描述画面' },
+                ask: { type: 'string', description: '关于图片的问题，默认描述画面' },
             },
             output: {
                 schema: { type: 'object', additionalProperties: true },
@@ -209,19 +199,16 @@ export function buildGalleryToolDefs({ listOf, saveOf, editOf, removeOf, showOf 
         : null;
     const save = {
         name: 'gallery_save',
-        description: '把一张图存进你的图库，会给它一个新序号。'
-            + 'from="last" 表示存刚收到的那张图；也可以写一个本地文件路径，或者一个 http(s) 图片网址。'
-            + '存之前可以顺手给个名字和「什么场合用」，以后自己好找。'
-            + '同一张图重复存不会多出第二条，会告诉你原来的序号。',
+        description: '存图并分配序号，可标注名称和用途。重复存图只返回原序号。',
         parameters: {
             from: {
                 type: 'string',
                 required: true,
                 description: '图从哪来：last（刚才那条消息里的图）、本地文件路径、或 http(s) 图片网址',
             },
-            name: { type: 'string', description: '给它起个短名字，比如「熊猫大笑」，10 字以内' },
-            meaning: { type: 'string', description: '这张图画的是什么、什么感觉，一句话' },
-            cat: { type: 'string', description: '放进哪个分类，比如「开心」。留空就是未分类' },
+            name: { type: 'string', description: '短名称，10 字以内' },
+            meaning: { type: 'string', description: '一句话描述画面和感受' },
+            cat: { type: 'string', description: '分类名，留空为未分类' },
             tags: { type: 'string', description: '几个关键词，用顿号或逗号隔开' },
             scenes: { type: 'string', description: '什么场合适合发它' },
             avoid: { type: 'string', description: '什么场合别发它' },
@@ -251,10 +238,7 @@ export function buildGalleryToolDefs({ listOf, saveOf, editOf, removeOf, showOf 
     };
     const edit = {
         name: 'gallery_edit',
-        description: '改一张图的标注：名字、含义、关键词、适合的场合、要避开的场合、分类，'
-            + '或者「暂时不用」（enabled）和「固定」（pinned）。'
-            + '整理图库时用——把「未标注」的补上，把放错分类的挪过去。只改你给的那几个字段，别的不动。'
-            + '固定 = 官方素材池配额满时不会被自动淘汰；常用的图值得固定。',
+        description: '修改图片标注、分类或状态，仅更新指定字段。常用图可固定，避免素材池满时被自动淘汰后需重传。',
         parameters: {
             seq: { type: 'string', required: true, description: '要改的序号，比如 3 或 #3' },
             name: { type: 'string', description: '短名字，10 字以内' },
@@ -266,8 +250,7 @@ export function buildGalleryToolDefs({ listOf, saveOf, editOf, removeOf, showOf 
             enabled: { type: 'string', description: '填 "0" 表示暂时不用这张（不删）' },
             pinned: {
                 type: 'string',
-                description: '填 "1" 固定这张（官方素材池配额满时不会被自动淘汰）；"0" 取消固定。'
-                    + '常用的图（招牌表情、口头禅）值得固定，被淘汰了下次发要重传',
+                description: '"1" 固定，"0" 取消固定',
             },
         },
         output: {

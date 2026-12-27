@@ -297,7 +297,8 @@ export function createActions({ api }) {
     const scope = getScopeRegistry().get(s.id);
     assert.ok(scope, '启用时应建 scope');
     assert.equal(scope.stats().byKind.interval, 1);
-    await sleep(70);
+    // 并行运行时事件循环可能连续阻塞多个 tick。等到第二次触发再检查卸载边界。
+    await waitFor(() => globalThis[key] >= 2);
     assert.ok(globalThis[key] >= 2, 'interval 应已触发多次');
     forgetInProcess(s.id);
     assert.equal(scope.state, 'disposed');

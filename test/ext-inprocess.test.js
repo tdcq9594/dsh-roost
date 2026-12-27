@@ -15,7 +15,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { runInProcessAction, clearInProcessCache } from '../src/ext-inprocess.js';
+import { runInProcessAction, clearInProcessCache, readInProcessContext } from '../src/ext-inprocess.js';
 
 let seq = 0;
 /** 每个用例一个独立扩展目录 + 唯一 id（模块缓存按 id 存） */
@@ -38,6 +38,62 @@ export function createActions({ log }) {
   };
 }
 `;
+
+test('超时动作未结算时阻止重复执行，不影响其它动作；迟到拒绝后释放', async (t) => {
+  const ext = makeExt(`
+    export function createActions() {
+      let calls = 0, end;
+      return {
+        write() { return ++calls === 1 ? new Promise((_, reject) => { end = reject; }) : calls; },
+        release() { end(new Error('late')); return calls; },
+      };
+    }
+  `);
+  t.after(() => { clearInProcessCache(ext.id); cleanup(ext.root); });
+  const write = () => runInProcessAction({ ...ext, action: 'write', timeoutMs: 20 });
+  await assert.rejects(write(), /没返回/);
+  await assert.rejects(write(), { code: 'E_ACTION_STILL_RUNNING' });
+  assert.equal((await runInProcessAction({ ...ext, action: 'release' })).result, 1);
+  assert.equal((await write()).result, 2);
+});
+
+test('并发超时按调用计数：迟到成功只释放一次，最后一次结算后才允许重试', async (t) => {
+  const ext = makeExt(`
+    export function createActions() {
+      const waiting = [];
+      let calls = 0;
+      return {
+        write() { return ++calls <= 2 ? new Promise(resolve => waiting.push(resolve)) : calls; },
+        count() { return calls; },
+        release() { waiting.shift()(); return waiting.length; },
+      };
+    }
+  `);
+  t.after(() => { clearInProcessCache(ext.id); cleanup(ext.root); });
+  const run = action => runInProcessAction({ ...ext, action, timeoutMs: 250 });
+  assert.equal((await run('count')).result, 0);
+  const expires = () => assert.rejects(run('write'), { code: 'E_ACTION_TIMEOUT' });
+  await Promise.all([expires(), expires()]);
+  assert.equal((await run('count')).result, 2);
+  assert.equal((await run('release')).result, 1);
+  await assert.rejects(run('write'), { code: 'E_ACTION_STILL_RUNNING' });
+  assert.equal((await run('release')).result, 0);
+  assert.equal((await run('write')).result, 3);
+});
+
+test('同步 __context 的 getter 抛错也要隔离，普通动作仍可用', async (t) => {
+  const ext = makeExt(`
+    export const createActions = () => ({
+      get __context() { throw new Error('bad getter'); },
+      ping() { return 'pong'; },
+    });
+  `);
+  t.after(() => { clearInProcessCache(ext.id); cleanup(ext.root); });
+  const ping = () => runInProcessAction({ ...ext, action: 'ping' });
+  assert.equal((await ping()).result, 'pong');
+  assert.equal(readInProcessContext(ext.id), '');
+  assert.equal((await ping()).result, 'pong');
+});
 
 test('正常调用：返回值原样带回', async () => {
   const ext = makeExt(OK_MODULE);
@@ -113,7 +169,8 @@ test('入口没有 createActions → handled:false，不抛', async () => {
 test('动作超时：给出可读原因，不把请求永远挂住', async () => {
   const ext = makeExt(`
 export function createActions() {
-  return { async slow() { await new Promise((r) => setTimeout(r, 5_000)); return { ok: true }; } };
+  // 只由宿主的动作超时结束，不残留 5 秒定时器。
+  return { slow: () => new Promise(() => {}) };
 }
 `);
   try {

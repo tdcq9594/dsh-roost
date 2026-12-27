@@ -4,11 +4,12 @@
  * 跑法：node --test test/commands-page-ui.test.js
  */
 
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const SRC = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const SRC = readClientSource('client-src/client.ts');
 const BUILT = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
 
 function sliceBetween(src, from, to) {

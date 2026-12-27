@@ -13,6 +13,7 @@
  * 跑法：node --test test/songcover-d5d6.test.js
  */
 
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -60,7 +61,7 @@ test('D5 路由 / hook / scope 七处联动：V1_SCOPES / EXT_ALLOWED / EXT_SENS
   assert.equal(tier.confirm, 'checkbox');
   assert.ok(tier.reasons.some((r) => r.kind === 'scope' && r.key === 'mood:write' && r.level === 2));
 
-  assert.ok(readSrc('client-src/client.ts').includes("'mood:write': '改心情'"), 'SCOPE_LABEL 缺 mood:write 中文标签');
+  assert.ok(readClientSource('client-src/client.ts').includes("'mood:write': '改心情'"), 'SCOPE_LABEL 缺 mood:write 中文标签');
   assert.ok(readSrc('client/client.js').includes("'mood:write': '改心情'"), 'client/client.js 未重建（缺 mood:write 标签）');
 
   assert.equal(extHooks.MOOD_NUDGE_MAX, 0.5, '单次 delta 幅度上限常量应为 0.5');

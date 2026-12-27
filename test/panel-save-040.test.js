@@ -6,6 +6,7 @@
 //   2. 静默起止小时用本地草稿逐项编辑、保留另一项，点保存成对提交一次，
 //      不再在逐项 onBlur 里用旧值覆盖 / 清空。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -131,7 +132,7 @@ test('040 M1：频道覆写保存提交完整配置（含 _schema 与版本标�
   assert.deepEqual(sent.guild.overrides, { 'guild:G1': { interjectChance: 0.3 } }, '面板 30% 落盘 0.3')
 
   /* 版本标记由 RoostPage.saveAll 统一附加到整份提交上 */
-  const src = readSrc('client-src/client.ts')
+  const src = readClientSource('client-src/client.ts')
   assert.ok(src.includes("post('/config?mode=full', { ...full, __revision: configRev })"), 'saveAll 要带 __revision')
   assert.ok(src.includes('guild: { ...(config.guild || {}), overrides: next }'), '频道覆写保存要展开完整配置')
 })

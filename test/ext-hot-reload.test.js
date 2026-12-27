@@ -19,6 +19,7 @@
  * 跑法：node --test test/ext-hot-reload.test.js（需先 npm run build:ts）
  */
 
+import { readClientSource } from './client-source.js';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -574,7 +575,7 @@ test('B2-static-2 host.ts：dev.reload case 具备全部分支与动作', () => 
 });
 
 test('B2-static-3 client.ts：devMode 为真显示重载按钮且走 marketAct 不误弹必填缺口', () => {
-  const src = readSrc('client-src/client.ts');
+  const src = readClientSource('client-src/client.ts');
   const block = src.slice(src.indexOf("'已装扩展'"), src.indexOf('合计预算'));
   assert.ok(block.includes("marketAct('extensions.dev.reload', x.id)"), '已装行缺重载按钮调用');
   assert.ok(block.includes('devMode'), '重载按钮要受 devMode 门控');

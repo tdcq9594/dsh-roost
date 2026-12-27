@@ -20,8 +20,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
-import http from 'node:http';
+import { listenLoopback, tempDir } from './fixtures.js';
+import { freePort } from './free-port-helper.js';
 import { join } from 'node:path';
 
 import { createExtContextJoiner } from '../src/ext-context.js';
@@ -36,18 +36,7 @@ const {
   runInProcessAction, warmInProcess, readInProcessContext, isInProcessWarm, clearInProcessCache,
 } = inproc;
 
-const HOMES = [];
-test.after(() => {
-  for (const d of HOMES) {
-    try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* 忽略 */ }
-  }
-});
-
-function tmpDir(tag = 'roost-wire-') {
-  const d = fs.mkdtempSync(join(os.tmpdir(), tag));
-  HOMES.push(d);
-  return d;
-}
+const tmpDir = (tag = 'roost-wire-') => tempDir(test, tag);
 
 let seq = 0;
 
@@ -107,16 +96,7 @@ const noop = () => () => {};
  * 固定 JSON 的本地服务，并把 `extensions.marketSource = 'custom'` 指过来
  * （`security.ssrf.allowPrivate` 同时放开，否则 SSRF 守卫会拦回环地址）。
  */
-let marketServer = null;
-let marketUrl = '';
-/**
- * 端口只能从 SSRF 白名单里选（`ssrf.js` 的 `DEFAULT_PORTS = [80,443,8080,8443]`），
- * 随机端口会被 `assertSafeUrl` 拒成「端口不在白名单」—— 那样索引会静默走
- * GitHub 后备源，测出来的就不是本地这份了。
- */
-const MARKET_PORTS = [8080, 8443];
-async function startMarket() {
-  if (marketServer) return marketUrl;
+async function startMarket(t) {
   const body = JSON.stringify({
     api: 1,
     plugins: [],
@@ -130,28 +110,20 @@ async function startMarket() {
       url: 'https://example.com/demo.mjs',
     }],
   });
-  for (const port of MARKET_PORTS) {
-    const srv = http.createServer((req, res) => {
-      res.setHeader('content-type', 'application/json');
-      res.end(body);
-    });
-    // eslint-disable-next-line no-await-in-loop
-    const ok = await new Promise((r) => {
-      srv.once('error', () => r(false));
-      srv.listen(port, '127.0.0.1', () => r(true));
-    });
-    if (ok) {
-      marketServer = srv;
-      marketUrl = `http://127.0.0.1:${port}/index.json`;
-      return marketUrl;
-    }
-  }
-  return '';
+  const real = await listenLoopback(t, (_, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(body);
+  });
+  // 产品先检查 URL 端口白名单。只在 fetch 边界把这个测试源映射到持有的随机端口。
+  const origin = 'http://127.0.0.1:8080';
+  const send = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    const request = new URL(url);
+    assert.equal(request.origin, origin, '不得访问远程后备源');
+    return send(real + request.pathname + request.search, options);
+  });
+  return origin + '/index.json';
 }
-
-test.after(() => {
-  try { marketServer?.close(); } catch { /* 忽略 */ }
-});
 
 /**
  * 起一个**真宿主**（`createHost`），把面板 API 的 `/quick` 暴露出来。
@@ -160,6 +132,7 @@ test.after(() => {
  * 不真的监听端口，也不连 DSH。
  */
 async function bootHost({ dataDir, scripts = { enabled: true }, port = 0, extraConfig = null } = {}) {
+  if (!port) port = await freePort();
   const data = dataDir;
   fs.mkdirSync(data, { recursive: true });
   const prev = process.env.DSH_ROOST_DATA;
@@ -188,8 +161,21 @@ async function bootHost({ dataDir, scripts = { enabled: true }, port = 0, extraC
     dataDir: data,
     dir: data,
   };
-  const host = await import(`../src/host.js?wire=${Date.now()}-${Math.random()}`);
-  host.apply(ctx);
+  const done = () => {
+    try {
+      for (const cleanup of cleanups.reverse()) cleanup();
+    } finally {
+      if (prev === undefined) delete process.env.DSH_ROOST_DATA;
+      else process.env.DSH_ROOST_DATA = prev;
+    }
+  };
+  try {
+    const host = await import(`../src/host.js?wire=${Date.now()}-${Math.random()}`);
+    host.apply(ctx);
+  } catch (err) {
+    done();
+    throw err;
+  }
 
   const call = async (path, body) => {
     const res = {
@@ -209,15 +195,7 @@ async function bootHost({ dataDir, scripts = { enabled: true }, port = 0, extraC
   };
   const quick = (op, arg) => call('/roost/api/quick', { viaExt: '@panel', op, arg });
 
-  return {
-    quick,
-    data,
-    done: () => {
-      for (const c of cleanups) { try { c(); } catch { /* 忽略 */ } }
-      if (prev === undefined) delete process.env.DSH_ROOST_DATA;
-      else process.env.DSH_ROOST_DATA = prev;
-    },
-  };
+  return { quick, data, done };
 }
 
 /** 动作按钮：返回 `{ status, body }` */
@@ -329,13 +307,7 @@ export function createActions({ id }) {
 });
 
 test('T1b 市场段跟着总开关走（scriptCfg 接线）', async (t) => {
-  const idxUrl = await startMarket();
-  if (!idxUrl) {
-    /** 8080 / 8443 都被占（同一台机器上跑着别的东西）：这条跳过，其余用例不受影响 */
-    t.diagnostic('8080 / 8443 都占不到，跳过市场段行为验证');
-    t.skip('拿不到 SSRF 白名单端口');
-    return;
-  }
+  const idxUrl = await startMarket(t);
   const extraConfig = {
     extensions: { marketSource: 'custom', indexUrl: idxUrl },
     security: { ssrf: { allowPrivate: true } },
@@ -344,10 +316,8 @@ test('T1b 市场段跟着总开关走（scriptCfg 接线）', async (t) => {
   const boot = async (enabled) => {
     const dataDir = tmpDir();
     const h = await bootHost({ dataDir, scripts: { enabled }, extraConfig });
-    const r = await h.quick('extensions.market.list', {});
-    h.done();
-    try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch { /* 忽略 */ }
-    return r;
+    try { return await h.quick('extensions.market.list', {}); }
+    finally { h.done(); }
   };
 
   const on = await boot(true);

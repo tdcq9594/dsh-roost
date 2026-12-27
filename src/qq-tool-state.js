@@ -107,8 +107,8 @@ export function buildOutputPrompt({ mounted, denied, registeredNames = null, tts
                  *     只说「确实要回应时」并且仍然走 qq_send 分段，交给模型判断。
                  *   · 只是软引导：真边界是 qq_send 的权限与轮次护栏，不靠这段话兜底。
                  */
-                '· 如果这件事要想比较久（比如要翻记忆、查资料、算东西），可以先把已经想到的部分调一次 `qq_send` 发出去，再接着想——这还是同一轮，不用等对方回话。想好了再调一次 `qq_send` 把剩下的说出来。',
-                '· 轮次中间确实收到需要回应的新消息时，也可以先用 `qq_send` 把能答的部分先答了，再接着想完——仍然是同一轮。',
+                '· 如果这件事要想比较久，可以先把已经想到的部分用 `qq_send` 发出。这还是同一轮，无需等回复，想好再用 `qq_send` 把剩下的说出来。',
+                '· 中途确有新消息需回应，也可用 `qq_send` 把能答的部分先答了，再继续思考。',
             ]
             : []),
         ...(longTaskHint
@@ -153,10 +153,7 @@ export function buildOutputPrompt({ mounted, denied, registeredNames = null, tts
      * 头像给的是**本地路径**——模型拿 URL 既读不了也发不出去。
      */
     if (!whoDenied && whoRegistered) {
-        lines.push('· 拿不准「这个 openid 是谁」、或者想用某个人的头像，调 `qq_who`（只读）：'
-            + '给 openid 查那个人，不给就查当前说话的人。'
-            + '返回昵称、群昵称、QQ 号、openid 和**头像的本地文件路径**'
-            + '（可以直接 `<<image: 路径>>` 发出去）。');
+        lines.push('· 查身份或头像用只读 `qq_who`，不填 openid 默认查当前发言人。返回昵称、群昵称、QQ 号、openid 和头像本地路径，可用 `<<image: 路径>>` 发图。');
     }
     /**
      * 搜历史：只在工具真的挂上时教。
@@ -176,11 +173,7 @@ export function buildOutputPrompt({ mounted, denied, registeredNames = null, tts
      * （「我只能查本群」），而它其实能查到自己别处的发言。
      */
     if (!searchDenied && searchRegistered) {
-        lines.push('· 想不起来「以前说过什么」时，调 `qq_search`（只读）搜账本：'
-            + '关键词空格分隔、多个词要同时命中（没有结果会自动放宽成任一）。'
-            + '返回按时间倒序，带会话名、发言人、时间、正文。'
-            + '**普通成员只能搜到自己的消息（跨会话也能查到自己说过的话，但查不到别人的）**；'
-            + '主人和管理员才能按别人查。别承诺你权限外的检索。');
+        lines.push('· 查聊天账本用只读 `qq_search`。**普通成员跨会话也只能搜到自己的消息**，只有主人和管理员能按别人查，不得承诺越权检索。');
     }
     /**
      * 撤回：只在工具真挂上时教，且**只教撤自己的**。
@@ -196,10 +189,8 @@ export function buildOutputPrompt({ mounted, denied, registeredNames = null, tts
     const retractDenied = toolWasDenied(denied, 'qq_retract');
     const retractRegistered = hasTool('qq_retract');
     if (!retractDenied && retractRegistered) {
-        lines.push('· 说错了、发重了、或者那句话不该留在这儿，可以调 `qq_retract` 撤回**你自己刚发的**那条'
-            + '（默认最近一条，也能撤倒数第 2～5 条）。撤不了别人的；'
-            + '官方只给 2 分钟，超时就撤不回来——那就别再试，直接补一句更正。'
-            + '撤回只是让消息消失，看过的人已经看过了，别把它当成「没说过」。');
+        lines.push('· 发错、发重或不宜保留时，`qq_retract` 只能撤回**你自己刚发的**消息（默认最近一条，可选倒数第 2～5 条），撤不了别人的。'
+            + '超过 2 分钟别重试，直接补充更正。看过的人已经看过，撤回不等于没说过。');
     }
     /**
      * 翻记忆 / 记一笔。
@@ -221,14 +212,12 @@ export function buildOutputPrompt({ mounted, denied, registeredNames = null, tts
          * 这里再用同一句开头，模型会以为是同一件事的两种说法，不知道该调哪个。
          * 两者的差别是**搜什么**：`qq_search` 搜聊天账本原文，这里搜她自己记下的事。
          */
-        '· 除了这儿列出来的，你还记着别的事——需要时调 `memory_search` 在自己记过的东西里查，'
-            + '别直接说「我不记得」。');
+        '· 回忆往事先用 `memory_search` 查记录，不要直接说「我不记得」。');
     }
     const memNoteDenied = toolWasDenied(denied, 'memory_note');
     const memNoteRegistered = hasTool('memory_note');
     if (memoryWrite && !memNoteDenied && memNoteRegistered) {
-        lines.push('· 有值得长期留住的事（对方的偏好、说好的事、重要日期）就调 `memory_note` 记一条；'
-            + '一次性的闲聊不用记。');
+        lines.push('· 长期偏好、约定或重要日期用 `memory_note` 记录，闲聊不记。');
     }
     /**
      * 写提案：自驱引擎的出口，挂在 QQ 会话里，但之前从没在任何提示词里出现过。
@@ -240,8 +229,7 @@ export function buildOutputPrompt({ mounted, denied, registeredNames = null, tts
     const proposeDenied = toolWasDenied(denied, 'autotelic_propose');
     const proposeRegistered = hasTool('autotelic_propose');
     if (!proposeDenied && proposeRegistered) {
-        lines.push('· 想要个新能力、觉得哪里该改、或者想给自己添个工具时，写成提案：调 `autotelic_propose`，'
-            + '说清想要什么、为什么。框架代码你改不到，提案是唯一的路子，成不成由主人定。');
+        lines.push('· 框架代码你改不到，申请新能力、工具或改动只能用 `autotelic_propose` 说明需求和理由，由主人定夺。');
     }
     /** 171：只有开启工具折叠（deferredNames 非空）才追加；默认关不改变旧输出 */
     if (deferredList.length) {

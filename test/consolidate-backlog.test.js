@@ -7,6 +7,7 @@
 // C1 的验收方式是"**并集**"：把每次喂给模型的行 id 都记下来，跑完之后
 // 这个并集必须等于这一天的全部行——只要有一条没出现过，就说明尾巴又丢了。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
@@ -145,7 +146,7 @@ test('C2：面板把「库存 / 平时可见」摊开，/memory 也在后端给�
   assert.match(host, /const INJECT_FACTS_GLOBAL = 6;/);
   assert.match(host, /const INJECT_FACTS_CHAT = 3;/);
   assert.match(host, /inject: \{\s*\n\s*global: INJECT_FACTS_GLOBAL,/, '/memory 要回同一组数');
-  const cli = readFileSync(new URL('client-src/client.ts', root), 'utf8');
+  const cli = readClientSource('client-src/client.ts');
   assert.match(cli, /平时注 \$\{mem\.inject\.global\} \+ \$\{mem\.inject\.chat\} 条/, '面板要说清平时只注几条');
 });
 

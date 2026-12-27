@@ -14,6 +14,7 @@
 // 全部动态 import / 源码切片：基线树（000641b）上没有 `nextDecayInfo` /
 // `exportData` / 新面板分支，红在「缺什么」而不是整份文件加载失败。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
@@ -75,7 +76,7 @@ function stripComments(src) {
 }
 
 const readHost = () => stripComments(readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8'));
-const readClient = () => stripComments(readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8'));
+const readClient = () => stripComments(readClientSource('client-src/client.ts'));
 
 /* ================================================================== */
 /* T1 禁用 / 无记录                                                     */

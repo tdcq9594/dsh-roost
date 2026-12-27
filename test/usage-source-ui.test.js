@@ -14,6 +14,7 @@
  * 源码切片前先经 TypeScript `transpileModule` 去注释，防止注释文字造成假阳性。
  * 跑法：node --test test/usage-source-ui.test.js
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -26,7 +27,7 @@ const ROOT = join(HERE, '..');
 
 /** 去注释（TS 编译器负责：字符串 / 模板 / 正则里的 `//` 不会被误当注释） */
 function codeOf(rel) {
-  return ts.transpileModule(readFileSync(join(ROOT, rel), 'utf8'), {
+  return ts.transpileModule(rel === 'client-src/client.ts' ? readClientSource(rel) : readFileSync(join(ROOT, rel), 'utf8'), {
     compilerOptions: {
       target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ESNext,
