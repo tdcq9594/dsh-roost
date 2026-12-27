@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { controlledFixture } from './controlled-turn-fixture.js';
 
-function fixture(t) {
+function fixture(t, opts) {
   const dir = mkdtempSync(join(tmpdir(), 'd4-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return { dir, f: controlledFixture(dir) };
+  return { dir, f: controlledFixture(dir, opts) };
 }
 
 test('pluginCall：滚动小时和日上限先允许最后一笔，命中上限时仍优先回放、判冲突或冷却', async t => {
@@ -209,4 +209,105 @@ test('pluginCall：发送前严格按 90 秒过期，失效的群列表与配对
     assert.equal(f.calls.length, 1);
     assert.equal(f.sent.length, expected === 'sent' ? 1 : 0);
   }
+});
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+test('pluginCall：看门狗超时先按 unknown 占额，后台送达后同回执结算为 sent 且不重复入队', async t => {
+  const { dir, f } = fixture(t, { queueOpts: { capMs: 30, unref: false } });
+  f.deliver = () => new Promise(r => setTimeout(() => r({ ok: true }), 80));
+  const r = await f.ask();
+  assert.deepEqual(r, { status: 503, body: { ok: false, error: 'queue_error' } });
+  const read = () => JSON.parse(readFileSync(join(dir, 'turn.json'), 'utf8'));
+  assert.equal(read()[0].state, 'unknown');
+  assert.equal(f.turns.awakeAllowed('room'), false);
+  const retry = await f.ask({ requestId: 'next', context: '新背景' });
+  assert.equal(retry.body.error, 'cooldown');
+  assert.equal(f.calls.length, 1);
+  const replay = await f.ask();
+  assert.equal(replay.body.error, 'unknown');
+  assert.equal(replay.body.replay, true);
+  await sleep(120);
+  assert.equal(read()[0].state, 'sent');
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.calls.length, 1);
+  f.cfg.awake.maxPerGroupPerDay = 1;
+  f.t += 600_001;
+  assert.equal((await f.ask({ requestId: 'after', context: '又一轮' })).body.error, 'group_budget');
+  assert.equal((await f.ask()).body.replay, true);
+  assert.equal(f.calls.length, 1);
+});
+
+test('pluginCall：超时后未送达按 expired 释放额度，不占消耗', async t => {
+  const { dir, f } = fixture(t, { queueOpts: { capMs: 30, unref: false } });
+  f.model = () => new Promise(r => setTimeout(() => r({ ok: true, text: '慢回复' }), 80));
+  const r = await f.ask();
+  assert.deepEqual(r, { status: 503, body: { ok: false, error: 'queue_error' } });
+  const read = () => JSON.parse(readFileSync(join(dir, 'turn.json'), 'utf8'));
+  assert.equal(read()[0].state, 'unknown');
+  await sleep(120);
+  assert.equal(read()[0].state, 'expired');
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.turns.awakeAllowed('room'), true);
+  const replay = await f.ask();
+  assert.equal(replay.body.error, 'expired');
+  assert.equal(replay.body.replay, true);
+});
+
+test('message：被拒不占冷却，受理成功才冷却 10 分钟', async t => {
+  const { f } = fixture(t);
+  const rejected = await f.turns.message({ body: { target: 'room', text: '' }, client: f.client }, () => ({ status: 400, body: { ok: false, error: 'bad_request' } }));
+  assert.equal(rejected.status, 400);
+  const denied = await f.turns.message({ body: { target: 'room', text: 'x' }, client: f.client }, () => ({ status: 200, body: { ok: false } }));
+  assert.equal(denied.status, 200);
+  f.model = () => ({ ok: true, text: '<<skip>>' });
+  assert.equal((await f.ask()).body.state, 'skipped');
+  const { f: g } = fixture(t);
+  const ok = await g.turns.message({ body: { target: 'room', text: 'hi' }, client: g.client }, () => ({ status: 202, body: { ok: true } }));
+  assert.equal(ok.status, 202);
+  assert.equal((await g.ask()).body.error, 'busy');
+  g.t += 600_000;
+  g.model = () => ({ ok: true, text: '<<skip>>' });
+  assert.equal((await g.ask()).body.state, 'skipped');
+});
+
+test('message：同群并发只放行一条，未决占位不绕过冲突', async t => {
+  const { f } = fixture(t);
+  let release;
+  const gate = new Promise(r => { release = r; });
+  let n = 0;
+  const original = () => { n++; return gate.then(() => ({ status: 202, body: { ok: true } })); };
+  const first = f.turns.message({ body: { target: 'room', text: '一' }, client: f.client }, original);
+  const second = f.turns.message({ body: { target: 'room', text: '二' }, client: f.client }, original);
+  const secondOut = await Promise.race([second, sleep(50).then(() => null)]);
+  release();
+  assert.equal((await first).status, 202);
+  assert.ok(secondOut, '并发第二条应立即判冲突，不能挂起');
+  assert.equal(secondOut.status, 409);
+  assert.equal(secondOut.body.error, 'conflict');
+  assert.equal(n, 1);
+  assert.equal((await f.ask()).body.error, 'busy');
+});
+
+test('pluginCall：x-request-id 头兜底请求号，同头重试不重复入队，体头不一致 400', async t => {
+  const { f } = fixture(t);
+  const hdr = id => ({ headers: { 'x-request-id': id } });
+  const body = { chatId: 'room', reason: '结果已出', context: '星象观测结束' };
+  const call = (patch, req) => f.hook({ body: { ...body, ...patch }, client: f.client, req });
+  const first = await call({}, hdr('hdr-1'));
+  assert.deepEqual(first, { status: 200, body: { ok: true, state: 'sent' } });
+  const again = await call({}, hdr('hdr-1'));
+  assert.deepEqual(again.body, { ok: true, state: 'sent', replay: true });
+  const sameBody = await call({ requestId: 'hdr-1' }, hdr('hdr-1'));
+  assert.equal(sameBody.body.replay, true);
+  const mismatch = await call({ requestId: 'body-2' }, hdr('hdr-1'));
+  assert.deepEqual(mismatch, { status: 400, body: { ok: false, error: 'bad_request' } });
+  const headerChanged = await call({ requestId: 'hdr-1' }, hdr('hdr-2'));
+  assert.equal(headerChanged.status, 400);
+  const bodyOnly = await call({ requestId: 'body-3' });
+  assert.equal(bodyOnly.body.error, 'cooldown');
+  const badHeader = await call({ requestId: undefined }, hdr('bad id'));
+  assert.equal(badHeader.status, 400);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.sent.length, 1);
 });

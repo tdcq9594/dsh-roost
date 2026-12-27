@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { requestIdOf } from './api-v1.js';
 import { writeJsonAtomic } from './atomic.js';
 import { groupCandidates } from './awake.js';
 import { classifySendResult } from './delivery-receipt.js';
@@ -32,21 +33,42 @@ function validText(v, max) {
         return false;
     return !!v.trim() && !v.includes('\0');
 }
-function validEnvelope(body) {
+function validEnvelope(body, requestId) {
     if (!body || typeof body !== 'object')
         return false;
     if (Array.isArray(body))
         return false;
     if (!Object.keys(body).every(k => fields.has(k)))
         return false;
-    return typeof body.requestId === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(body.requestId);
+    if (body.requestId !== undefined && typeof body.requestId !== 'string')
+        return false;
+    return typeof requestId === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(requestId);
 }
-function validBody(body) {
-    if (!validEnvelope(body))
+function validBody(body, requestId) {
+    if (!validEnvelope(body, requestId))
         return false;
     if (!textLimits.every(([key, max]) => validText(body[key], max)))
         return false;
     return body.chatId === body.chatId.trim();
+}
+function textOf(v) {
+    if (typeof v === 'string')
+        return v;
+    return '';
+}
+function idMismatch(bodyId, headerId) {
+    if (!bodyId)
+        return false;
+    if (!headerId)
+        return false;
+    return bodyId !== headerId;
+}
+/** 请求号与通用 `/v1` 同源；体与头同时给出且不一致时拒绝，避免歧义重放。 */
+function requestIdFrom(body, req) {
+    const bodyId = textOf(body?.requestId);
+    if (idMismatch(bodyId, textOf(req?.headers?.['x-request-id'])))
+        return null;
+    return requestIdOf(body, req);
 }
 /** 配置缺失或格式非法时，权限、配对与主动群列表一律按空处理。 */
 function configuredList(value) {
@@ -82,12 +104,13 @@ function rejectPluginCall(audit, state, status) {
 }
 /** 外部请求只认令牌，不允许传入目标类型、用户、回复地址、工具或系统提示。 */
 export function createTurnRequestHook({ run, audit, clientOf }) {
-    return async ({ body, client }) => {
+    return async ({ body, client, req }) => {
         if (!granted(client))
             return rejectPluginCall(audit, 'forbidden', 403);
-        if (!validBody(body))
+        const requestId = requestIdFrom(body, req);
+        if (!validBody(body, requestId))
             return rejectPluginCall(audit, 'bad_request', 400);
-        return run(pluginJob(body, client, clientOf));
+        return run(pluginJob({ ...body, requestId }, client, clientOf));
     };
 }
 function inflightReceipt(job, at) {
@@ -281,24 +304,49 @@ async function perform(host, job, entry, live) {
     const blocked = deliveryDenial(host, job, entry, { live, roll: before.roll, text });
     return blocked ?? deliver(host, job, entry, text);
 }
+function timeoutOutcome(outcome, completed) {
+    return completed && outcome ? outcome : result('unknown', 502);
+}
 async function schedule(host, job, entry, queue) {
     let active = true;
-    let outcome = result('queue_error', 503);
+    let outcome = null;
+    let completed = false;
+    let detached = false;
+    const finish = () => {
+        completed = true;
+        if (detached)
+            settle(host.file, entry, timeoutOutcome(outcome, true), host.now());
+    };
     const pushed = queue.push(job.chatId, async () => {
-        outcome = await perform(host, job, entry, () => active);
+        try {
+            outcome = await perform(host, job, entry, () => active);
+        }
+        finally {
+            finish();
+        }
     }, { label: job.source });
     if (!pushed.accepted)
-        return result('busy', 409);
+        return { out: result('busy', 409), settled: false };
     try {
         const end = await pushed.promise;
-        return end?.ok ? outcome : result('queue_error', 503);
+        if (end?.ok)
+            return { out: outcome ?? result('queue_error', 503), settled: false };
+        if (end?.reason !== 'timeout')
+            return { out: result('queue_error', 503), settled: false };
+        detached = true;
+        settle(host.file, entry, timeoutOutcome(outcome, completed), host.now());
+        return { out: result('queue_error', 503), settled: true };
     }
     finally {
         active = false;
     }
 }
 function busy(state, queue, id, entry) {
-    if (state.waking || state.running.has(id))
+    if (state.waking)
+        return true;
+    if (state.running.has(id))
+        return true;
+    if (state.pending.has(id))
         return true;
     if (!queue || queue.isBusy(id))
         return true;
@@ -331,8 +379,9 @@ async function requestTurn(host, state, job) {
     if (denial)
         return denial;
     try {
-        const out = await schedule(host, job, entry, queue);
-        settle(host.file, entry, out, host.now());
+        const { out, settled } = await schedule(host, job, entry, queue);
+        if (!settled)
+            settle(host.file, entry, out, host.now());
         return out;
     }
     finally {
@@ -375,7 +424,19 @@ function pairedTarget(host, body, client) {
         return null;
     return paired(host.cfgOf(), client.extId, id) ? id : null;
 }
-/** 仅影响明确授权的新通道。原 message 不触发二次生成，也不借用其权限。 */
+function acceptedMessage(out) {
+    const status = Number(out?.status);
+    return status >= 200 && status < 300 && out?.body?.ok !== false;
+}
+function messageBlocked(host, state, ctx) {
+    if (state.running.has(ctx.id))
+        return true;
+    if (state.pending.has(ctx.id))
+        return true;
+    return messageConflict(receipts(host.file, ctx.t), ctx.room, ctx.client.extId, ctx.body);
+}
+/** 仅影响明确授权的新通道。原 message 不触发二次生成，也不借用其权限。
+ * 先占 pending 防并发绕过；只有原入口受理成功才写 10 分钟冷却，被拒立即释放。 */
 async function message(host, state, args, original) {
     const { body, client } = args;
     const id = pairedTarget(host, body, client);
@@ -383,12 +444,20 @@ async function message(host, state, args, original) {
         return original(args);
     const t = host.now();
     const room = hash(id);
-    if (state.running.has(id) || messageConflict(receipts(host.file, t), room, client.extId, body)) {
+    if (messageBlocked(host, state, { id, room, t, client, body })) {
         host.audit({ op: 'pluginCall', chatId: id, note: 'message_conflict' });
         return result('conflict', 409);
     }
-    rememberMessage(state.messages, room, t);
-    return original(args);
+    state.pending.add(id);
+    try {
+        const out = await original(args);
+        if (acceptedMessage(out))
+            rememberMessage(state.messages, room, host.now());
+        return out;
+    }
+    finally {
+        state.pending.delete(id);
+    }
 }
 function awakeAllowed(host, id) {
     try {
@@ -419,7 +488,7 @@ async function withAwake(state, wake) {
  * 同步预占落盘后才允许生成；不确定投递不重试。持久化键不含原话、令牌或明文目标。 */
 export function createControlledTurns(deps) {
     const host = { ...deps, now: deps.now ?? Date.now };
-    const state = { running: new Set(), messages: new Map(), waking: false };
+    const state = { running: new Set(), pending: new Set(), messages: new Map(), waking: false };
     return {
         run: job => run(host, state, job),
         message: (args, original) => message(host, state, args, original),
