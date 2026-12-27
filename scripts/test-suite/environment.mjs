@@ -20,6 +20,7 @@ function childEnvironment(root) {
     HOME: home, USERPROFILE: home, APPDATA: dir('app'), LOCALAPPDATA: dir('local'),
     TEMP: temp, TMP: temp, TMPDIR: temp, XDG_CACHE_HOME: cache,
     PSModuleAnalysisCachePath: join(cache, 'ModuleAnalysisCache'),
+    DSH_ROOST_DEBOUNCER_OFFLINE: '1',
     ROOST_LAUNCHER_DIR: dir('launcher'), npm_config_cache: dir('npm'), npm_config_offline: 'true',
   };
 }

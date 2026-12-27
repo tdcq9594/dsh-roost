@@ -11,6 +11,7 @@
  *      查 /mind（st.hits 与 memoryDynamicText）与 /memory/recall-preview（dry 原始召回）。
  */
 
+import { applyOfflineHost } from './offline-host.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { toolScope } from './d2-tool-scope.js';
@@ -405,7 +406,7 @@ async function bootInboundHost(markerText) {
     dir,
   };
   const host = await import(`../src/host.js?b264=${Date.now()}-${Math.random()}`);
-  host.apply(ctx);
+  applyOfflineHost(host, ctx);
 
   const call = async (path, { method = 'GET', body = undefined } = {}) => {
     const key = `/roost/api${String(path).split('?')[0]}`;

@@ -101,6 +101,7 @@ function isolationFixture(cwd, name) {
       const e = process.env;
       assert.equal(e.TZ, 'UTC');
       assert.equal(e.DSH_ROOST_DATA, undefined);
+      assert.equal(e.DSH_ROOST_DEBOUNCER_OFFLINE, '1');
       assert.equal(e.QQ_APP_ID, undefined);
       assert.equal(e.HOME, e.USERPROFILE);
       assert.equal(e.TEMP, e.TMP);
@@ -118,7 +119,7 @@ function isolationFixture(cwd, name) {
 
 test('并行与重复轮次各用独立目录，清掉业务变量和外部缓存，保留时区和跳过计数', t => {
   const cwd = suiteCopy(t);
-  const env = { ...process.env, TZ: 'UTC', DSH_ROOST_DATA: cwd, ROOST_LAUNCHER_DIR: cwd, QQ_APP_ID: 'dummy' };
+  const env = { ...process.env, TZ: 'UTC', DSH_ROOST_DATA: cwd, DSH_ROOST_DEBOUNCER_OFFLINE: '0', ROOST_LAUNCHER_DIR: cwd, QQ_APP_ID: 'dummy' };
   for (const name of ['a', 'b']) isolationFixture(cwd, name);
   const child = runSuite(cwd, ['--repeat', '2', '--jobs', '2'], env);
   assert.equal(child.status, 0, child.stdout + child.stderr);

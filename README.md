@@ -369,7 +369,7 @@ QQ 侧依托自家的 [栖 Roost](https://github.com/roost-qq/qq-bot-roost)，�
 
 全量用 `npm test` 或 `npm run test:parallel`，串行复现用 `npm run test:serial`。并行入口保留每项 120 秒超时，默认按可用 CPU 数减一调度，最少 1 路、最多 8 路。共享机器可以用 `--jobs 4` 限制并行度。重文件先启动，分片时依次放入预估总耗时最短的一片。
 
-`test:parallel` 和 `test:shard` 自动为每个文件分配独立的用户目录、临时区、离线 npm 缓存和空启动器目录。需要 UTC 时只设 `TZ=UTC`。每个文件另有 120 秒硬上限，可用 `--file-timeout <毫秒>` 单独调整。查看 `[suite]` 的分片、轮次和文件名定位卡住的文件，或查看报告的 `runs[].files`。超时会回收该文件的进程树并记为失败。
+`test:parallel` 和 `test:shard` 自动为每个文件分配独立的用户目录、临时区、离线 npm 缓存和空启动器目录，并通过宿主的离线开关禁用去抖模型自动下载。需要 UTC 时只设 `TZ=UTC`。每个文件另有 120 秒硬上限，可用 `--file-timeout <毫秒>` 单独调整。查看 `[suite]` 的分片、轮次和文件名定位卡住的文件，或查看报告的 `runs[].files`。超时会回收该文件的进程树并记为失败。
 
 ```sh
 npm run test:parallel -- --report suite.json

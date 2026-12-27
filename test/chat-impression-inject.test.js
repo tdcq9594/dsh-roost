@@ -11,6 +11,7 @@
  *   · 配置归一化与客户端文案（D5：不加控件）。
  */
 import { readClientSource } from './client-source.js';
+import { applyOfflineHost } from './offline-host.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
@@ -319,7 +320,7 @@ async function bootHostWithEvent({ config = {}, memory = MEM_SEED, chatProfiles 
     dir,
   };
   const host = await import(`../src/host.js?inj=${Date.now()}-${Math.random()}`);
-  host.apply(ctx);
+  applyOfflineHost(host, ctx);
 
   const deadline = Date.now() + 5000;
   let memCtx = null;

@@ -1,5 +1,6 @@
 // 169 B2 · 记忆整理运行时接线：POST/GET 路由、手动/dry/预算先落盘、catchUp 定时、
 // shortTerm 注入、U43 护栏、冲突重放与源码契约（158 §5/§8/§9.4）。
+import { applyOfflineHost } from './offline-host.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { toolScope } from './d2-tool-scope.js';
@@ -182,7 +183,7 @@ async function boot({
   globalThis.clearInterval = () => {};
 
   const host = await import(`../src/host.js?mr=${Date.now()}-${Math.random()}`);
-  host.apply(ctx);
+  applyOfflineHost(host, ctx);
 
   const call = async (path, { method = 'GET', body = undefined } = {}) => {
     const key = `/roost/api${String(path).split('?')[0]}`;
@@ -766,7 +767,7 @@ async function bootInbound({ config = {}, shortTerm = null, event = null } = {})
     dir,
   };
   const host = await import(`../src/host.js?mrinb=${Date.now()}-${Math.random()}`);
-  host.apply(ctx);
+  applyOfflineHost(host, ctx);
 
   const call = async (path, { method = 'GET', body = undefined } = {}) => {
     const key = `/roost/api${String(path).split('?')[0]}`;
