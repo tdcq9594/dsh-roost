@@ -5961,6 +5961,15 @@ export function apply(ctx) {
   const speaker = new Map();
   const groupSettings = createGroupSettings({
     read: loadConfigForRecheck, save: next => { cfg = saveConfig(next); }, audit,
+    isRecalled: (chatId, message) => {
+      try { return recalledStore.hasAny(chatId, [message?.id]); } catch { return false; }
+    },
+    isRevoked: (chatId, message) => {
+      try {
+        const active = turnControl.get(chatId);
+        return Array.isArray(active?.revoked) && active.revoked.includes(String(message?.id ?? ''));
+      } catch { return false; }
+    },
   });
   const groupToolReady = new WeakMap();
 

@@ -164,3 +164,30 @@ test('空回执与非数组字段按旧桥处理，别名禁用和改名不能�
     assert.deepEqual(next.resolve('host', 'reset', ' 重开 '), { name: 'reset', trigger: '重开' });
   }
 });
+
+test('停用扩展主名不占原名：同名扩展拿回原名，隐藏命令别名仍可解析', () => {
+  const source = [
+    ext('aa', { ...command('refresh', '刷新'), hidden: true }),
+    ext('bb', command('refresh')),
+  ];
+  const plan = planCommandCatalog(source, null);
+  const [aa, bb] = plan.extensions;
+  assert.equal(bb.commands[0].name, 'refresh');
+  assert.equal(aa.commands[0].hidden, true);
+  assert.notEqual(aa.commands[0].name, 'refresh');
+  assert.deepEqual(aa.commands[0].aliases, ['刷新']);
+  const active = acceptCommandCatalog(plan, {});
+  assert.deepEqual(active.resolve('ext:aa', aa.commands[0].name, '刷新'), { name: 'refresh', trigger: '刷新' });
+  assert.equal(active.resolve('ext:aa', 'refresh', 'refresh'), null);
+  assert.deepEqual(active.resolve('ext:bb', 'refresh', 'refresh'), { name: 'refresh', trigger: 'refresh' });
+});
+
+test('扩展全部触发名被禁（隐藏且无别名）仍整条跳过；宿主隐藏命令行为不变', () => {
+  const plan = planCommandCatalog([
+    ext('aa', { name: 'hot', aliases: [], hidden: true }),
+    ext('bb', command('ok')),
+  ], { name: 'dsh', commands: [{ ...command('dstatus', '状态'), hidden: true }] });
+  assert.deepEqual(plan.extensions[0].commands, []);
+  assert.equal(plan.extensions[1].commands[0].name, 'ok');
+  assert.deepEqual(plan.host.commands[0], { ...command('dstatus', '状态'), hidden: true });
+});
