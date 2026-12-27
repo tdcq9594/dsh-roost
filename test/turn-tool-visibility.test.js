@@ -284,6 +284,24 @@ if (dsh) test('DSH 守卫拒绝晚到且只响应 get 的非托管来源', async
   cut.off();
 });
 
+test('执行守卫按同一掩码拒绝被 deny 的定义，动态加载复核同判据', async () => {
+  const agent = await fixture();
+  const view = permissions.toolRegistrationAgent(agent);
+  const defs = own.map(name => definition(name));
+  for (const tool of defs) view.ctx.tools.register(tool);
+  const cut = planner(defaultStore())(agent, { bucket: 'member', mode: 'all', chatId: 'group', personaTools: [] });
+  assert.ok(cut.ok || cut.nothing, cut.reason);
+  for (const tool of defs) {
+    const allowed = tool.name === 'qq_send' || tool.name === 'qq_close';
+    const denial = agent.ctx.tools.checkGuards({ agent, name: tool.name, definition: tool });
+    if (allowed) assert.equal(denial, undefined, tool.name);
+    else assert.match(String(denial?.reason ?? denial), /未授权工具/, tool.name);
+    assert.equal(permissions.turnToolAllowed(agent, tool.name), allowed, tool.name);
+  }
+  cut.off?.();
+  assert.equal(permissions.turnToolAllowed(agent, 'qq_mute'), true);
+});
+
 if (dsh) test('真实 ToolStep 投影 48 个宿主定义、4 个框架工具、2 个扩展示例和 2 个继承工具', async t => {
   const { captureMatrix } = await import('./d2-native-matrix.mjs');
   const rows = await captureMatrix(dsh);

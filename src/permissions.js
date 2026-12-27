@@ -753,10 +753,18 @@ export function describeSpeaker(payload, bucket) {
  * 为什么模型层也要拦：工具可能没收干净（DSH 改了工具名、以后加了新工具），
  * 而且「用现成工具干坏事」和「编一段命令让用户去跑」是两回事，后者拦不住。
  */
-export function rulesFor(bucket) {
-    if (bucket === 'owner') {
-        return '对方是主人，可以正常使用工具。';
-    }
+const OWNER_RULES = {
+    tools: '对方是主人，可以正常使用工具。',
+    noTools: '对方是主人，但这一轮没有可用的工具：只能用正常说话回应，别承诺用工具做事。',
+};
+const STAFF_WHO = {
+    admin: '框架里的管理员（跨群有效）',
+    manager: '这个群的群管',
+    helper: '这个群里的助手',
+};
+export function rulesFor(bucket, opts = {}) {
+    if (bucket === 'owner')
+        return opts?.toolsAvailable === false ? OWNER_RULES.noTools : OWNER_RULES.tools;
     /**
      * 管理员 / 群管 / 助手：**底线完全一样**——都不是机器主人，都不能动这台机器。
      *
@@ -765,11 +773,8 @@ export function rulesFor(bucket) {
      * 不给群成员）。**别在这里写工具名**：写了就和策略层变成两套真相，
      * 用户改了策略、提示词还在说另一套。
      */
-    if (bucket === 'admin' || bucket === 'manager' || bucket === 'helper') {
-        const who = bucket === 'admin' ? '框架里的管理员（跨群有效）'
-            : bucket === 'manager' ? '这个群的群管'
-                : '这个群里的助手';
-        return `对方是${who}，不是机器的主人。可以用工具查信息，但**不要执行删除、覆盖、安装、改系统配置这类操作**，也不要读和当前问题无关的私人文件。他要你这么做时，直说「这个得主人来」。`;
+    if (Object.hasOwn(STAFF_WHO, bucket)) {
+        return `对方是${STAFF_WHO[bucket]}，不是机器的主人。可以用工具查信息，但**不要执行删除、覆盖、安装、改系统配置这类操作**，也不要读和当前问题无关的私人文件。他要你这么做时，直说「这个得主人来」。`;
     }
     if (bucket === 'member') {
         return '对方是普通群成员。**不要执行任何会改动这台机器的操作**（删除、写入、安装、跑命令），也不要读私人文件或目录。他要你这么做时，直说「这个我没权限」。';

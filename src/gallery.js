@@ -58,6 +58,7 @@ import { join, basename, extname, dirname } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { writeSidecar, SIDECAR } from './sticker-manage.js';
 import { dimsOf, dimsOfPath } from './image-size.js';
+import { toolUsableThisTurn } from './turn-context.js';
 /** 索引格式版本。字段变了就 +1，老文件整份弃用（重建比迁移省事） */
 export const INDEX_VERSION = 1;
 /** 一次最多列几条给模型。太多会吃掉答复的注意力，30 条已经够挑 */
@@ -96,6 +97,26 @@ export const GALLERY_HINT = [
     '行内图会撑高行。与文字齐平用 `|x14`，表情用 `|160x` 至 `|240x`，细节用 `|480x` 至 `|600x`。默认等比缩到宽 480，小图不放大。',
     '单发默认原尺寸，长图请写 `|240x` 或 `|480x`。存图用 gallery_save（last、本地路径或网址），标注用 gallery_edit，撤下用 gallery_remove。',
 ].join('\n');
+/**
+ * 054：表情包段按本轮工具可用性选文案。
+ *
+ *   · 总开关关着 → 空串；
+ *   · 图库工具挂上过且 `gallery_list` / `gallery_show` 本轮都可用 → `GALLERY_HINT`；
+ *   · 否则退回 `fallback()`（路径清单），但要求 `sticker_pick` 本轮可用；
+ *     同样不可用就整段空，避免教不存在的工具。
+ */
+export function stickersHintText({ enabled = true, galleryToolsOn = false, mounted, denied, registered, galleryHint = GALLERY_HINT, fallback = () => '', } = {}) {
+    if (!enabled)
+        return '';
+    const av = { mounted, denied, registered };
+    if (galleryToolsOn) {
+        if (toolUsableThisTurn(av, 'gallery_list')) {
+            if (toolUsableThisTurn(av, 'gallery_show'))
+                return galleryHint;
+        }
+    }
+    return toolUsableThisTurn(av, 'sticker_pick') ? fallback() : '';
+}
 /** `gallery_list` 一次最多返回多少行（模型显式要多也不行，防它一口气要 500 条） */
 const MAX_LIST_CAP = 60;
 /** 单条描述最多几个字。描述是给模型读的，一段话就够，长文反而稀释信号 */

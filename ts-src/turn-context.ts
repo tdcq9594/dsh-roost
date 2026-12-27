@@ -15,16 +15,68 @@
  * `markerCaps` / `usableToolNames` / `buildOutputPrompt`），不另抄一份措辞。
  */
 
-import { describeSpeaker, rulesFor, shouldHideOutputPrompt } from './permissions.js';
+import {
+  describeSpeaker, rulesFor, shouldHideOutputPrompt, toolWasDenied, OUTPUT_TOOLS,
+} from './permissions.js';
 import { moodPrompt } from './mood-observe.js';
 import { markerCaps, pickMarkerContract, usableToolNames } from './marker-contract.js';
 import { buildOutputPrompt } from './qq-tool-state.js';
 
-/** 907 稳定说明（留在 context；完整工具清单与逐轮裁剪在当轮动态段里给） */
+/** 907 稳定说明（留在 context；完整工具清单与逐轮裁剪在下方【发言方式】里给） */
 export const QQ_TOOLS_STABLE_HINT = [
-  '【发言方式】',
-  '说话要走工具，别写进正文。可用工具和写法见本轮动态上下文的【发言方式】。',
+  '【发言方式·摘要】',
+  '说话要走工具，别写进正文。可用工具和写法见下方【发言方式】。',
 ].join('\n');
+
+/** 本轮工具可用性判据的输入（全部显式传入，不读全局状态） */
+export type TurnToolAvailability = {
+  /** `qqToolRegistry.mountedOf(agent)`：缺失或 ok 不为 true 视为没挂上 */
+  mounted?: any;
+  /** 本轮被收走的工具名 */
+  denied?: Set<string> | string[] | null;
+  /** 注册清单（`promptToolNames(agent)`，含 deferred）；null = 读不到 */
+  registered?: Set<string> | string[] | null;
+};
+
+function toolNameSet(v: any): Set<string> | null {
+  return v ? new Set(v) : null;
+}
+
+/**
+ * 这一轮某个工具是否真的可用（与 `buildOutputPrompt` / 标记契约同口径）：
+ *   · 挂载结果必须 ok——缺失视为没挂上（不教）；
+ *   · 本轮 denied 优先于注册清单；
+ *   · 读不到注册清单时退回挂载清单，仍读不到就当不可用。
+ */
+export function toolUsableThisTurn(av: TurnToolAvailability | null | undefined, name: string): boolean {
+  if (av?.mounted?.ok !== true) return false;
+  if (toolWasDenied(av.denied, name)) return false;
+  const registered = toolNameSet(av.registered);
+  if (registered) return registered.has(name);
+  const mountedNames = toolNameSet(av.mounted.names);
+  return mountedNames ? mountedNames.has(name) : false;
+}
+
+/**
+ * 这一轮是否还有「业务工具」（输出通道 `qq_send` / `qq_close` 之外的工具）。
+ *
+ * 读得到注册清单时按「注册清单 - 本轮 denied - 输出通道」算；读不到时退回
+ * 人格声明的 `tools`（`[]` 或只列输出通道 = 没有业务工具）；都未知按有工具
+ * 处理，保持旧文案不误伤。
+ */
+export function hasBusinessToolsThisTurn(
+  av: TurnToolAvailability | null | undefined,
+  personaTools?: any,
+): boolean {
+  const registered = toolNameSet(av?.registered);
+  if (registered) {
+    const denied = toolNameSet(av?.denied);
+    const usable = denied ? usableToolNames(registered, denied) : registered;
+    return [...usable].some((n) => !OUTPUT_TOOLS.includes(n));
+  }
+  if (!Array.isArray(personaTools)) return true;
+  return personaTools.some((n) => !OUTPUT_TOOLS.includes(n));
+}
 
 /**
  * 907 段稳定部分：只在「QQ 输出工具确实挂上且本轮没被收走」时给。
@@ -55,6 +107,8 @@ export type TurnVolatileInput = {
     bucket?: string;
     affinityLine?: string;
     subscriptionQuoteLine?: string;
+    /** 本轮是否还有业务工具；false 时主人句不再承诺「可以正常使用工具」 */
+    toolsAvailable?: boolean;
   } | null;
   /** 标记契约（900）的运行态输入 */
   marker?: {
@@ -143,7 +197,7 @@ export function turnVolatileContext(input: TurnVolatileInput = {}): string {
     const permLines = [
       describeSpeaker(inp.speaker.payload, inp.speaker.bucket),
       String(inp.speaker.affinityLine ?? ''),
-      rulesFor(inp.speaker.bucket),
+      rulesFor(inp.speaker.bucket, { toolsAvailable: inp.speaker.toolsAvailable !== false }),
       String(inp.speaker.subscriptionQuoteLine ?? ''),
     ].filter(Boolean);
     if (permLines.length) sections.push(permLines.join('\n'));
