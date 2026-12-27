@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { inWindow } from './awake.js';
 import { appendLedger, readLedger, verifyChain, localDayOf } from './autotelic-ledger.js';
 import { parseConstraintRules, check } from './autotelic-constraint.js';
+import { scopeKey, legacyKeysFor, unscopeKey } from './persona-scope.js';
 const source = 'autotelic_revisit';
 const HOUR = 3600_000;
 const OBSERVATION_AGE = 7 * 24 * HOUR;
@@ -89,7 +90,31 @@ function humanChat(row) {
         return false;
     if (!['user', 'member'].includes(row.role))
         return false;
-    return row.id && !/^api-/i.test(row.id);
+    if (!row.id || /^api-/i.test(row.id))
+        return false;
+    /** P3-11：旧版人工日记没有 kind 标记，按 id 前缀兼容排除 */
+    if (/^cmd:/i.test(String(row.id)))
+        return false;
+    return true;
+}
+function messageIdsOf(row) {
+    return [row?.msgId, row?.eventId, row?.id, row?.messageId];
+}
+function memoryOffAt(ctx, chatId) {
+    try {
+        return ctx.revisit?.memoryOff?.(chatId) === true;
+    }
+    catch {
+        return false;
+    }
+}
+function recalledAt(ctx, chatId, ids) {
+    try {
+        return ctx.revisit?.recalled?.(chatId, ids) === true;
+    }
+    catch {
+        return false;
+    }
 }
 function recentText({ text, at }, t) {
     if (typeof text !== 'string' || !text.trim())
@@ -100,15 +125,56 @@ function recentText({ text, at }, t) {
 function observationRow({ id, at, text, chatId }) {
     return { id, at, text: text.slice(0, 200), source: 'chat', chatId, tag: '好奇' };
 }
+function revisitReadKey(chatId, personaId, scope) {
+    if (scope?.enabled !== true)
+        return chatId;
+    return scopeKey(chatId, personaId, true);
+}
+function revisitLegacyKeys(chatId, personaId, scope) {
+    if (scope?.enabled !== true || !personaId)
+        return [];
+    return legacyKeysFor({
+        chatId, personaId,
+        policy: scope.policy, owner: scope.owner,
+        byChat: scope.byChat, marks: scope.marks, enabled: true,
+    });
+}
+/** 人格隔离物理键行归一为逻辑 chatId，与观察层口径一致（P2-4） */
+function normalizeRevisitRow(row, chatId) {
+    if (!row || row.chatId === chatId)
+        return row;
+    return unscopeKey(row.chatId) === chatId ? { ...row, chatId } : row;
+}
+/**
+ * 回访读取 journal 的唯一入口（P2-4）。
+ *
+ * 按当前生效人格显式解析物理键与归属旧键，不依赖轮内 personaByChat 缓存；
+ * 同时承担记忆开关（P1-1）与撤回过滤（P1-2），供宿主接线与单测共用。
+ */
+export function readRevisitRows({ journal, chatId, persona = '', scope = null, limit = 40, memoryOff = false, recalled = null, }) {
+    const cid = String(chatId ?? '').trim();
+    if (!cid || memoryOff === true)
+        return [];
+    const pid = String(persona ?? '').trim();
+    const key = revisitReadKey(cid, pid, scope);
+    const raw = journal.listChat(key, limit, revisitLegacyKeys(cid, pid, scope)) || [];
+    const rows = raw.map(r => normalizeRevisitRow(r, cid));
+    return typeof recalled === 'function'
+        ? rows.filter(r => !recalled(cid, messageIdsOf(r)))
+        : rows;
+}
 /** 只将同群真人日记映射成 216 观察行，截断后再计算窗口签名。 */
 function observationRows(ctx, chatId, t) {
+    if (memoryOffAt(ctx, chatId))
+        return [];
     const { hideText } = ctx;
     return ctx.revisit.rowsOf(chatId)
-        .filter(r => r?.chatId === chatId)
+        .filter(r => unscopeKey(r?.chatId) === chatId)
         .filter(humanChat)
+        .filter(r => !recalledAt(ctx, chatId, messageIdsOf(r)))
         .filter(r => recentText(r, t))
         .filter(r => !hideText?.(r.text))
-        .map(observationRow);
+        .map(r => observationRow({ ...r, chatId }));
 }
 function observationWindow(ctx, chatId, t) {
     if (!ctx.roomAllowed(chatId))
@@ -169,6 +235,9 @@ function selectPlan(ctx, seed) {
     return firstMatch(ctx, groups, seed, claimed);
 }
 function currentEvidence(ctx, { seed, chatId, signature }) {
+    /** 发送前复核：记忆开关或撤回导致窗口签名变化都拒绝（P1-1/P1-2） */
+    if (memoryOffAt(ctx, chatId))
+        return false;
     if (!seedActive(ctx, seed))
         return false;
     if (!permitted(ctx).includes(chatId))
