@@ -208,18 +208,26 @@ function clonePersonaCfg(personaCfg: any) {
   try { return structuredClone(personaCfg || {}); } catch { return { ...(personaCfg || {}) }; }
 }
 
+/** 待处理发送者和已处理会话都按插入顺序淘汰最早的键。 */
+function trimPendingKeys(entries: Map<string, unknown> | Set<string>) {
+  if (entries.size > 300) entries.delete(entries.keys().next().value);
+}
+
 /** 未带 chatId 的按人改/清：登记待发送者下次真实发言时再按会话判定 */
 function registerPendingBySenderChange(deps: any, sid: string, id: any) {
   const pending = deps.pending;
   if (typeof pending?.set !== 'function') return;
-  if (bySenderMapId(deps.prevCfg?.persona, sid) === bySenderMapId(deps.cfg?.persona, sid)) return;
+  const before = deps.prevCfg?.persona;
+  const after = deps.cfg?.persona;
+  if (bySenderMapId(before, sid) === bySenderMapId(after, sid)) return;
+  // 比较和留存使用同一份配置。重新登记时把该发送者移到队尾。
   pending.delete(sid);
   pending.set(sid, {
-    prevPersona: clonePersonaCfg(deps.prevCfg?.persona || deps.cfg?.persona),
+    prevPersona: clonePersonaCfg(before || after),
     id: sessionText(id),
     done: new Set(),
   });
-  if (pending.size > 300) pending.delete(pending.keys().next().value);
+  trimPendingKeys(pending);
 }
 
 type ChangeBatch = {
@@ -297,7 +305,7 @@ function pendingTurnKeys(chatId: any, sessionKey: any) {
 function pendingDoneAdd(rec: any, doneKey: string) {
   if (!rec.done) rec.done = new Set();
   rec.done.add(doneKey);
-  if (rec.done.size > 300) rec.done.delete(rec.done.values().next().value);
+  trimPendingKeys(rec.done);
 }
 
 /**

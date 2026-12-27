@@ -128,3 +128,53 @@ test('autotelic_revisit：日/小时预算、链损坏、未知结果与失败�
   await x.make().tick();
   assert.equal(x.f.sent.length, 1);
 });
+
+test('autotelic_revisit：复核必须找回本次序号和键，只排除自身，其他来源同键也阻止发送', async t => {
+  const { writeFileSync } = await import('node:fs');
+  for (const change of ['missing', 'wrong-key', 'duplicate', 'unrelated']) {
+    const x = fixture(t);
+    x.f.model = () => {
+      const [project, own] = x.ledger();
+      if (change === 'missing' || change === 'wrong-key') {
+        writeFileSync(x.file, JSON.stringify(project) + '\n');
+      }
+      if (change !== 'missing') {
+        const key = change === 'duplicate' ? own.payload.key : 'other-key';
+        appendLedger(x.file, { kind: 'step', at: x.f.t, source: 'manual', payload: { key } });
+      }
+      return { ok: true, text: '观测顺利吗？' };
+    };
+    const result = await x.e.tick();
+    const rows = x.ledger();
+    const allowed = change === 'unrelated';
+    assert.equal(result.outcome, allowed ? 'sent' : 'forbidden', change);
+    assert.equal(x.f.calls.length, 1);
+    assert.equal(x.f.sent.length, Number(allowed));
+    assert.equal(verifyChain(rows).ok, true);
+    assert.equal(rows.at(-1).payload.claimSeq, 2);
+    assert.equal(rows.at(-1).verdict, allowed ? 'pass' : 'reject');
+  }
+});
+
+test('autotelic_revisit：反馈可缺省，生成中撤销种子或只抑制好奇标签均停止发送', async t => {
+  const { dirname } = await import('node:path');
+  for (const change of ['none', 'seed', 'tag']) {
+    const x = fixture(t);
+    let suppressed = false;
+    const feedback = { weightOf: tag => suppressed && tag === '好奇' ? 0 : 1 };
+    const engine = createAutotelic({
+      dir: dirname(x.file), now: () => x.f.t, cfgOf: () => x.c, isChatAllowed: () => true,
+      feedback: change === 'none' ? undefined : feedback,
+      revisit: { settings: () => x.plan, rowsOf: () => x.rows, run: x.f.turns.run },
+    });
+    x.f.model = () => {
+      if (change === 'seed') x.c.seeds = ['新种子'];
+      if (change === 'tag') suppressed = true;
+      return { ok: true, text: '观测顺利吗？' };
+    };
+    const result = await engine.tick();
+    assert.equal(result.outcome, change === 'none' ? 'sent' : 'forbidden', change);
+    assert.equal(x.f.calls.length, 1);
+    assert.equal(x.f.sent.length, change === 'none' ? 1 : 0);
+  }
+});

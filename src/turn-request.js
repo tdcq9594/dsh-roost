@@ -7,14 +7,26 @@ import { isOff, isOn } from './toggle.js';
 const MIN = 60_000;
 const DAY = 1440 * MIN;
 const ROOM_COOLDOWN = 10 * MIN;
-const hash = (...items) => createHash('sha256').update(JSON.stringify(items)).digest('hex');
-const fields = ['requestId', 'chatId', 'reason', 'context'];
+const textLimits = [['chatId', 128], ['reason', 160], ['context', 800]];
+const fields = new Set(['requestId', ...textLimits.map(([key]) => key)]);
 const scopes = ['proactive:write', 'agent:write', 'message:write'];
 const success = new Set(['sent', 'review', 'dry', 'skipped']);
 const consumed = new Set(['inflight', 'sent', 'review', 'unknown']);
-const result = (state, status = 200) => ({
-    status, body: success.has(state) ? { ok: true, state } : { ok: false, error: state },
-});
+const deliveryStatus = new Map([['sent', 200], ['review', 202], ['dry', 200]]);
+function hash(...items) {
+    return createHash('sha256').update(JSON.stringify(items)).digest('hex');
+}
+function requestIdentity(channel, extId, requestId) {
+    const source = hash(channel, extId);
+    return { source, key: hash(source, requestId) };
+}
+function result(state, status = 200) {
+    const body = success.has(state) ? { ok: true, state } : { ok: false, error: state };
+    return { status, body };
+}
+function outcomeOf(body) {
+    return body.state || body.error;
+}
 function validText(v, max) {
     if (typeof v !== 'string' || v.length > max)
         return false;
@@ -25,26 +37,30 @@ function validEnvelope(body) {
         return false;
     if (Array.isArray(body))
         return false;
-    if (!Object.keys(body).every(k => fields.includes(k)))
+    if (!Object.keys(body).every(k => fields.has(k)))
         return false;
     return typeof body.requestId === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(body.requestId);
 }
 function validBody(body) {
     if (!validEnvelope(body))
         return false;
-    const { chatId, reason, context } = body;
-    if (!validText(chatId, 128) || chatId !== chatId.trim())
+    if (!textLimits.every(([key, max]) => validText(body[key], max)))
         return false;
-    return validText(reason, 160) && validText(context, 800);
+    return body.chatId === body.chatId.trim();
+}
+/** 配置缺失或格式非法时，权限、配对与主动群列表一律按空处理。 */
+function configuredList(value) {
+    return Array.isArray(value) ? value : [];
 }
 function granted(client) {
     if (!client?.extId || isOff(client.enabled))
         return false;
-    return Array.isArray(client.scopes) && scopes.every(s => client.scopes.includes(s));
+    const grants = configuredList(client.scopes);
+    return scopes.every(s => grants.includes(s));
 }
 function paired(cfg, extId, chatId) {
-    const pairs = cfg?.roostHost?.turnRequests;
-    return Array.isArray(pairs) && pairs.some(p => p?.extId === extId && p?.chatId === chatId);
+    const pairs = configuredList(cfg?.roostHost?.turnRequests);
+    return pairs.some(p => p?.extId === extId && p.chatId === chatId);
 }
 function stillGranted(live, client, cfg, chatId) {
     if (!granted(live))
@@ -53,36 +69,39 @@ function stillGranted(live, client, cfg, chatId) {
         return false;
     return paired(cfg, client.extId, chatId);
 }
+function pluginJob(body, client, clientOf) {
+    const { extId } = client;
+    return {
+        ...body, source: 'pluginCall', extId,
+        allowed: cfg => stillGranted(clientOf(client.id), { hash: client.hash, extId }, cfg, body.chatId),
+    };
+}
+function rejectPluginCall(audit, state, status) {
+    audit({ op: 'pluginCall', note: state });
+    return result(state, status);
+}
 /** 外部请求只认令牌，不允许传入目标类型、用户、回复地址、工具或系统提示。 */
 export function createTurnRequestHook({ run, audit, clientOf }) {
-    function reject(state, status) {
-        audit({ op: 'pluginCall', note: state });
-        return result(state, status);
-    }
     return async ({ body, client }) => {
         if (!granted(client))
-            return reject('forbidden', 403);
+            return rejectPluginCall(audit, 'forbidden', 403);
         if (!validBody(body))
-            return reject('bad_request', 400);
-        const { extId } = client;
-        return run({
-            ...body, source: 'pluginCall', extId,
-            allowed: cfg => stillGranted(clientOf(client.id), { hash: client.hash, extId }, cfg, body.chatId),
-        });
+            return rejectPluginCall(audit, 'bad_request', 400);
+        return run(pluginJob(body, client, clientOf));
     };
 }
 function inflightReceipt(job, at) {
-    const source = hash(job.source, job.extId);
+    const identity = requestIdentity(job.source, job.extId, job.requestId);
     return {
-        room: hash(job.chatId), source, key: hash(source, job.requestId),
+        room: hash(job.chatId), ...identity,
         digest: hash(job.chatId, job.reason, job.context), content: hash(job.context.trim()),
         at, state: 'inflight', status: 409,
     };
 }
 function validReceipt(row) {
-    if (!row?.key || !row.room)
+    if (!row)
         return false;
-    return Number.isFinite(row.at) && !!row.state;
+    return [row.key, row.room, row.state, Number.isFinite(row.at)].every(Boolean);
 }
 function receipts(file, t) {
     try {
@@ -112,48 +131,59 @@ function rateLimited(rows, entry) {
         return true;
     return recent.filter(r => r.source === entry.source).length >= 3;
 }
+function inRoom(rows, room) {
+    return rows.filter(r => r.room === room);
+}
+function recentReceipt(rows, at) {
+    return rows.some(r => at - r.at < ROOM_COOLDOWN);
+}
+function roomCooling(rows, entry) {
+    const room = inRoom(rows, entry.room);
+    return recentReceipt(room, entry.at) || room.some(r => r.content === entry.content);
+}
 function priorResult(rows, entry) {
     const old = rows.find(r => r.key === entry.key);
     if (old)
         return replay(old, entry);
-    const room = rows.filter(r => r.room === entry.room);
-    if (room.some(r => r.content === entry.content || entry.at - r.at < ROOM_COOLDOWN)) {
+    if (roomCooling(rows, entry))
         return result('cooldown', 429);
-    }
     if (rateLimited(rows, entry))
         return result('rate_limited', 429);
     return null;
 }
 function settle(file, entry, out, t) {
     // 等待模型时其他群也会写回执，必须重读再合并本次结果。
-    const final = { ...entry, state: out.body.state || out.body.error, status: out.status };
+    const final = { ...entry, state: outcomeOf(out.body), status: out.status };
     const updated = receipts(file, t).map(r => r.key === entry.key ? final : r);
     writeJsonAtomic(file, updated);
 }
 function consumedBy(rows, id) {
-    const room = hash(id);
-    return rows.filter(r => r.room === room && consumed.has(r.state));
+    return inRoom(rows, hash(id)).filter(r => consumed.has(r.state));
 }
 function awakeGroup(host, cfg, id) {
-    if (cfg?.enabled !== true || !Array.isArray(cfg.groups))
+    if (cfg?.enabled !== true)
         return null;
-    const group = cfg.groups.find(g => g?.chatId === id);
+    const group = configuredList(cfg.groups).find(g => g?.chatId === id);
     if (!group || !host.authz(id))
         return null;
     return group;
 }
-function groupBudget(host, id, rows, t) {
+function awakeCandidate(host, cfg, group, id, t) {
+    const st = host.awakeState(id) ?? {};
+    if (st.inflight || t - st.lastBotAt < ROOM_COOLDOWN)
+        return null;
+    const [candidate] = groupCandidates({ groups: [group], cfg, now: t, authzOf: () => true, stateOf: () => st });
+    return candidate;
+}
+function groupBudget(host, id, used, t) {
     const cfg = host.cfgOf().awake;
     const group = awakeGroup(host, cfg, id);
     if (!group)
         return false;
-    const st = host.awakeState(id);
-    if (st?.inflight || t - st?.lastBotAt < ROOM_COOLDOWN)
-        return false;
-    const [candidate] = groupCandidates({ groups: [group], cfg, now: t, authzOf: () => true, stateOf: () => st });
+    const candidate = awakeCandidate(host, cfg, group, id, t);
     if (!candidate?.ok)
         return false;
-    return candidate.count + consumedBy(rows, id).length < (cfg.maxPerGroupPerDay ?? 3);
+    return candidate.count + used.length < (cfg.maxPerGroupPerDay ?? 3);
 }
 function permission(host, job) {
     const cfg = host.cfgOf();
@@ -167,13 +197,16 @@ function permission(host, job) {
         return result('dry');
     return null;
 }
+function remainingBudget(host, id, entry) {
+    const t = host.now();
+    const used = consumedBy(receipts(host.file, t), id);
+    return groupBudget(host, id, used.filter(r => r.key !== entry.key), t);
+}
 function checkInitiative(host, job, entry, roll) {
     const denial = permission(host, job);
     if (denial)
         return { denial };
-    const t = host.now();
-    const others = receipts(host.file, t).filter(r => r.key !== entry.key);
-    if (!groupBudget(host, job.chatId, others, t))
+    if (!remainingBudget(host, job.chatId, entry))
         return { denial: result('group_budget', 429) };
     const verdict = host.decide().checkInitiative(job.chatId, roll);
     if (!verdict.go)
@@ -194,32 +227,36 @@ function validateOutput(text) {
         return { denial: result('unsafe_output', 422) };
     return { text };
 }
+function guardedDraft(host, job, reply) {
+    if (!reply?.ok || typeof reply.text !== 'string')
+        return { denial: result('model_error', 502) };
+    return validateOutput(host.guard(reply.text.trim(), job.chatId).trim());
+}
 async function draft(host, job) {
     let reply;
     try {
         reply = await host.generate(generationOptions(job));
     }
     catch {
-        return { denial: result('model_error', 502) };
+        reply = null;
     }
-    if (!reply?.ok || typeof reply.text !== 'string')
-        return { denial: result('model_error', 502) };
-    return validateOutput(host.guard(reply.text.trim(), job.chatId).trim());
+    return guardedDraft(host, job, reply);
+}
+function deliveryPayload(job, entry, text) {
+    return {
+        scene: 'group', kind: 'group', target: job.chatId, text, hasGroupAuthz: true,
+        requestId: 'controlled-' + entry.key, sentSource: job.source,
+    };
 }
 async function deliver(host, job, entry, text) {
     let state = 'unknown';
     try {
-        state = classifySendResult(await host.send({
-            scene: 'group', kind: 'group', target: job.chatId, text, hasGroupAuthz: true,
-            requestId: 'controlled-' + entry.key, sentSource: job.source,
-        }));
+        state = classifySendResult(await host.send(deliveryPayload(job, entry, text)));
     }
     catch { /* 可能已经投递，按未知结算 */ }
     if (state === 'sent')
         host.decide().noteInitiative(job.chatId);
-    if (state === 'review')
-        return result(state, 202);
-    return result(state, success.has(state) ? 200 : 502);
+    return result(state, deliveryStatus.get(state) ?? 502);
 }
 /** 正文生成期间可能超时、撤权或出现新消息。沿用首次抽签，复核后同步进入发送。 */
 function deliveryDenial(host, job, entry, { live, roll, text }) {
@@ -267,24 +304,32 @@ function busy(state, queue, id, entry) {
         return true;
     return (state.messages.get(entry.room) || 0) > entry.at;
 }
-/** 检查和预占之间不能让出执行权。排队失败也要结算，防止重发。 */
-async function requestTurn(host, state, job) {
-    const denied = permission(host, job);
-    if (denied)
-        return denied;
+/** 检查和预占之间不能让出执行权。 */
+function reserveTurn(host, state, job) {
     const id = job.chatId;
     const entry = inflightReceipt(job, host.now());
     const rows = receipts(host.file, entry.at);
     const prior = priorResult(rows, entry);
     if (prior)
-        return prior;
+        return { denial: prior };
     const queue = host.queueOf();
     if (busy(state, queue, id, entry))
-        return result('busy', 409);
-    if (!groupBudget(host, id, rows, entry.at))
-        return result('group_budget', 429);
+        return { denial: result('busy', 409) };
+    const used = consumedBy(rows, id);
+    if (!groupBudget(host, id, used, entry.at))
+        return { denial: result('group_budget', 429) };
     writeJsonAtomic(host.file, [...rows, entry]);
     state.running.add(id);
+    return { id, entry, queue };
+}
+/** 排队失败也要结算，防止重发。 */
+async function requestTurn(host, state, job) {
+    const denied = permission(host, job);
+    if (denied)
+        return denied;
+    const { denial, id, entry, queue } = reserveTurn(host, state, job);
+    if (denial)
+        return denial;
     try {
         const out = await schedule(host, job, entry, queue);
         settle(host.file, entry, out, host.now());
@@ -294,6 +339,10 @@ async function requestTurn(host, state, job) {
         state.running.delete(id);
     }
 }
+function auditTurn(host, job, body) {
+    const note = [job.extId, outcomeOf(body), body.replay ? 'replay' : ''].filter(Boolean).join(' ');
+    host.audit({ op: job.source, chatId: job.chatId, note });
+}
 async function run(host, state, job) {
     let out;
     try {
@@ -302,17 +351,15 @@ async function run(host, state, job) {
     catch {
         out = result('storage_error', 503);
     }
-    const { body } = out;
-    const note = [job.extId, body.state || body.error, body.replay ? 'replay' : ''].filter(Boolean).join(' ');
-    host.audit({ op: job.source, chatId: job.chatId, note });
+    auditTurn(host, job, out.body);
     return out;
 }
 function messageConflict(rows, room, extId, body) {
-    const key = hash(hash('pluginCall', extId), body.requestId);
+    const { key } = requestIdentity('pluginCall', extId, body.requestId);
     if (rows.some(r => r.key === key))
         return true;
     const content = hash(String(body.text || '').trim());
-    return rows.some(r => r.room === room && r.content === content);
+    return inRoom(rows, room).some(r => r.content === content);
 }
 function rememberMessage(messages, room, t) {
     for (const [k, until] of messages) {
@@ -321,12 +368,18 @@ function rememberMessage(messages, room, t) {
     }
     messages.set(room, t + ROOM_COOLDOWN);
 }
+function pairedTarget(host, body, client) {
+    const payload = body ?? {};
+    const id = String(payload.target ?? payload.chatId ?? '').trim();
+    if (!client?.extId)
+        return null;
+    return paired(host.cfgOf(), client.extId, id) ? id : null;
+}
 /** 仅影响明确授权的新通道。原 message 不触发二次生成，也不借用其权限。 */
 async function message(host, state, args, original) {
     const { body, client } = args;
-    const target = body?.target ?? body?.chatId;
-    const id = String(target ?? '').trim();
-    if (!client?.extId || !paired(host.cfgOf(), client.extId, id))
+    const id = pairedTarget(host, body, client);
+    if (id === null)
         return original(args);
     const t = host.now();
     const room = hash(id);
@@ -340,16 +393,26 @@ async function message(host, state, args, original) {
 function awakeAllowed(host, id) {
     try {
         const t = host.now();
-        const rows = receipts(host.file, t);
-        const used = consumedBy(rows, id);
+        const used = consumedBy(receipts(host.file, t), id);
         if (!used.length)
             return true;
-        if (used.some(r => t - r.at < ROOM_COOLDOWN))
+        if (recentReceipt(used, t))
             return false;
-        return groupBudget(host, id, rows, t);
+        return groupBudget(host, id, used, t);
     }
     catch {
         return false;
+    }
+}
+async function withAwake(state, wake) {
+    if (state.running.size || state.waking)
+        return [];
+    state.waking = true;
+    try {
+        return await wake();
+    }
+    finally {
+        state.waking = false;
     }
 }
 /** 插件回合和自驱回访共用宿主的同群队列、判定器、主动配额与发送回执。
@@ -360,17 +423,7 @@ export function createControlledTurns(deps) {
     return {
         run: job => run(host, state, job),
         message: (args, original) => message(host, state, args, original),
-        async withAwake(wake) {
-            if (state.running.size || state.waking)
-                return [];
-            state.waking = true;
-            try {
-                return await wake();
-            }
-            finally {
-                state.waking = false;
-            }
-        },
+        withAwake: wake => withAwake(state, wake),
         awakeAllowed: id => awakeAllowed(host, id),
     };
 }

@@ -3,7 +3,22 @@ import { isOff, isOn } from './toggle.js';
 
 const WRITE_COOLDOWN_MS = 60_000;
 
-function humanMessage(id) {
+function isProbability(value) {
+  return Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+// 工具声明与运行时校验共用白名单，Map 不接受原型链上的键。
+const settings = new Map([
+  ['interjectChance', { type: 'number', description: '旁听插话概率，0 到 1', valid: isProbability }],
+  ['engagedEnabled', { type: 'boolean', description: '是否允许续接', valid: value => typeof value === 'boolean' }],
+]);
+
+function settingParameters() {
+  return Object.fromEntries(Array.from(settings, ([key, { type, description }]) => [key, { type, description }]));
+}
+
+function humanMessage(message) {
+  const id = message?.id;
   return !!id && !/^api-/i.test(id);
 }
 
@@ -15,15 +30,14 @@ function groupOwnerId(s, chatId) {
 
 function ownerMessages(s, chatId) {
   const uid = groupOwnerId(s, chatId);
-  if (!uid || !humanMessage(s.payload.id)) return [];
+  if (!uid || !humanMessage(s.payload)) return [];
   if (!Array.isArray(s.turnMessages)) return [];
-  return s.turnMessages.filter(m => humanMessage(m?.id) && m.senderId === uid);
+  return s.turnMessages.filter(humanMessage).filter(m => m.senderId === uid);
 }
 
-function validSetting(key, value) {
-  if (key === 'engagedEnabled') return typeof value === 'boolean';
-  if (key !== 'interjectChance' || !Number.isFinite(value)) return false;
-  return value >= 0 && value <= 1;
+function parseChange(key, value) {
+  if (!settings.get(key)?.valid(value)) return null;
+  return { readOnly: false, key, value, expected: `确认群设置 ${key}=${value}` };
 }
 
 function parseRequest(args) {
@@ -33,8 +47,15 @@ function parseRequest(args) {
   if (!keys.length) return { readOnly: true };
   if (keys.length !== 1) return null;
   const [key] = keys;
-  const value = args[key];
-  return validSetting(key, value) ? { readOnly: false, key, value } : null;
+  return parseChange(key, args[key]);
+}
+
+function withGroupOverride(cfg, chatId, key, value) {
+  const host = cfg.roostHost;
+  const { decide } = host;
+  const group = { ...decide.overrides?.[chatId], [key]: value };
+  const overrides = { ...decide.overrides, [chatId]: group };
+  return { ...cfg, roostHost: { ...host, decide: { ...decide, overrides } } };
 }
 
 /** 只有保存成功才占用本群的写入冷却。 */
@@ -42,18 +63,13 @@ function persistSetting(store, { cfg, chatId, policy }, { key, value }) {
   const t = store.now();
   const last = store.last.get(chatId);
   if (last !== undefined && t - last < WRITE_COOLDOWN_MS) return { ok: false, code: 'cooldown' };
-  const host = cfg.roostHost;
-  const { decide } = host;
-  const group = { ...decide.overrides?.[chatId], [key]: value };
-  const overrides = { ...decide.overrides, [chatId]: group };
-  store.save({ ...cfg, roostHost: { ...host, decide: { ...decide, overrides } } });
+  store.save(withGroupOverride(cfg, chatId, key, value));
   store.last.set(chatId, t);
   return { ok: true, code: 'updated', [key]: value, detail: `${key} ${policy[key]} -> ${value}` };
 }
 
 function writeSetting(store, group, request, messages) {
-  const { key, value } = request;
-  const expected = `确认群设置 ${key}=${value}`;
+  const { key, value, expected } = request;
   if (!messages.some(m => String(m.text).trim() === expected)) {
     return { ok: false, code: 'confirmation_required', message: `请主人在本群单独说“${expected}”` };
   }
@@ -92,25 +108,30 @@ function executeSetting(store, chatId, speaker, args): SettingResult {
   return applyRequest(store, chatId, request, messages);
 }
 
-/** 只允许当轮主人原话中逐字确认的单键写入。冷却按宿主/群共享，不跟 agent 重挂重置。 */
-export function createGroupSettings({ read, save, audit, now = Date.now }) {
-  const store = { read, save, now, last: new Map<string, number>() };
-  return (chatId, speaker) => ({
+function auditResult(audit, chatId, { detail, ...response }: SettingResult) {
+  const note = [response.code, detail].filter(Boolean).join(' ');
+  audit({ op: 'group_settings', chatId, note });
+  return response;
+}
+
+function groupTool(store, chatId, speaker) {
+  return {
     name: 'group_settings',
     description: '主人查询本群接话设置时空参调用。一次只改一个键，须主人本轮原话“确认群设置 键=值”，例如“确认群设置 interjectChance=0.1”。',
-    parameters: {
-      interjectChance: { type: 'number', description: '旁听插话概率，0 到 1' },
-      engagedEnabled: { type: 'boolean', description: '是否允许续接' },
-    },
+    parameters: settingParameters(),
     output: {
       schema: { type: 'object', additionalProperties: true },
       render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     async execute(args = {}) {
-      const { detail = '', ...response } = executeSetting(store, chatId, speaker, args);
-      const note = [response.code, detail].filter(Boolean).join(' ');
-      audit({ op: 'group_settings', chatId, note });
-      return response;
+      const result = executeSetting(store, chatId, speaker, args);
+      return auditResult(store.audit, chatId, result);
     },
-  });
+  };
+}
+
+/** 只允许当轮主人原话中逐字确认的单键写入。冷却按宿主/群共享，不跟 agent 重挂重置。 */
+export function createGroupSettings({ read, save, audit, now = Date.now }) {
+  const store = { read, save, now, audit, last: new Map<string, number>() };
+  return (chatId, speaker) => groupTool(store, chatId, speaker);
 }

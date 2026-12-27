@@ -175,3 +175,38 @@ test('pluginCall：失败分档、审核和未知不重投，日志不包含正�
   assert.equal((await f.ask()).status, 503);
   assert.equal(f.calls.length, 0);
 });
+
+test('pluginCall：旧消息仅在已配对目标按同请求号或同内容拦截，优先尊重显式目标', async t => {
+  const { f } = fixture(t);
+  assert.equal((await f.ask()).body.state, 'sent');
+  const forwarded = [];
+  const send = body => f.turns.message({ body, client: f.client }, args => {
+    forwarded.push(args.body);
+    return { status: 202 };
+  });
+  const conflict = { status: 409, body: { ok: false, error: 'conflict' } };
+  assert.deepEqual(await send({ chatId: 'room', requestId: f.body.requestId, text: '新正文' }), conflict);
+  assert.deepEqual(await send({ target: ' room ', requestId: 'new', text: ' ' + f.body.context }), conflict);
+  const other = { target: 'other', chatId: 'room', requestId: f.body.requestId, text: f.body.context };
+  assert.equal((await send(other)).status, 202);
+  assert.deepEqual(forwarded, [other]);
+  assert.deepEqual(f.events.map(e => e.note), ['fixture sent', 'message_conflict', 'message_conflict']);
+  assert.equal(f.calls.length, 1);
+});
+
+test('pluginCall：发送前严格按 90 秒过期，失效的群列表与配对配置都拒绝', async t => {
+  for (const [change, expected] of [
+    [f => { f.t += 89_999; }, 'sent'],
+    [f => { f.t += 90_000; }, 'expired'],
+    [f => { f.cfg.awake.groups = {}; }, 'group_budget'],
+    [f => { f.cfg.roostHost.turnRequests = [null]; }, 'forbidden'],
+    [f => { f.client.scopes = 'agent:write,proactive:write,message:write'; }, 'forbidden'],
+  ]) {
+    const { f } = fixture(t);
+    f.model = () => { change(f); return { ok: true, text: '还有进展吗？' }; };
+    const { body } = await f.ask();
+    assert.equal(body.state || body.error, expected, change.toString());
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.sent.length, expected === 'sent' ? 1 : 0);
+  }
+});

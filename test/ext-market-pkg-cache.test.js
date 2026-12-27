@@ -308,3 +308,102 @@ test('C8 同 id 并发：第二次 busy，之后仍能正常装（没把缓存/�
    * 这条只守「busy 闸还在 + 冲突过后还能正常装」，修前修后都必须绿。
    */
 });
+
+// 只阻断指定包的缓存发布。索引、校验、注册表和扩展目录替换照常执行。
+function blockPublication(t, r, code, interfere = () => {}) {
+  const root = pkgRootAt(r.home, 'bili', r.sha());
+  const part = root + '.part';
+  const rename = fs.renameSync;
+  let attempts = 0;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from !== part || to !== root) return rename(from, to);
+    attempts++;
+    interfere(part, root);
+    throw Object.assign(new Error('cache publish ' + code), { code });
+  });
+  return { root, part, attempts: () => attempts };
+}
+
+test('C9 缓存发布被占用：只下载和发布一次，已校验的新内容仍正常落位', async t => {
+  const r = await rig();
+  assert.equal((await r.market.install('bili')).ok, true);
+  await r.setVersion(filesFor('bili', {}, '// new\n'));
+  const lock = blockPublication(t, r, 'EBUSY');
+  const result = await r.market.updateAll();
+  assert.equal(result.ok, true, JSON.stringify(result.results));
+  assert.match(result.results[0].warnings[0], /缓存.*占用/);
+  assert.equal(lock.attempts(), 1);
+  assert.equal(r.ctl.downloads, 2);
+  assert.equal(installedBody(r), '// new\n');
+  assert.equal(sourceOf(r).sha256, r.sha());
+  assert.equal(fs.existsSync(lock.root), false);
+  assert.equal(fs.existsSync(lock.part), false);
+});
+
+test('C10 缓存被占用也必须先确认敏感权限，不能直接安装', async t => {
+  const r = await rig({ extra: { scopes: ['memory:write', 'say:write'] } });
+  const lock = blockPublication(t, r, 'EBUSY');
+  const ask = await r.market.install('bili');
+  assert.equal(ask.reason, 'needs_scope_confirm');
+  assert.equal(lock.attempts(), 1);
+  assert.equal(fs.existsSync(r.registry.pathOf('bili')), false);
+  assert.equal(fs.existsSync(lock.part), false);
+});
+
+test('C11 缓存发布被占用且暂存内容变化：拒绝未通过复核的包', async t => {
+  const r = await rig();
+  const lock = blockPublication(t, r, 'EBUSY', part => {
+    fs.writeFileSync(join(part, 'bili', 'server.mjs'), '// changed\n');
+  });
+  const result = await r.market.install('bili');
+  assert.equal(result.ok, false);
+  assert.match(result.message, /哈希/);
+  assert.equal(lock.attempts(), 1);
+  assert.equal(fs.existsSync(r.registry.pathOf('bili')), false);
+});
+
+test('C12 缓存发布其他 I/O 错误：如实失败，保留旧安装', async t => {
+  const r = await rig();
+  assert.equal((await r.market.install('bili')).ok, true);
+  await r.setVersion(filesFor('bili', {}, '// new\n'));
+  const lock = blockPublication(t, r, 'EIO');
+  const result = await r.market.install('bili');
+  assert.equal(result.ok, false);
+  assert.match(result.message, /cache publish EIO/);
+  assert.equal(lock.attempts(), 1);
+  assert.equal(installedBody(r), '// server\n');
+});
+
+test('C13 缓存目标已由其他写入者创建：不覆盖对方内容，不当作占用降级', async t => {
+  const r = await rig();
+  const lock = blockPublication(t, r, 'EBUSY', (_, root) => writeTree(root, { marker: 'other' }));
+  const result = await r.market.install('bili');
+  assert.equal(result.ok, false);
+  assert.equal(lock.attempts(), 1);
+  assert.equal(fs.readFileSync(join(lock.root, 'marker'), 'utf8'), 'other');
+  assert.equal(fs.existsSync(r.registry.pathOf('bili')), false);
+});
+
+test('C14 缓存发布时有真实文件读者：即使平台拒绝目录改名，更新仍落盘', async t => {
+  const r = await rig();
+  assert.equal((await r.market.install('bili')).ok, true);
+  await r.setVersion(filesFor('bili', {}, '// next\n'));
+  const root = pkgRootAt(r.home, 'bili', r.sha());
+  const part = root + '.part';
+  let attempts = 0;
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from !== part || to !== root) return rename(from, to);
+    attempts++;
+    const fd = fs.openSync(join(part, 'bili', 'server.mjs'), 'r');
+    try { return rename(from, to); } finally { fs.closeSync(fd); }
+  });
+  const out = await r.market.updateAll();
+  assert.equal(out.ok, true, JSON.stringify(out.results));
+  assert.equal(attempts, 1);
+  assert.equal(r.ctl.downloads, 2);
+  assert.equal(installedBody(r), '// next\n');
+  assert.equal(sourceOf(r).sha256, r.sha());
+  assert.equal(fs.existsSync(part), false);
+  if (!fs.existsSync(root)) assert.match(out.results[0].warnings[0], /缓存.*占用/);
+});

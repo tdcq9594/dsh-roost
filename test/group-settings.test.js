@@ -183,3 +183,26 @@ test('group_settings：内层限制恢复后，旧引用仍服从本轮准入，
   assert.equal((await cached.execute({ interjectChance: 0 })).code, 'updated');
   assert.equal(f.saves(), 1);
 });
+
+test('group_settings：参数声明独立，修改声明不能扩权，原型键和非有限概率拒绝', async () => {
+  const f = fixture();
+  const mount = f.create();
+  const tool = mount('room', () => f.speaker);
+  const expected = {
+    interjectChance: { type: 'number', description: '旁听插话概率，0 到 1' },
+    engagedEnabled: { type: 'boolean', description: '是否允许续接' },
+  };
+  assert.deepEqual(tool.parameters, expected);
+  tool.parameters.interjectChance.type = 'string';
+  tool.parameters.extra = { type: 'number' };
+  assert.deepEqual(mount('room', () => f.speaker).parameters, expected);
+  for (const key of ['__proto__', 'constructor', 'toString', 'extra']) {
+    assert.equal((await tool.execute({ [key]: 0 })).code, 'invalid');
+  }
+  for (const value of ['0', Infinity, -Infinity, null, false]) {
+    assert.equal((await tool.execute({ interjectChance: value })).code, 'invalid');
+  }
+  assert.equal(f.saves(), 0);
+  assert.deepEqual(await tool.execute({ interjectChance: 0 }), { ok: true, code: 'updated', interjectChance: 0 });
+  assert.equal(f.saves(), 1);
+});

@@ -1,3 +1,11 @@
+type Inventory = {
+  alive: Set<string>;
+  remaining: number | null;
+  pages: number;
+  seen: Set<string>;
+  maxPages: number;
+};
+
 /**
  * 官方素材池在线清单：`listImages` 循环翻页直到 `nextCursor` 为空。
  *
@@ -10,22 +18,27 @@
  */
 export async function fetchOnlineMediaIds(ch: any, { maxPages = 20 }: any = {}) {
   if (typeof ch?.listImages !== 'function') return incomplete(0, '当前通道不支持查官方素材池');
-  const first = await readImagePage(ch, '');
-  if (!first.page) return incomplete(0, first.error);
-  const remaining = firstPageQuota(first.page.remaining);
-  const alive = new Set<string>();
-  let cursor = collectPage(alive, first.page);
-  const seen = new Set<string>();
-  let pages = 1;
-  while (cursor) {
-    // 到达上限但末页没有后续游标时仍算完整。失败只统计已读成功的页数。
-    if (seen.has(cursor) || pages >= maxPages) return incomplete(pages, '素材池分页异常（游标重复或页数过多）');
-    seen.add(cursor);
-    const next = await readImagePage(ch, cursor);
-    if (!next.page) return incomplete(pages, next.error);
-    cursor = collectPage(alive, next.page);
-    pages++;
-  }
+  const inventory: Inventory = { alive: new Set(), remaining: null, pages: 0, seen: new Set(), maxPages };
+  let cursor = '';
+  do {
+    const { page, error } = await readImagePage(ch, cursor);
+    if (!page) return incomplete(inventory.pages, error);
+    cursor = collectPage(inventory, page);
+    if (cursor === null) return incomplete(inventory.pages, '素材池分页异常（游标重复或页数过多）');
+  } while (cursor);
+  return complete(inventory);
+}
+
+// 空串是正常末页（即使刚好到达上限），null 表示无法安全地继续翻页。
+function nextPageCursor(raw: unknown, { seen, pages, maxPages }: Inventory) {
+  const cursor = mediaText(raw).trim();
+  if (!cursor) return '';
+  if (seen.has(cursor) || pages >= maxPages) return null;
+  seen.add(cursor);
+  return cursor;
+}
+
+function complete({ alive, remaining, pages }: Inventory) {
   return { ok: true, alive, remaining, pages, message: '' };
 }
 
@@ -33,13 +46,23 @@ function incomplete(pages: number, message: string) {
   return { ok: false, alive: null, remaining: null, pages, message };
 }
 
+function probeError(error: any) {
+  return error?.message ?? String(error);
+}
+
+// 兼容未带 ok 的旧响应，只有显式失败或空响应才放弃整份清单。
+function checkedPage(page: any) {
+  const fallback = '查不了官方素材池';
+  if (!page) return { error: fallback };
+  if (page.ok === false) return { error: page.message ?? fallback };
+  return { page };
+}
+
 async function readImagePage(ch: any, cursor: string) {
   try {
-    const page = await ch.listImages({ cursor });
-    if (!page || page.ok === false) return { error: page?.message ?? '查不了官方素材池' };
-    return { page };
+    return checkedPage(await ch.listImages({ cursor }));
   } catch (e) {
-    return { error: e?.message ?? String(e) };
+    return { error: probeError(e) };
   }
 }
 
@@ -54,19 +77,33 @@ function mediaText(value: unknown) {
   return String(value ?? '');
 }
 
-function collectPage(alive: Set<string>, page: any) {
-  const { images } = page;
-  for (const image of Array.isArray(images) ? images : []) {
+function collectPage(inventory: Inventory, page: any) {
+  if (inventory.pages === 0) inventory.remaining = firstPageQuota(page.remaining);
+  collectImageIds(inventory.alive, page.images);
+  inventory.pages++;
+  return nextPageCursor(page.nextCursor, inventory);
+}
+
+function collectImageIds(alive: Set<string>, images: unknown) {
+  if (!Array.isArray(images)) return;
+  for (const image of images) {
     const id = mediaText(image?.imageId).trim();
     if (id) alive.add(id);
   }
-  return mediaText(page.nextCursor).trim();
 }
 
 function canReconcile(gallery: any, alive: any) {
   if (typeof gallery?.onlineRows !== 'function') return false;
   if (typeof gallery.dropRemote !== 'function') return false;
   return alive instanceof Set;
+}
+
+function dropStaleCopy(gallery: any, row: any, alive: Set<string>, log: any) {
+  const id = row?.imageId;
+  if (!id || alive.has(id)) return 0;
+  gallery.dropRemote(id);
+  log?.warn?.(`#${row.seq} 的线上副本已不在（可能被清空/过期），已清掉映射`);
+  return 1;
 }
 
 /**
@@ -79,11 +116,7 @@ export function reconcileOnlineMedia(galleryApi: any, alive: any, log: any = nul
   if (!canReconcile(galleryApi, alive)) return 0;
   let dropped = 0;
   for (const row of galleryApi.onlineRows()) {
-    const id = row?.imageId;
-    if (!id || alive.has(id)) continue;
-    galleryApi.dropRemote(id);
-    dropped += 1;
-    log?.warn?.(`#${row.seq} 的线上副本已不在（可能被清空/过期），已清掉映射`);
+    dropped += dropStaleCopy(galleryApi, row, alive, log);
   }
   return dropped;
 }
@@ -96,28 +129,41 @@ export function reconcileOnlineMedia(galleryApi: any, alive: any, log: any = nul
  *   · 探测失败不写缓存（下次重试），返回 `{ ok:false }` 由调用方走保守策略。
  */
 export function createOnlineMediaProbe({ listImagesOf, ttlMs = 8_000 }: any = {}) {
-  let snapshot: { at: number; alive: Set<string> } | undefined;
-  let inflight: Promise<any> | undefined;
+  const state: ProbeState = { listImagesOf, ttlMs };
+  return {
+    fetchSnapshot: fetchSnapshot.bind(null, state),
+    reset() {
+      state.snapshot = undefined;
+      state.inflight = undefined;
+    },
+  };
+}
 
-  async function refresh() {
-    const result = await probeChannel(listImagesOf);
-    if (!result.ok) return { ok: false, alive: null, message: result.message };
-    snapshot = { at: Date.now(), alive: result.alive };
-    return { ok: true, alive: result.alive, remaining: result.remaining, cached: false };
-  }
+type ProbeState = {
+  listImagesOf: any;
+  ttlMs: number;
+  snapshot?: { at: number; alive: Set<string> };
+  inflight?: Promise<any>;
+};
 
-  async function fetchSnapshot() {
-    if (snapshot && Date.now() - snapshot.at < ttlMs) {
-      return { ok: true, alive: snapshot.alive, cached: true };
-    }
-    if (inflight) return inflight;
-    const pending = refresh();
-    inflight = pending;
-    try { return await pending; }
-    finally { if (inflight === pending) inflight = undefined; }
-  }
+async function refresh(state: ProbeState) {
+  const result = await probeChannel(state.listImagesOf);
+  if (!result.ok) return { ok: false, alive: null, message: result.message };
+  state.snapshot = { at: Date.now(), alive: result.alive };
+  return { ok: true, alive: result.alive, remaining: result.remaining, cached: false };
+}
 
-  return { fetchSnapshot, reset() { snapshot = undefined; inflight = undefined; } };
+function snapshotIsFresh({ snapshot, ttlMs }: ProbeState) {
+  return snapshot && Date.now() - snapshot.at < ttlMs;
+}
+
+async function fetchSnapshot(state: ProbeState) {
+  if (snapshotIsFresh(state)) return { ok: true, alive: state.snapshot.alive, cached: true };
+  if (state.inflight) return state.inflight;
+  const pending = refresh(state);
+  state.inflight = pending;
+  try { return await pending; }
+  finally { if (state.inflight === pending) state.inflight = undefined; }
 }
 
 async function probeChannel(listImagesOf: any) {
@@ -125,7 +171,7 @@ async function probeChannel(listImagesOf: any) {
     const ch = typeof listImagesOf === 'function' ? listImagesOf() : null;
     return await fetchOnlineMediaIds(ch);
   } catch (e) {
-    return incomplete(0, e?.message ?? String(e));
+    return incomplete(0, probeError(e));
   }
 }
 
@@ -133,6 +179,11 @@ async function probeChannel(listImagesOf: any) {
 function deleteDenied(code: string, message: string) {
   if (code === 'NO_SCOPE') return true;
   return /拒绝删除非本进程|非本进程上传|NO_SCOPE|没有\s*manage|缺\s*manage/i.test(message);
+}
+
+function mediaAlreadyGone(code: string, message: string) {
+  if (code === 'NOT_FOUND') return true;
+  return /素材列表里没有|已删除|已过期|not\s*found|\b404\b/i.test(message);
 }
 
 /**
@@ -146,6 +197,5 @@ export function mediaDeleteDropsRemote(r: any) {
   const msg = mediaText(r.message);
   if (deleteDenied(code, msg)) return false;
   if (r.ok === true) return true;
-  if (code === 'NOT_FOUND') return true;
-  return /素材列表里没有|已删除|已过期|not\s*found|\b404\b/i.test(msg);
+  return mediaAlreadyGone(code, msg);
 }

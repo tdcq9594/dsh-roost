@@ -136,3 +136,31 @@ test('同一前缀的 99 个备选全部被声明时，只拒绝耗尽项，不�
   assert.deepEqual(plan.extensions[1].commands, rows);
   assert.deepEqual(plan.host, host);
 });
+
+test('残缺回执保留拒绝明细，空项不影响归属校验，也不能用改名复活拒绝项', () => {
+  const plan = planCommandCatalog([], host);
+  const rejected = [null, { name: 'reset' }, { name: '重开', plugin: 'other' }];
+  const renamed = [null, { plugin: 'dsh', from: 'reset', to: 'again' }];
+  const active = acceptCommandCatalog(plan, { rejected, renamed });
+  assert.deepEqual(active.rejected, rejected);
+  assert.deepEqual(active.renamed, []);
+  assert.equal(active.resolve('host', 'reset', 'again'), null);
+  assert.equal(active.resolve('host', 'reset', 'reset'), null);
+  assert.deepEqual(active.resolve('host', 'reset', '重开'), { name: 'reset', trigger: '重开' });
+});
+
+test('空回执与非数组字段按旧桥处理，别名禁用和改名不能跨批遗留', () => {
+  const plan = planCommandCatalog([], host);
+  const first = acceptCommandCatalog(plan, {
+    rejected: [{ name: '重开' }], renamed: [{ plugin: 'dsh', from: 'reset', to: 'again' }],
+  });
+  assert.equal(first.resolve('host', 'reset', '重开'), null);
+  assert.deepEqual(first.resolve('host', 'reset', 'again'), { name: 'reset', trigger: 'reset' });
+  for (const receipt of [null, undefined, { rejected: '*', renamed: { from: 'reset', to: 'again' } }]) {
+    const next = acceptCommandCatalog(plan, receipt);
+    assert.deepEqual(next.rejected, []);
+    assert.deepEqual(next.renamed, []);
+    assert.equal(next.resolve('host', 'reset', 'again'), null);
+    assert.deepEqual(next.resolve('host', 'reset', ' 重开 '), { name: 'reset', trigger: '重开' });
+  }
+});

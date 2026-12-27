@@ -205,21 +205,28 @@ function clonePersonaCfg(personaCfg) {
         return { ...(personaCfg || {}) };
     }
 }
+/** 待处理发送者和已处理会话都按插入顺序淘汰最早的键。 */
+function trimPendingKeys(entries) {
+    if (entries.size > 300)
+        entries.delete(entries.keys().next().value);
+}
 /** 未带 chatId 的按人改/清：登记待发送者下次真实发言时再按会话判定 */
 function registerPendingBySenderChange(deps, sid, id) {
     const pending = deps.pending;
     if (typeof pending?.set !== 'function')
         return;
-    if (bySenderMapId(deps.prevCfg?.persona, sid) === bySenderMapId(deps.cfg?.persona, sid))
+    const before = deps.prevCfg?.persona;
+    const after = deps.cfg?.persona;
+    if (bySenderMapId(before, sid) === bySenderMapId(after, sid))
         return;
+    // 比较和留存使用同一份配置。重新登记时把该发送者移到队尾。
     pending.delete(sid);
     pending.set(sid, {
-        prevPersona: clonePersonaCfg(deps.prevCfg?.persona || deps.cfg?.persona),
+        prevPersona: clonePersonaCfg(before || after),
         id: sessionText(id),
         done: new Set(),
     });
-    if (pending.size > 300)
-        pending.delete(pending.keys().next().value);
+    trimPendingKeys(pending);
 }
 function recordChange(batch, base, keys, input) {
     const { deps, senderId, id } = batch;
@@ -294,8 +301,7 @@ function pendingDoneAdd(rec, doneKey) {
     if (!rec.done)
         rec.done = new Set();
     rec.done.add(doneKey);
-    if (rec.done.size > 300)
-        rec.done.delete(rec.done.values().next().value);
+    trimPendingKeys(rec.done);
 }
 /**
  * 发送者下次在某个会话真实发言时，处理之前登记未确认的按人改/清：
