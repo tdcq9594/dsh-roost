@@ -158,7 +158,12 @@ test('autotelic_revisit：复核必须找回本次序号和键，只排除自身
 
 test('autotelic_revisit：反馈可缺省，生成中撤销种子或只抑制好奇标签均停止发送', async t => {
   const { dirname } = await import('node:path');
-  for (const change of ['none', 'seed', 'tag']) {
+  const cases = [
+    { change: 'none', outcome: 'sent', sent: 1 },
+    { change: 'seed', outcome: 'forbidden', sent: 0 },
+    { change: 'tag', outcome: 'forbidden', sent: 0 },
+  ];
+  for (const { change, outcome, sent } of cases) {
     const x = fixture(t);
     let suppressed = false;
     const feedback = { weightOf: tag => suppressed && tag === '好奇' ? 0 : 1 };
@@ -173,8 +178,8 @@ test('autotelic_revisit：反馈可缺省，生成中撤销种子或只抑制好
       return { ok: true, text: '观测顺利吗？' };
     };
     const result = await engine.tick();
-    assert.equal(result.outcome, change === 'none' ? 'sent' : 'forbidden', change);
-    assert.equal(x.f.calls.length, 1);
-    assert.equal(x.f.sent.length, change === 'none' ? 1 : 0);
+    assert.equal(result.outcome, outcome, change);
+    assert.equal(x.f.calls.length, 1, change);
+    assert.equal(x.f.sent.length, sent, change);
   }
 });

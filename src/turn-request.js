@@ -168,8 +168,8 @@ function awakeGroup(host, cfg, id) {
         return null;
     return group;
 }
-function awakeCandidate(host, cfg, group, id, t) {
-    const st = host.awakeState(id) ?? {};
+function awakeCandidate(cfg, group, state, t) {
+    const st = state ?? {};
     if (st.inflight || t - st.lastBotAt < ROOM_COOLDOWN)
         return null;
     const [candidate] = groupCandidates({ groups: [group], cfg, now: t, authzOf: () => true, stateOf: () => st });
@@ -180,7 +180,7 @@ function groupBudget(host, id, used, t) {
     const group = awakeGroup(host, cfg, id);
     if (!group)
         return false;
-    const candidate = awakeCandidate(host, cfg, group, id, t);
+    const candidate = awakeCandidate(cfg, group, host.awakeState(id), t);
     if (!candidate?.ok)
         return false;
     return candidate.count + used.length < (cfg.maxPerGroupPerDay ?? 3);
