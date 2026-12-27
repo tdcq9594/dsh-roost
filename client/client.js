@@ -15450,6 +15450,64 @@ window.__ModuleLoader__.load({
             return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, h(GNum, { value: pair[0], min: 0, max: 23, unit: '点', disabled, onSave: (v) => setHour(0, v) }), h('span', { className: 'roost-g-unit' }, '到'), h(GNum, { value: pair[1], min: 0, max: 23, unit: '点', disabled, onSave: (v) => setHour(1, v) }), dirty ? h('button', { type: 'button', className: 'roost-btn', disabled, onClick: save }, '保存静默时段') : null);
         }
         /**
+         * 对外静默草稿归一（046 / #239 P2-4）：两栏都空 = 成对停用；都填且不同 = 生效；
+         * 缺一栏 / 起止相同不可保存（后端会把不满足条件的成对置 null，单键提交永远存不上）。
+         */
+        function guestQuietPair(pair) {
+            const from = String(pair[0] || '').trim();
+            const to = String(pair[1] || '').trim();
+            if (!from && !to)
+                return { ok: true, patch: { from: null, to: null }, hint: '' };
+            if (!from || !to)
+                return { ok: false, patch: null, hint: '两个都填才生效' };
+            if (from === to)
+                return { ok: false, patch: null, hint: '起止相同 = 不启用' };
+            return { ok: true, patch: { from, to }, hint: '' };
+        }
+        /**
+         * 对外静默起止（046）：与 QuietHoursRow 同范式的本地草稿编辑器。
+         * 两栏 onChange 只改草稿、保留另一栏，点「保存对外静默」一次成对提交两键；
+         * 失败保留草稿可重试，成功清空跟随已保存值。
+         */
+        function guestQuietSaved(valueFrom, valueTo) {
+            return [String(valueFrom || '').trim(), String(valueTo || '').trim()];
+        }
+        /** 草稿优先、否则跟随已保存值；dirty 只在草稿与已保存值不同时成立。 */
+        function guestQuietView(draft, saved) {
+            const pair = draft !== null ? draft : saved;
+            const dirty = draft !== null && (draft[0] !== saved[0] || draft[1] !== saved[1]);
+            return { pair, dirty };
+        }
+        function guestQuietDraftWith(pair, idx, v) {
+            return pair.map((x, i) => (i === idx ? v : x));
+        }
+        function guestQuietTimeInput(value, label, disabled, onChange) {
+            return h('input', {
+                type: 'time', className: 'roost-g-num', value, disabled, 'aria-label': label, onChange,
+            });
+        }
+        /** 只有可保存时才调 onSave；成功后清草稿，失败保留。 */
+        async function guestQuietSubmit(norm, canSave, onSave, setDraft) {
+            if (!canSave)
+                return undefined;
+            const r = await onSave(norm.patch);
+            if (r && r.ok !== false)
+                setDraft(null);
+            return r;
+        }
+        function GuestQuietRow({ valueFrom, valueTo, disabled, onSave }) {
+            const [draft, setDraft] = useState(null);
+            const saved = guestQuietSaved(valueFrom, valueTo);
+            const { pair, dirty } = guestQuietView(draft, saved);
+            const norm = guestQuietPair(pair);
+            const canSave = dirty && !disabled && norm.ok;
+            const setTime = (idx, v) => setDraft(guestQuietDraftWith(pair, idx, v));
+            const save = () => guestQuietSubmit(norm, canSave, onSave, setDraft);
+            return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, guestQuietTimeInput(pair[0], '对外静默开始时间', disabled, (e) => setTime(0, e.target.value)), h('span', { className: 'roost-g-unit' }, '到'), guestQuietTimeInput(pair[1], '对外静默结束时间', disabled, (e) => setTime(1, e.target.value)), dirty ? h('button', {
+                type: 'button', className: 'roost-btn', disabled: !canSave, onClick: save,
+            }, '保存对外静默') : null, dirty && norm.hint ? h('span', { className: 'roost-g-note' }, norm.hint) : null);
+        }
+        /**
          * @param {object} props `decisions` / `loadDecisions` 由 `RoostPage` 预拉后传入。
          *   给默认值是为了 `exports.GroupChatTab` 被单独渲染时不炸（点「刷新」会调它）。
          */
@@ -15697,13 +15755,12 @@ window.__ModuleLoader__.load({
                 onSave: (v) => setPolicy('mustMaxPerHour', v) })), h(GRow, { label: '静默时段', hint: '这段内不主动接话，但被叫到还是会回；两值相同 = 不启用' }, h(QuietHoursRow, {
                 value: policy.quietHours, disabled: busy,
                 onSave: (pair) => setPolicy('quietHours', pair),
-            })), h(GRow, { label: '对外静默', hint: '这段内只有主人叫得醒；两个都填才生效，留空 = 不启用' }, h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6 } }, h('input', {
-                type: 'time', className: 'roost-g-num', value: policy.guestQuietFrom || '', disabled: busy,
-                onChange: (e) => setPolicy('guestQuietFrom', e.target.value || null),
-            }), h('span', { className: 'roost-g-unit' }, '到'), h('input', {
-                type: 'time', className: 'roost-g-num', value: policy.guestQuietTo || '', disabled: busy,
-                onChange: (e) => setPolicy('guestQuietTo', e.target.value || null),
-            }))), h(GRow, { label: '忽略 @ 别人时的名字唤醒', hint: '开启后消息里 @ 了别人时，就算正文里有唤醒词也不算在叫她' }, h(Switch, {
+            })), h(GRow, { label: '对外静默', hint: '这段内只有主人叫得醒；两个都填才生效，留空 = 不启用' }, h(GuestQuietRow, {
+                valueFrom: policy.guestQuietFrom, valueTo: policy.guestQuietTo, disabled: busy,
+                onSave: ({ from, to }) => put({
+                    roostHost: { decide: { policy: { guestQuietFrom: from, guestQuietTo: to } } },
+                }),
+            })), h(GRow, { label: '忽略 @ 别人时的名字唤醒', hint: '开启后消息里 @ 了别人时，就算正文里有唤醒词也不算在叫她' }, h(Switch, {
                 on: policy.ignoreAtOthers === true, label: '忽略 @ 别人时的名字唤醒', disabled: busy,
                 onToggle: (v) => setPolicy('ignoreAtOthers', v),
             })), h(GRow, {
@@ -32941,6 +32998,7 @@ window.__ModuleLoader__.load({
         exports.parseGlobalIgnoreWords = parseGlobalIgnoreWords;
         exports.parseWakeWords = parseWakeWords;
         exports.QuietHoursRow = QuietHoursRow;
+        exports.GuestQuietRow = GuestQuietRow;
         /** 决策链枚举中文映射（kind / tier / decision），纯函数导出给单测 */
         exports.decideEnumLabel = decideEnumLabel;
         exports.DECISION_LABELS = DECISION_LABELS;
