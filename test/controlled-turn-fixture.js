@@ -3,7 +3,7 @@ import { createTurnRequestHook, createControlledTurns } from '../src/turn-reques
 import { createTurnQueue } from '../src/turnqueue.js';
 import { createDecider } from '../src/roost-decide.js';
 
-export function controlledFixture(dir) {
+export function controlledFixture(dir, { groupKnown } = {}) {
   const cfg = {
     enabled: true,
     roostHost: {
@@ -25,7 +25,7 @@ export function controlledFixture(dir) {
   const audit = e => f.events.push(e);
   const turns = createControlledTurns({
     file: join(dir, 'turn.json'), cfgOf: () => cfg, now, paused: () => f.paused,
-    groupKnown: () => f.known, authz: () => f.auth, awakeState: () => f.st, queueOf: () => queue,
+    groupKnown: groupKnown ?? (() => f.known), authz: () => f.auth, awakeState: () => f.st, queueOf: () => queue,
     decide: () => d, guard: s => s,
     generate: async args => { f.calls.push(args); return f.model(); },
     send: async args => { f.sent.push(args); return f.deliver(); },

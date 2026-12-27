@@ -4,6 +4,7 @@
 // 纯函数（dbColWidth / dbCellStyle / dbTableMinWidth）直接从模块导出上取。
 // 源码切片断言一律先剥注释再匹配真实代码，避免注释里写一句旧字面量就骗过。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, statSync } from 'node:fs';
@@ -13,7 +14,7 @@ import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLIENT_JS = readFileSync(path.join(ROOT, 'client/client.js'), 'utf8');
-const CLIENT_TS = readFileSync(path.join(ROOT, 'client-src/client.ts'), 'utf8');
+const CLIENT_TS = readClientSource('client-src/client.ts');
 const PKG = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 
 /** 剥掉 /* ... *\/ 块注释与整行 // 注释（不动字符串里的 URL 之类） */

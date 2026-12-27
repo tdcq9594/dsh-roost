@@ -2,13 +2,12 @@ import { trimPersonaBody } from './personas.js';
 
 /* ---------------- 代发决断（brokerReview）依赖组装与主人档案查找（任务 020） ---------------- */
 
-function brokerDepField(obj: any, key: string, fallback: any = undefined): any {
-  if (obj == null) return fallback;
-  return obj[key] == null ? fallback : obj[key];
+function brokerDepText(value: unknown) {
+  return String(value ?? '');
 }
 
-function brokerDepText(v: any): string {
-  return v == null ? '' : String(v);
+function profileKey(value: unknown) {
+  return brokerDepText(value).trim().toLowerCase();
 }
 
 function brokerDepSafe(fn: () => any, fallback: any): any {
@@ -20,18 +19,15 @@ function brokerDepSafe(fn: () => any, fallback: any): any {
   }
 }
 
-function brokerProfileMatches(r: any, want: string): boolean {
-  if (r == null || !want) return false;
-  const key = brokerDepText(r.key).trim().toLowerCase();
-  if (key === want) return true;
-  const aliases = brokerDepField(r, 'aliases', []);
-  if (!Array.isArray(aliases)) return false;
-  return aliases.some((a) => brokerDepText(a).trim().toLowerCase() === want);
+function brokerProfileMatches(row: any, want: string) {
+  if (profileKey(row.key) === want) return true;
+  if (!Array.isArray(row.aliases)) return false;
+  return row.aliases.some(alias => profileKey(alias) === want);
 }
 
 function brokerProfileExcluded(r: any, isForgottenFn?: (key: string) => boolean): boolean {
   if (r == null) return true;
-  if (brokerDepField(r, 'noMemory', false)) return true;
+  if (r.noMemory) return true;
   if (typeof isForgottenFn !== 'function') return false;
   /** 遗忘名单查询失败时按「已遗忘」排除，与 profiles.render 隐私口径一致 */
   return brokerDepSafe(() => isForgottenFn(brokerDepText(r.key)) === true, true);
@@ -42,30 +38,32 @@ function brokerProfileMatchRow(r: any, want: string, isForgottenFn?: (key: strin
   return brokerProfileMatches(r, want);
 }
 
-function brokerHasRecentApi(obj: any): boolean {
-  return obj != null && typeof obj.recent === 'function';
+function recentProfiles(profiles: any): any[] {
+  if (typeof profiles?.recent !== 'function') return [];
+  const rows = brokerDepSafe(() => profiles.recent(), []);
+  return Array.isArray(rows) ? rows : [];
 }
 
 /** 找主人档案：过滤 noMemory 与已遗忘行，与 profiles.render 口径一致（调用方负责 profiles.enabled 开关） */
 export function findBrokerProfile(profilesObj: any, ownerKey: any, isForgottenFn?: (key: string) => boolean): any {
-  const want = brokerDepText(ownerKey).trim().toLowerCase();
+  const want = profileKey(ownerKey);
   if (!want) return null;
-  if (!brokerHasRecentApi(profilesObj)) return null;
-  const rows = brokerDepSafe(() => profilesObj.recent(), []);
-  const list = Array.isArray(rows) ? rows : [];
-  return list.find((r) => brokerProfileMatchRow(r, want, isForgottenFn)) || null;
+const list = recentProfiles(profilesObj);
+  return list.find(row => brokerProfileMatchRow(row, want, isForgottenFn)) ?? null;
+}
+
+function personaLimit(cfg: any) {
+  const limit = Number(cfg?.persona?.maxChars);
+  return limit > 0 ? limit : 0;
 }
 
 /** 与主会话同一套人格解析：keywordPick > bySender > byChat > current（personaCfgFor），再叠 getPersonaOverride */
 function brokerPersonaBodyText(e: any, chatId: string, senderId: string): string {
   const personaCfg = e.personaCfgFor({ chatId, senderId });
   const persona = e.personasOf().resolve(chatId, personaCfg) || {};
-  const cfg = e.cfgOf() || {};
-  const rawMax = Number(cfg.persona?.maxChars);
-  const maxChars = rawMax > 0 ? rawMax : 0;
+  const maxChars = personaLimit(e.cfgOf());
   const override = brokerDepSafe(() => e.memoryOf().getPersonaOverride(chatId, e.aliasesOf(chatId)), '');
-  const overrideText = typeof override === 'string' ? override : '';
-  if (overrideText) return `（本群临时人设）\n${overrideText}`;
+  if (typeof override === 'string' && override) return `（本群临时人设）\n${override}`;
   return trimPersonaBody(persona.body, maxChars);
 }
 

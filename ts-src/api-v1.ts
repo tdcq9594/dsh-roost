@@ -456,6 +456,145 @@ function bearerOf(req) {
   return m ? m[1] : '';
 }
 
+/** 对于失效令牌，要让诊断页能区分「没有提交」「已停用」「未知」，不记录原令牌。 */
+function authFailure(store, token) {
+  const known = token ? store.matchAny?.(token) : null;
+  if (!known) {
+    return { who: token ? 'unknown-token' : 'no-token', message: '客户端令牌无效或已吊销' };
+  }
+  const id = known.extId ? `ext:${known.extId}` : known.id;
+  return {
+    who: `disabled ${id}`,
+    message: `这个扩展（${id}）已被停用，宿主不再认它的令牌；重新启用后要重启 DSH，扩展才会拿到新令牌`,
+  };
+}
+
+/** 仅按路由声明判定权限。字符串的 includes 会误认子串，必须是精确的数组元素。 */
+function hasScope(scopes, required) {
+  if (!required) return true;
+  return Array.isArray(scopes) && scopes.includes(required);
+}
+
+function requestIdOf(body, req) {
+  if (typeof body.requestId === 'string' && body.requestId) return body.requestId;
+  const header = req.headers?.['x-request-id'];
+  return typeof header === 'string' ? header : '';
+}
+
+function idempotencyKey(client, key, requestId) {
+  if (!requestId) return '';
+  // 元组编码避免含冒号的键碰撞。key 包含方法和路径，不复用其它写操作的回执。
+  return JSON.stringify([client.id, client.extId ?? null, key, requestId]);
+}
+
+/** 限频按客户端，已完成回执按幂等键。两个窗口都只属于当前 API 实例。 */
+function createRequestWindow() {
+  const hits = new Map();
+  const seen = new Map();
+
+  function rateOk(clientId, t) {
+    const arr = (hits.get(clientId) ?? []).filter((x) => t - x < WINDOW_MS);
+    hits.set(clientId, arr);
+    if (arr.length >= RATE_LIMIT) return false;
+    arr.push(t);
+    return true;
+  }
+
+  function cacheGet(key, t) {
+    const row = seen.get(key);
+    if (!row) return null;
+    seen.delete(key);
+    if (t - row.at > IDEMPOTENT_TTL_MS) return null;
+    seen.set(key, row); // LRU 命中挪到队尾，不延长 TTL。
+    return row;
+  }
+
+  function cachePut(key, status, body, t) {
+    if (!key) return;
+    seen.set(key, { status, body, at: t });
+    while (seen.size > IDEMPOTENT_MAX) seen.delete(seen.keys().next().value);
+  }
+
+  const stats = () => ({ rateEntries: hits.size, idempotentEntries: seen.size });
+  return { rateOk, cacheGet, cachePut, stats };
+}
+
+function checkHookCoverage(hooks, log) {
+  for (const name of V1_IMPLEMENTED_HOOKS) {
+    if (typeof hooks[name] !== 'function') {
+      log.warn?.(`/v1 声明已实现 hook「${name}」但没有传入实现，相关端点会回 501`);
+    }
+  }
+}
+
+function createDiagnostics(auditFn, onReject) {
+  // 审计和诊断页均为旁路，写入失败不能改变鉴权结果。
+  function audit(op, text) {
+    try { auditFn({ op, note: text }); } catch { /* 旁路 */ }
+  }
+  function note(op, result) {
+    audit(`v1.${op}`, String(result).slice(0, 40));
+  }
+  function reject(tool, bucket, rule) {
+    try { onReject({ layer: 'fence', tool, bucket, rule }); } catch { /* 旁路 */ }
+  }
+  function unauthorized(store, token, key, send) {
+    const { who, message } = authFailure(store, token);
+    note('auth_failed', key);
+    // 留足 32 字符的扩展 id 及 disabled ext: 前缀，面板靠它关联停用记录。
+    audit('ext.auth_failed', `${key.slice(0, 40)} | ${who}`.slice(0, 120));
+    reject(key, 'unknown', 'Bearer 令牌无效或已吊销（401）');
+    return send(401, { ok: false, error: 'unauthorized', message });
+  }
+  return { note, reject, unauthorized };
+}
+
+function createDispatcher({ hooks, log, note, cachePut }) {
+  checkHookCoverage(hooks, log);
+  async function invokeHook(hook, request, payload, idemKey) {
+    const { key, pathname, client, req, res, url, send, t } = request;
+    try {
+      // GET 端点也依赖 query。agent.prompt 的 SSE 响应由 hook 自行写入。
+      const query = Object.fromEntries(url.searchParams ?? []);
+      const out = await hook({ key, pathname, method: req.method, body: payload, query, client, req, res, send });
+      if (res?.writableEnded || res?.headersSent) return;
+      const status = Number(out?.status) || 200;
+      const data = out?.body ?? { ok: true };
+      cachePut(idemKey, status, data, t);
+      note(key.replace(/[^\w./-]/g, '').slice(5), status === 200 ? 'ok' : `status_${status}`);
+      return send(status, data);
+    } catch (e) {
+      note('handler_error', key);
+      const message = String(e?.message ?? e);
+      log.warn?.(`/v1 ${key} 处理失败：${message}`);
+      return send(500, { ok: false, error: 'handler_error', message: message.slice(0, 200) });
+    }
+  }
+
+  return function dispatch(request, body, idemKey) {
+    const { key, route, client, send, t } = request;
+    // whoami 不走 hook，只返回公开字段，不能回显令牌或哈希。
+    if (key === 'GET /v1/whoami') {
+      const out = { ok: true, id: client.id, name: client.name ?? '', scopes: client.scopes ?? [], extId: client.extId ?? null };
+      cachePut(idemKey, 200, out, t);
+      note('whoami', 'ok');
+      return send(200, out);
+    }
+    const hook = hooks[route.hook];
+    if (typeof hook !== 'function') {
+      note('not_implemented', key);
+      return send(501, { ok: false, error: 'not_implemented', message: '该端点业务实现尚未接线' });
+    }
+    // §5.4 F9：来源一律从令牌记录读，不允许调用者自报。
+    if (key === 'POST /v1/memory/ext.add') {
+      if (Object.hasOwn(body, 'extId')) log.warn?.('extId 由令牌绑定，忽略请求体里的 extId');
+      body = { ...body, extId: client.extId ?? null };
+      if (!body.extId) return send(403, { ok: false, error: 'forbidden', message: '该客户端未绑定扩展' });
+    }
+    return invokeHook(hook, request, body, idemKey);
+  };
+}
+
 export function createApiV1({
   dir,
   log = () => {},
@@ -463,195 +602,62 @@ export function createApiV1({
   auditFn = auditDefault,
   clientStore = null,
   now = () => Date.now(),
-  /** 阶段 5 诊断页：接入层的拒绝事件；不传就是空操作，既有调用方零影响。 */
   onReject = () => {},
 }: any = {}) {
   const store = clientStore ?? createClientStore({ dir });
-  const hits = new Map();      // clientId -> number[]（滑动窗口时间戳）
-  const seen = new Map();      // [clientId, extId, METHOD + path, requestId] -> {status, body, at}
+  const { rateOk, cacheGet, cachePut, stats } = createRequestWindow();
+  const { note, reject, unauthorized } = createDiagnostics(auditFn, onReject);
+  const dispatch = createDispatcher({ hooks, log, note, cachePut });
 
-  /**
-   * 声明与实参对账：`V1_IMPLEMENTED_HOOKS` 是对外承诺（文档按它标「可用」），
-   * 实参才是真行为。声明了却没传 → 文档说能用、实际 501，这类偏差最难查。
-   * 反过来多传不算错（可能在做灰度），但也不许悄悄少传。
-   */
-  for (const name of V1_IMPLEMENTED_HOOKS) {
-    if (typeof hooks[name] !== 'function') {
-      log.warn?.(`/v1 声明已实现 hook「${name}」但没有传入实现，相关端点会回 501`);
+  function serveAuthorized(request, body) {
+    const { req, res, key, client, t, send } = request;
+    // 受控回合用自己的持久回执，重放时必须重新通过授权与群状态检查。
+    const idemKey = request.route.hook === 'turn-request'
+      ? '' : idempotencyKey(client, key, requestIdOf(body, req));
+    // 只有本次已授权的请求才能命中缓存，重复投递不消耗 120/min 配额。
+    const cached = cacheGet(idemKey, t);
+    if (cached) {
+      note('idempotent_hit', key);
+      return send(cached.status, cached.body);
     }
+    if (!rateOk(client.id, t)) {
+      note('rate_limited', key);
+      reject(key, client.id, '每客户端每分钟 120 次（429）');
+      if (res?.setHeader) res.setHeader('retry-after', '60');
+      return send(429, { ok: false, error: 'rate_limited', message: '每客户端每分钟 120 次' });
+    }
+    return dispatch(request, body, idemKey);
   }
 
-  const note = (op, result) => {
-    try { auditFn({ op: `v1.${op}`, note: String(result).slice(0, 40) }); } catch { /* 审计不能拖垮请求 */ }
-  };
-
-  /** 诊断页是旁路：记不上也不能让鉴权结果变形。 */
-  const reject = (entry) => {
-    try { onReject({ layer: 'fence', ...entry }); } catch { /* 旁路 */ }
-  };
-
-  function rateOk(clientId, t) {
-    const arr = (hits.get(clientId) ?? []).filter((x) => t - x < WINDOW_MS);
-    if (arr.length >= RATE_LIMIT) { hits.set(clientId, arr); return false; }
-    arr.push(t);
-    hits.set(clientId, arr);
-    return true;
+  async function servePost(request, readJson) {
+    const parsed = await readJson(MAX_BODY_BYTES);
+    if (parsed?.error === 'too_large') return request.send(413, { ok: false, error: 'request_too_large' });
+    if (parsed?.error) return request.send(400, { ok: false, error: 'invalid_json' });
+    return serveAuthorized(request, parsed?.value ?? {});
   }
 
-  function cacheGet(key, t) {
-    const row = seen.get(key);
-    if (!row) return null;
-    if (t - row.at > IDEMPOTENT_TTL_MS) { seen.delete(key); return null; }
-    // LRU：命中后挪到队尾
-    seen.delete(key);
-    seen.set(key, row);
-    return row;
-  }
-
-  function cachePut(key, status, body, t) {
-    seen.set(key, { status, body, at: t });
-    while (seen.size > IDEMPOTENT_MAX) seen.delete(seen.keys().next().value);
-  }
-
-  /**
-   * 分发入口。`helpers.send(code, body)` 与 `helpers.readJson(limit)` 由
-   * `createInboundServer` 提供，保证响应头 / body 大小限制与既有端点一致。
-   */
+  /** createInboundServer 提供 send / readJson，鉴权成功后才读 body。 */
   async function handle(req, res, url, helpers: any = {}) {
     const { send, readJson } = helpers;
     const pathname = url?.pathname ?? new URL(req.url, 'http://127.0.0.1').pathname;
     const key = `${req.method} ${pathname}`;
     const route = V1_ROUTES[key];
     const t = now();
-
     if (!route) return send(404, { ok: false, error: 'not_found', message: '没有这个 /v1 端点' });
 
     const token = bearerOf(req);
     const client = token ? store.verify(token) : null;
-    if (!client || isOff(client.enabled)) {
-      /**
-       * 缺值 / 失效：不是静默失联，审计里留一条，面板据此显示「扩展鉴权失败」。
-       *
-       * **note 里要带上是谁**。以前只记端点（`GET /v1/state`），面板于是只能
-       * 说一句「检查令牌是否被吊销或凭据缺失」——用户照着去查令牌，而令牌
-       * 往往是好的。三种情况分开记：
-       *   1. 没带令牌 → `no-token`
-       *   2. 令牌是这个扩展的、但客户端记录被停用了（面板上「停用」过，
-       *      DSH 里的进程还在跑）→ `disabled ext:<id>`
-       *   3. 令牌完全对不上（备份还原丢了 secrets / 手动改坏 / 旧令牌）
-       *      → `unknown-token`
-       */
-      const known = token ? store.matchAny?.(token) : null;
-      const who = !token ? 'no-token'
-        : known ? `disabled ${known.extId ? `ext:${known.extId}` : known.id}`
-          : 'unknown-token';
-      note('auth_failed', key);
-      /**
-       * 上限 120 而不是 80：`EXT_ID_RE` 允许 id 到 32 字符，`disabled ext:` 前缀
-       * 13 个，who 最长 45。当前最长端点 26 字符，26 + 3 + 45 = 74，离 80 只剩
-       * 6 字符余量——**端点改个名字就会把 who 从中间切断**，面板拿到半截 id
-       * （`disabled ext:bil`）对不上停用名单，「能点名」静默退化成通用文案。
-       * 余量不值得省这几十字节。
-       */
-      try { auditFn({ op: 'ext.auth_failed', note: `${key.slice(0, 40)} | ${who}`.slice(0, 120) }); } catch { /* 同上 */ }
-      reject({ tool: key, bucket: 'unknown', rule: 'Bearer 令牌无效或已吊销（401）' });
-      return send(401, {
-        ok: false,
-        error: 'unauthorized',
-        message: known
-          ? `这个扩展（${known.extId ? `ext:${known.extId}` : known.id}）已被停用，宿主不再认它的令牌；重新启用后要重启 DSH，扩展才会拿到新令牌`
-          : '客户端令牌无效或已吊销',
-      });
-    }
-    /**
-     * 2026-11-14 全放开：删掉「client.extId 就一律拒绝 agent.* / say」的
-     * 硬隔离。现在只按 scope 判定 —— 权限是扩展在清单里静态声明、主人
-     * 安装时看着人话风险点头的，不该再由平台偷偷封一层。
-     * 分级与告知见 `ext-tier.js` / `ext-market.js`。
-     */
-    if (route.scope && (!Array.isArray(client.scopes) || !client.scopes.includes(route.scope))) {
+    if (!client || isOff(client.enabled)) return unauthorized(store, token, key, send);
+    if (!hasScope(client.scopes, route.scope)) {
       note('forbidden', key);
-      reject({ tool: key, bucket: client.id, rule: `缺少 scope：${route.scope}（403）` });
+      reject(key, client.id, `缺少 scope：${route.scope}（403）`);
       return send(403, { ok: false, error: 'forbidden', message: `缺少 scope：${route.scope}` });
     }
-    let body: any = {};
-    if (req.method === 'POST') {
-      const parsed = await readJson(MAX_BODY_BYTES);
-      if (parsed?.error === 'too_large') return send(413, { ok: false, error: 'request_too_large' });
-      if (parsed?.error) return send(400, { ok: false, error: 'invalid_json' });
-      body = parsed?.value ?? {};
-    }
 
-    const requestId = typeof body.requestId === 'string' && body.requestId
-      ? body.requestId
-      : (typeof req.headers?.['x-request-id'] === 'string' ? req.headers['x-request-id'] : '');
-    // turn-request 持久化自己的回执并在重放时复核权限。其余请求按客户端、扩展和路由隔离。
-    const idemKey = requestId && route.hook !== 'turn-request'
-      ? JSON.stringify([client.id, client.extId ?? null, key, requestId]) : '';
-    // 幂等短路排在限频之前：重复投递不该再占一次 120/min 配额。
-    if (idemKey) {
-      const cached = cacheGet(idemKey, t);
-      if (cached) {
-        note('idempotent_hit', key);
-        return send(cached.status, cached.body);
-      }
-    }
-
-    if (!rateOk(client.id, t)) {
-      note('rate_limited', key);
-      reject({ tool: key, bucket: client.id, rule: '每客户端每分钟 120 次（429）' });
-      if (res?.setHeader) res.setHeader('retry-after', '60');
-      return send(429, { ok: false, error: 'rate_limited', message: '每客户端每分钟 120 次' });
-    }
-
-    // `/v1/whoami` 是唯一不需要 hook 的端点，且绝不回显 hash / 明文。
-    if (key === 'GET /v1/whoami') {
-      const out = { ok: true, id: client.id, name: client.name ?? '', scopes: client.scopes ?? [], extId: client.extId ?? null };
-      if (idemKey) cachePut(idemKey, 200, out, t);
-      note('whoami', 'ok');
-      return send(200, out);
-    }
-
-    const hook = hooks[route.hook];
-    if (typeof hook !== 'function') {
-      note('not_implemented', key);
-      return send(501, { ok: false, error: 'not_implemented', message: '该端点业务实现尚未接线' });
-    }
-
-    // 来源不可自报（§5.4 F9）：extId 一律从令牌记录读，body 传了忽略并记 warn。
-    let payload = body;
-    if (key === 'POST /v1/memory/ext.add') {
-      if (Object.hasOwn(body, 'extId')) log.warn?.('extId 由令牌绑定，忽略请求体里的 extId');
-      payload = { ...body, extId: client.extId ?? null };
-      if (!payload.extId) return send(403, { ok: false, error: 'forbidden', message: '该客户端未绑定扩展' });
-    }
-
-    try {
-      /**
-       * `query` 必须一起交给 hook：`GET /v1/context?chatId=g1` 这类端点没有
-       * body，只传 `body` 会让它们永远判「缺 chatId」回 400 —— 而且错得很像
-       * 「参数没写对」，实际是实现漏了一层。
-       */
-      const query = Object.fromEntries(url.searchParams ?? []);
-      // `agent.prompt` 是 SSE：hook 自己写响应头与流，本模块不 send JSON。
-      const out = await hook({ key, pathname, method: req.method, body: payload, query, client, req, res, send });
-      if (res?.writableEnded || res?.headersSent) return;
-      const status = Number(out?.status) || 200;
-      const data = out?.body ?? { ok: true };
-      if (idemKey) cachePut(idemKey, status, data, t);
-      note(key.replace(/[^\w./-]/g, '').slice(5), status === 200 ? 'ok' : `status_${status}`);
-      return send(status, data);
-    } catch (e) {
-      note('handler_error', key);
-      log.warn?.(`/v1 ${key} 处理失败：${e?.message ?? e}`);
-      return send(500, { ok: false, error: 'handler_error', message: String(e?.message ?? e).slice(0, 200) });
-    }
+    const request = { req, res, url, send, key, pathname, route, client, t };
+    if (req.method === 'POST') return servePost(request, readJson);
+    return serveAuthorized(request, {});
   }
 
-  return {
-    handle,
-    store,
-    routes: V1_ROUTES,
-    stats: () => ({ rateEntries: hits.size, idempotentEntries: seen.size }),
-  };
+  return { handle, store, routes: V1_ROUTES, stats };
 }

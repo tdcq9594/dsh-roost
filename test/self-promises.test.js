@@ -9,6 +9,7 @@
 //   2. 勾过的**不再重复注**（自述段把它让给「答应过自己的」那一段）；
 //   3. 正文被改写 / 被遗忘 → 勾选标记作废（主人批的不是新那句）。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -116,7 +117,7 @@ test('B-lite：接线守门（quick op + 边界注入 + 面板 + 权限登记）
   assert.match(host, /case 'self\.keep':/, '要有 quick op');
   assert.match(host, /const pr = self\.promises\(3\);/, '会话边界要注入承诺段');
   assert.match(host, /kept: n\.kept === true/, '/memory 要把勾选状态给面板');
-  const cli = readFileSync(new URL('client-src/client.ts', root), 'utf8');
+  const cli = readClientSource('client-src/client.ts');
   assert.match(cli, /quick\('self\.keep', \{ day: n2\.day, text: n2\.text, on: !n2\.kept \}\)/, '面板要能勾');
   const scopes = readFileSync(new URL('src/ext-quick-scopes.js', root), 'utf8');
   assert.match(scopes, /'self\.keep': 'prompt:write'/, '权限要登记');

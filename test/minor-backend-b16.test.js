@@ -10,6 +10,7 @@
  * C. 123 跨会话日记扫描 SQL 下推：与旧 `listChat('', 0)` 后 sender 过滤逐行等价
  *    （含边界/空结果/截断/缺表降级），过滤在 SQL WHERE，既有 listChat 契约不变。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -316,7 +317,7 @@ test('B3 关闭开关：status 零值形状、clear 安全 no-op 不碰已有缓
 
   /** 面板源码契约（client-src/client.ts 与产物 client/client.js 都要有） */
   for (const p of ['../client-src/client.ts', '../client/client.js']) {
-    const src = readFileSync(new URL(p, import.meta.url), 'utf8');
+    const src = p === '../client-src/client.ts' ? readClientSource('client-src/client.ts') : readFileSync(new URL(p, import.meta.url), 'utf8');
     assert.ok(src.includes("'/media-cache/status'"), `${p} 缺状态接口调用`);
     assert.ok(src.includes("'/media-cache/clear'"), `${p} 缺清空接口调用`);
     assert.ok(src.includes('清空媒体缓存'), `${p} 缺清空按钮`);

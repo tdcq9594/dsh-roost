@@ -11,6 +11,7 @@
  *   4. 强制/非强制文案按实际工具权限区分且互不误导（描述 + 按轮提示）；
  *   5. 面板/features/README/手册文案与 roost-subagent 实际预设一致（默认未挂 tool-web/MCP）。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -350,7 +351,7 @@ test('034-5 文档与面板文案：子会话默认只带本机文件/命令，�
   assert.match(subPreset, /dsh-tool-fs/);
   assert.match(subPreset, /dsh-tool-(?:bash|pwsh)/);
 
-  const client = readText('client-src/client.ts');
+  const client = readClientSource('client-src/client.ts');
   const clientJs = readText('client/client.js');
   const features = readText('ts-src/features.ts');
   const readme = readText('README.md');

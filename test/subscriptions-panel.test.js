@@ -2,6 +2,7 @@
 //
 // P1–P8 全部只读 client-src/client.ts 与 test/routes.test.js 的源码文本，
 // 不启动浏览器、不打接口。每个锚点找不到都显性 fail，避免「改了别处测试照绿」。
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -41,7 +42,7 @@ function stripComments(src) {
   return out;
 }
 
-const clientRaw = read('../client-src/client.ts');
+const clientRaw = readClientSource('client-src/client.ts');
 const client = stripComments(clientRaw);
 
 /** 取 `SubscriptionsTab` 组件整段：从函数声明到下一个同缩进顶层函数 */

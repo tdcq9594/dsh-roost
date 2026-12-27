@@ -9,6 +9,7 @@
  *   · 四条入口接线（面板 use/unuse、扩展 onSwitched、聊天 `/persona` 指令）与
  *     resetSessionFor 的模型套用标记清理。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
@@ -305,7 +306,7 @@ test('接线：各切换入口区分 personaKey 与 sessionKey 并走会话重�
   assert.ok(built.includes('resetSessionAfterPersonaSwitch('), '产物同步');
 
   /** 面板人格页有同一个开关（默认关） */
-  const clientSrc = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const clientSrc = readClientSource('client-src/client.ts');
   assert.ok(clientSrc.includes('换人格时新开 DSH 会话'));
   assert.ok(clientSrc.includes('switchNewSession === true'));
   assert.ok(readFileSync(new URL('../client/client.js', import.meta.url), 'utf8').includes('换人格时新开 DSH 会话'), '客户端产物同步');

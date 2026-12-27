@@ -1,5 +1,5 @@
 {
-  "//": "Phase B：client-src/client.ts 编译到 client/client.js。源码入库不发布，产物入库且发布；路径不变，exports 无需改。",
+  "//": "tsc 检查入口和模块。npm run build:ts 单独编译内存装配结果，避免按模块散出运行时文件。",
   "compilerOptions": {
     "target": "ES2022",
     "module": "ESNext",
@@ -11,10 +11,11 @@
     "noImplicitAny": false,
     "strictNullChecks": false,
     "skipLibCheck": true,
-    "noEmitOnError": false,
+    "noEmit": true,
+    "noUncheckedSideEffectImports": true,
     "removeComments": false,
     "types": []
   },
-  "include": ["client-src/**/*.ts"],
+  "include": ["client-src/**/*.ts", "client-src/modules/**/*.mts"],
   "exclude": []
 }

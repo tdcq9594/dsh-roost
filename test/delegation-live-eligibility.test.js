@@ -13,6 +13,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -576,11 +577,7 @@ async function bootHost({ resolveImpl, taskOver = {}, configOver = {} } = {}) {
     model: { current: () => ({ provider: 'stub', model: 'stub-model' }) },
     ctx: {
       systemPrompt: { context: () => () => {} },
-      tools: {
-        schemas: () => [...pool],
-        restrict: () => () => {},
-        register: () => () => {},
-      },
+      ...toolScope(pool),
     },
     async followup(payload) {
       modelCalls += 1;

@@ -11,6 +11,7 @@
  * 跑法：node --test test/b19-backup-legacy-zips.test.js
  */
 
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -136,7 +137,7 @@ test('/backup/rollback 传 zip 名/不存在 id：仍拒绝 400、不建 pending
 });
 
 test('源码/文档契约：面板代码有旧 zip 提示、手册说明老 zip 与快照回滚区别', () => {
-  const client = fs.readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const client = readClientSource('client-src/client.ts');
   assert.match(client, /legacyZips/);
   assert.match(client, /旧版整包备份（backups\/\*\.zip）.*不在快照回滚列表.*导入备份（zip）.*用它恢复/);
   /** 守卫：提示里提到的按钮名在 BackupTab 源码里确实存在（不能指向不存在的控件） */

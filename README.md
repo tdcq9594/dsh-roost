@@ -266,12 +266,13 @@ dsh plugin --profile web add dsh-roost
 | `client-src/modules/*.mts` 与 `client-src/client.ts` 的入口、导出 | `client/client.js` | 面板前端（浏览器端） |
 
 ```bash
-node client-src/assemble.mts  # 修改面板模块后，先类型检查并更新 client.ts 生成区
-npm run build:ts       # 源码 → 产物
+npm run build:ts       # 面板自动检查类型、在内存中装配并编译为单脚本
 npm run check:ts-sync  # 只校验「产物与源码是否同步」，不写文件（CI 跑这个）
 ```
 
-面板沿用宿主同步加载的单脚本。页面、通用控件、请求与导航在 `modules/` 中按领域维护，使用同名静态导入和末尾具名导出。新增模块时在 `assemble.mts` 的 `order` 登记初始化顺序。请勿手改 `client.ts` 的 `roost-modules` 区间。提交时包含生成区、清单与产物。用 `node client-src/assemble.mts --check` 单独核对模块与生成区，原有哈希检查只覆盖后一步。装配命令用 Node 22.18+ 或 24 及仓库已有的 TypeScript。
+面板沿用宿主同步加载的单脚本。页面、通用控件、请求与导航只在 `client-src/modules/*.mts` 中维护，使用同名静态导入和末尾具名导出。新增模块时，按初始化顺序在 `client-src/client.ts` 顶部导入一次。入口不直接引用的模块也要写 `import './modules/模块名.mjs'`。构建会检查模块边界和装配后的工厂作用域，不改写入口。提交源码、`client-src/.build-manifest.json` 和 `client/client.js` 即可。
+
+面板同步检查覆盖模块增删、入口、类型声明、装配与编译脚本、配置及单脚本内容。安装开发依赖后还可用 `node client-src/assemble.mts --check` 在内存中重编并逐字核对面板产物（Node 22.18+ 或 24）。
 
 三条要知道的：
 
@@ -280,8 +281,8 @@ npm run check:ts-sync  # 只校验「产物与源码是否同步」，不写文�
 2. **发布物只有产物**：`package.json` 的 `files` 白名单不含 `ts-src` / `client-src`，
    用户装到的全是编译好的 JS——**安装和运行都不需要 TypeScript**（`typescript` 只在
    `devDependencies` 里，供构建与 CI 类型检查用）。
-3. **改代码请改 `*-src/*.ts`**，改完必须 `npm run build:ts`。直接改 `src/*.js` 会被下一次
-   构建整份覆盖；更麻烦的是 `check:ts-sync` 只比源码哈希，**产物被手改过它不会报错**，
+3. **改代码请改源文件**，改完必须 `npm run build:ts`。直接改 `src/*.js` 会被下一次
+   构建整份覆盖。服务端的 `check:ts-sync` 只比源码哈希，**服务端产物被手改过它不会报错**，
    看上去一切正常，实际改动已经丢了。
 
 ---
@@ -367,6 +368,8 @@ QQ 侧依托自家的 [栖 Roost](https://github.com/roost-qq/qq-bot-roost)，�
 日常开发用 `npm run test:affected -- --list` 预览选测，去掉 `--list` 执行。默认基准依次为 `origin/main`、`main`，也可指定 `--base <ref>`、`--files <a,b>` 或 `--full`。显式坏基准或空参数会报错。选测包含固定 smoke，保留重命名两端，追踪运行时静态相对路径和测试中的动态导入、读盘引用。无法静态定位的读盘调用会让该测试随源码改动执行。未知配置、无法界定的动态导入、Git 查询失败、默认基准缺失等情况回退全量。静态扫描不能证明覆盖全部运行时依赖，合并前和 CI 仍须跑全量。
 
 全量用 `npm test` 或 `npm run test:parallel`，串行复现用 `npm run test:serial`。并行入口保留每项 120 秒超时，默认按可用 CPU 数减一调度，最少 1 路、最多 8 路。共享机器可以用 `--jobs 4` 限制并行度。重文件先启动，分片时依次放入预估总耗时最短的一片。
+
+`test:parallel` 和 `test:shard` 自动为每个文件分配独立的用户目录、临时区、离线 npm 缓存和空启动器目录。需要 UTC 时只设 `TZ=UTC`。每个文件另有 120 秒硬上限，可用 `--file-timeout <毫秒>` 单独调整。查看 `[suite]` 的分片、轮次和文件名定位卡住的文件，或查看报告的 `runs[].files`。超时会回收该文件的进程树并记为失败。
 
 ```sh
 npm run test:parallel -- --report suite.json

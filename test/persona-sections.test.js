@@ -1,6 +1,7 @@
 /**
  * 5.5 人格分节编辑：切分 / 重组 / 只改一段 / 草稿接线。
  */
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -100,7 +101,7 @@ test('接线：两条路由、服务端当骨架、任意段数、草稿都在�
   assert.ok(host.includes('joinPersonaBlocks(snap, blocks)'), '保存要支持任意段数');
   assert.ok(host.includes('const snap = splitPersonaText(p.raw)'), '必须用服务端当前文件当骨架');
 
-  const client = src('client-src/client.ts');
+  const client = readClientSource('client-src/client.ts');
   assert.ok(client.includes('function SectionEditor'), '分节编辑器要在');
   assert.ok(client.includes("const PERSONA_SECTIONS = ["), '四段定义要在（内置段仍给提示）');
   assert.ok(client.includes("'roost.persona.draft.'"), '草稿要落 localStorage');

@@ -1,4 +1,5 @@
 // 账号迁移缺口（审计 §3 的 P1/P2/P3）+ 4.5 流水层 + 深链。
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
@@ -148,7 +149,7 @@ test('4.5 流水层：用量按人格分桶，原 total/chats 结构不变', asy
 });
 
 test('深链 ?tab=xxx 真的能直达（以前只有文案）', async () => {
-  const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const src = readClientSource('client-src/client.ts');
   /** 真渲染读产物：tsc 会把源码重排并擦掉类型标注，源码本身不能直接 new Function */
   const clientJs = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   assert.ok(src.includes("URLSearchParams(location.search"), '要真的解析 location.search');
@@ -175,7 +176,7 @@ test('深链 ?tab=xxx 真的能直达（以前只有文案）', async () => {
 });
 
 test('老频道深链 ?tab=ch-message 落到合并后的接口页，不退回概览', async () => {
-  const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const src = readClientSource('client-src/client.ts');
   /** 真渲染读产物：tsc 会把源码重排并擦掉类型标注，源码本身不能直接 new Function */
   const clientJs = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   /* 路由侧：老 key 归一化成 ch-api，并把对应段带进去 */

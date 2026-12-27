@@ -7,6 +7,7 @@
 // 这一层只钉三件事：① 模型给的编号要能被校验 ② 落账前必须确认"两条都在这一层、都还活着"
 // ③ 开关关着时**一次请求都不多发**、输出形状不变。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
@@ -224,6 +225,6 @@ test('默认关：config 里是 false，宿主把开关热读接进巩固，面�
   assert.match(cfg, /links: \{ enabled: false \}/, '默认必须关（关着不多发请求）');
   const host = readFileSync(new URL('src/host.js', root), 'utf8');
   assert.match(host, /linksEnabled: \(\) => cfg\.memory\?\.links\?\.enabled === true/, '开关要热读');
-  const cli = readFileSync(new URL('client-src/client.ts', root), 'utf8');
+  const cli = readClientSource('client-src/client.ts');
   assert.match(cli, /parts\.push\(`相关 \$\{d\.links\.length\}`\)/, '面板要能看到「相关 N」');
 })

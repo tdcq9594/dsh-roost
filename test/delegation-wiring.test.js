@@ -10,6 +10,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -113,6 +114,7 @@ async function boot({
   const getCalls = [];
   const restrictCalls = [];
   const registeredTools = [];
+  const modelTools = [];
   const followups = [];
   const sg = subagents === null ? null : (subagents || makeSubagents().sub);
   let modelCalls = 0;
@@ -129,20 +131,14 @@ async function boot({
     model: { current: () => ({ provider: 'stub', model: 'stub-model' }) },
     ctx: {
       systemPrompt: { context: () => () => {} },
-      tools: {
-        schemas: () => [...pool],
-        restrict: (arg) => {
-          restrictCalls.push(arg);
-          return () => {};
-        },
-        register: (def) => {
-          registeredTools.push(def?.name || def);
-          return () => {};
-        },
-      },
+      ...toolScope(pool, {
+        onRestrict: arg => restrictCalls.push(arg),
+        onRegister: def => registeredTools.push(def?.name || def),
+      }),
     },
     async followup(payload) {
       modelCalls += 1;
+      modelTools.push(agent.ctx.tools.getAll(agent).map(t => t.name));
       followups.push(payload);
       const text = typeof modelReply === 'function' ? await modelReply(payload) : modelReply;
       const emit = (ev) => {
@@ -225,7 +221,7 @@ async function boot({
   host.apply(ctx);
   const tasksFile = join(data, 'delegation', 'tasks.json');
   return {
-    dir, data, routes, host, getCalls, restrictCalls, registeredTools, followups, sent, agent, cfg,
+    dir, data, routes, host, getCalls, restrictCalls, registeredTools, modelTools, followups, sent, agent, cfg,
     tasksFile,
     ledger: () => (existsSync(tasksFile) ? JSON.parse(readFileSync(tasksFile, 'utf8')) : null),
     modelCalls: () => modelCalls,
@@ -336,6 +332,7 @@ test('W4 pending 补通知进入 review 轮：仅 task 工具、模型文本经�
     assert.equal(b.sent.length, 1, '恰一次投递');
     assert.match(b.sent[0].content, /共整理三条|都处理好了/);
     assert.equal(b.modelCalls(), 1, 'review 轮调用一次模型');
+    assert.deepEqual(b.modelTools, [['roost_task']], '实际送达 review 轮的工具只能有 roost_task');
     const followText = (b.followups[0]?.content || []).map((c) => String(c?.text ?? '')).join('\n');
     assert.ok(followText.includes('【后台任务结束通知】'), 'review prompt 进入模型');
     assert.equal(followText.includes('child-x'), false, 'prompt 不泄露 child');

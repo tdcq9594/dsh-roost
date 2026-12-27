@@ -1,9 +1,9 @@
 /**
  * TS 构建：把各域 ts-src/**\/*.ts 编译成对应产物目录的 **\/*.js。
  *
- * 源码与产物分离（两域同构）：
+ * 源码与产物分离：
  *   · 宿主域：ts-src/*.ts      → src/*.js      （package.json main 指向 src/host.js）
- *   · 网页域：client-src/*.ts  → client/*.js   （package.json exports./client 指向 client/client.js）
+ *   · 网页域：client-src/client.ts + modules/*.mts → client/client.js（工厂内单脚本）
  *   两个域的源码目录都不在 npm files 白名单里，天然不进包；产物路径与扩展名与迁移前完全一致，
  *   所以 main / exports / dsh.client 都不用改。用户侧完全看不到 .ts，但仓库里保留源码。
  *
@@ -18,7 +18,7 @@
  *   撞上若干「读源码文本做断言」的契约测试。
  *
  * --check  只检查产物是否与源码同步（CI 门禁，不需要 tsc 跑起来）：
- *   逐域比对源码内容哈希与构建时生成的 <域源码目录>/.build-manifest.json。
+ *   逐域比对源码内容哈希与构建时生成的 <域源码目录>/.build-manifest.json，面板也校验产物哈希。
  *   改了源码忘了跑 build:ts → 哈希不一致 → 退出 1。
  *
  * 用法：node scripts/build-ts.mjs [--check]
@@ -28,6 +28,7 @@ import { readdirSync, statSync, readFileSync, writeFileSync, existsSync } from '
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildClient, checkClient } from '../client-src/build.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TSC = path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
 const checkOnly = process.argv.includes('--check');
@@ -37,7 +38,7 @@ const checkOnly = process.argv.includes('--check');
  */
 const DOMAINS = [
     { src: 'ts-src', out: 'src', label: 'ts-src', tsconfig: 'tsconfig.build.json' },
-    { src: 'client-src', out: 'client', label: 'client-src', tsconfig: 'tsconfig.client.json' },
+    { src: 'client-src', out: 'client', label: 'client-src', check: checkClient, build: buildClient },
 ];
 function walk(dir, ext, out = [], base = dir) {
     for (const name of readdirSync(dir)) {
@@ -96,7 +97,7 @@ if (checkOnly) {
     let fail = 0;
     let total = 0;
     for (const d of DOMAINS.map(planDomain)) {
-        const n = checkManifest(d.srcDir, d.outDir, d.manifest, d.sources, d.label);
+        const n = d.check ? d.check() : checkManifest(d.srcDir, d.outDir, d.manifest, d.sources, d.label);
         if (n) {
             fail += n;
             continue;
@@ -113,6 +114,11 @@ if (checkOnly) {
 }
 let built = 0;
 for (const d of DOMAINS.map(planDomain)) {
+    if (d.build) {
+        await d.build();
+        built++;
+        continue;
+    }
     if (!d.sources.length) {
         console.log(`[build-ts] [${d.label}] ${d.src} 下暂无 .ts 源码，跳过编译`);
         continue;

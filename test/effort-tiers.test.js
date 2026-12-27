@@ -9,6 +9,7 @@
  *
  * 跑法：node --test test/effort-tiers.test.js
  */
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -117,7 +118,7 @@ test('T5：normalizeModelSpec 认 7 档、未知仍拒、大写归一', () => {
 });
 
 test('T6：面板源码 7 档 + 说明文本写全（剥注释后切片）', () => {
-  const src = stripComments(read('client-src/client.ts'));
+  const src = stripComments(readClientSource('client-src/client.ts'));
   const start = src.indexOf('const efforts = [');
   assert.ok(start >= 0, '找不到 const efforts = [');
   const end = src.indexOf(']', start);

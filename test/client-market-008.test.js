@@ -7,11 +7,12 @@
  * 列表变少页码回落、≤30 条不渲染分页条，以及批量更新结果四类展示与按钮。
  */
 
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const CLIENT_TS = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT_TS = readClientSource('client-src/client.ts');
 const CLIENT_JS = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
 
 function loadClientPlain() {

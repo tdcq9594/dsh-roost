@@ -4,6 +4,7 @@
  * 真 host 路由（临时 dataDir，不起真服务）+ 客户端源码/渲染断言；
  * 对应子方案 §5 测试 1–9（另附纯函数 2 条）。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
@@ -208,7 +209,7 @@ test('T2 仅改 tips 的 diff patch 保存后 style/persona/addresses 原样保�
     assert.equal(row.persona, '急性子', 'persona 不能丢');
     assert.deepEqual(row.addresses, { '*': '小明', 'group:G1': '老王' }, '本群称呼不能丢');
 
-    const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+    const src = readClientSource('client-src/client.ts');
     const js = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
     assert.ok(src.includes('patch: diff') && js.includes('patch: diff'), '客户端只提交与初值有差异的字段');
     assert.ok(!src.includes("quick('persona.edit', { key, patch })"), '不再把整包 editForm 当 patch 提交');
@@ -218,7 +219,7 @@ test('T2 仅改 tips 的 diff patch 保存后 style/persona/addresses 原样保�
 /* ---------------- 测试 3：startEdit 读详情、详情未就绪先拉 ---------------- */
 
 test('T3 startEdit 改读详情 detail.person（未就绪先拉 /person），不读墙列表行', () => {
-  const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const src = readClientSource('client-src/client.ts');
   const js = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   for (const code of [src, js]) {
     assert.ok(code.includes('let person = detail?.person || null'), 'startEdit 数据源是详情');
@@ -427,7 +428,7 @@ test('T8 /person 旧字段形状与条数不变（mentions ≤8 / said ≤10 / e
 /* ---------------- 测试 9：面板分页展示与红线 ---------------- */
 
 test('T9 客户端详情显示「共 N 条」与「加载更多」、节号 01–06、无 /person/notes 字面量', () => {
-  const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const src = readClientSource('client-src/client.ts');
   const js = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   for (const code of [src, js]) {
     assert.ok(code.includes('共 ${Number(memBlock?.total) || 0} 条'), '要显示共 N 条');

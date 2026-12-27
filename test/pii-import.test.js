@@ -2,6 +2,7 @@
 // + 配置键 memory.importMask + 反向回归（其它写入面绝不脱敏）。
 // 覆盖子方案 §6 I01–I12；I01–I11 走真实路由，I12 走 /config 读写。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
@@ -383,7 +384,7 @@ test('I13 host 源码切片：/memory/import 传 enabled+stats、/personas/save 
 });
 
 test('I14 client 源码切片：粘贴导入带 origin、import toast 显示脱敏条数', () => {
-  const client = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const client = readClientSource('client-src/client.ts');
   assert.ok(client.includes("post('/personas/save', { id, raw: text, origin: 'paste' })"));
   assert.ok(client.includes("post('/personas/save', { id: editId, raw })"), '普通整份编辑不变');
   assert.ok(client.includes("post('/memory/import', {})"));

@@ -1,7 +1,9 @@
 // F2 B2 · 后台任务：mind.refresh / gist.impression.generate 入队、取消路由、
 // owner-only bg_list/bg_cancel、面板卡片路径、backup SKIP、审计与 T19 隐私扫描。
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -19,7 +21,7 @@ const noopOff = () => noop;
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 const HOST_SRC = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
 const TOOLS_SRC = readFileSync(new URL('../ts-src/tools.ts', import.meta.url), 'utf8');
-const CLIENT_SRC = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT_SRC = readClientSource('client-src/client.ts');
 
 function withTimeout(promise, ms = 2500, label = '调用') {
   return new Promise((resolve, reject) => {
@@ -157,11 +159,7 @@ async function boot({
     model: { current: () => ({ provider: 'stub', model: 'stub-model' }) },
     ctx: {
       systemPrompt: { context: noopOff },
-      tools: {
-        schemas: () => ['qq_send', 'chat_look'],
-        register: () => noopOff,
-        restrict: noopOff,
-      },
+      ...toolScope(['qq_send', 'chat_look']),
     },
     cancel() {
       cancelCalls += 1;

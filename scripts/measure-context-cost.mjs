@@ -1,15 +1,21 @@
 /**
- * 离线基准，独立进程运行。只输出长度，不输出提示词、账号、路径或工具参数。
+ * 离线基准，独立进程运行。输出工具名、长度、估算和摘要，不回显提示词、账号或工具参数。
  * 以真实 mount、权限裁剪、记忆和提示词渲染为准。没有 DSH 内核，不计内核的
  * preset、消息封装、历史会话和模型特有的工具编码。Node >= 22.15。
+ * --host-root <可信检出> 用同一脚本读取另一个版本。默认运行七场景。
+ * 主人群聊单场景：--extra-tools <附加定义.json> 或 --tools <完整清单.json>
+ * 配合 --expect-count 63。后者按传入定义直接计量，不混入宿主定义或重新裁剪。
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { measurementOptions } from './context-cost-input.mjs';
 
+const { target, input } = measurementOptions(process.argv.slice(2));
 const root = mkdtempSync(join(tmpdir(), 'roost-cost-'));
 let now = Date.UTC(2026, 11, 24, 12);
 const noop = () => {};
@@ -43,30 +49,80 @@ function block(parts) {
   return Object.values(parts).filter(Boolean).join('\n\n');
 }
 
-function agentFixture(id) {
-  const sections = [];
+// 注册、限制及其撤销都同步通知宿主。验证器拒绝变更时还原原有视图。
+function notifyChange(events, undo) {
+  try {
+    events.emit('tools/change');
+  } catch (error) {
+    undo();
+    throw error;
+  }
+  return () => {
+    undo();
+    events.emit('tools/change');
+  };
+}
+
+// 作用域版由 include 的来源自行裁剪。分别读取 get 和 getAll，保留宿主的交叉校验。
+function scopedSources(events) {
+  const sources = new Set();
+  return {
+    include(source) {
+      sources.add(source);
+      return notifyChange(events, () => sources.delete(source));
+    },
+    getAll: scope => [...sources].flatMap(source => source.getAll(scope)),
+    get(name, scope) {
+      for (const source of sources) {
+        const def = source.get(name, scope);
+        if (def) return def;
+      }
+    },
+  };
+}
+
+// 只采集声明，不执行工具。旧宿主及附加清单走直接注册路径。
+function toolRegistry(events, on) {
   const pool = new Map();
-  let denied = new Set();
-  const tools = {
+  const scoped = scopedSources(events);
+  const masks = new Set();
+  const denied = name => [...masks].some(mask => mask.has(name));
+  function getAll(scope) {
+    const direct = [...pool.values()].filter(def => !denied(def.name));
+    return direct.concat(scoped.getAll(scope));
+  }
+  return {
+    include: scoped.include, getAll, schemas: getAll,
+    get: (name, scope) => scoped.get(name, scope) ?? (denied(name) ? undefined : pool.get(name)),
+    guard: fn => on('tools/guard', fn),
     register(def) {
       assert.ok(def.name && !pool.has(def.name), '工具名重复或缺失');
       pool.set(def.name, def);
-      return () => pool.delete(def.name);
+      return notifyChange(events, () => pool.delete(def.name));
     },
-    schemas: () => [...pool.values()].filter(def => !denied.has(def.name)),
     restrict({ deny }) {
-      denied = new Set(deny);
-      return () => denied.clear();
+      const mask = new Set(deny);
+      masks.add(mask);
+      return notifyChange(events, () => masks.delete(mask));
     },
   };
+}
+
+function agentFixture(id) {
+  const sections = [];
+  const events = new EventEmitter();
+  const on = (name, fn) => {
+    events.on(name, fn);
+    return () => events.off(name, fn);
+  };
+  const tools = toolRegistry(events, on);
   const systemPrompt = { context(section) { sections.push(section); return noop; } };
-  const agent = { id, session: { id }, ctx: { tools, systemPrompt } };
+  const agent = { id, session: { id }, ctx: { tools, systemPrompt, on } };
   return { agent, sections, tools };
 }
 
 // 只在本进程加载 host.js 时读取闭包引用。锚点漂移立即报错，不写产物、不替换业务函数。
-async function openHost(cleanups) {
-  const target = new URL('../src/host.js', import.meta.url).href;
+async function loadHost() {
   const anchor = 'function mount(agent, chat) {';
   const hook = registerHooks({
     load(url, context, next) {
@@ -83,7 +139,11 @@ async function openHost(cleanups) {
       return { ...result, source: source.replace(anchor, probe + anchor) };
     },
   });
-  const { apply } = await import(target).finally(() => hook.deregister());
+  return import(target).finally(() => hook.deregister());
+}
+
+async function openHost(cleanups) {
+  const { apply } = await loadHost();
   const ctx = {
     agents: { list: () => [], get: noop },
     sessions: { list: () => [], get: noop },
@@ -130,55 +190,98 @@ function seedMemory(h, chatId) {
   assert.ok(h.closing.set(chatId, { point: '约好了看展时间', resume: '确认集合地点' }).ok);
 }
 
-function snapshot(h, fixture, chat, scenario, bucket) {
-  const { agent, sections, tools } = fixture;
+function readSystem(sections) {
   assert.equal(sections.length, 11);
-  const system = Object.fromEntries(sections.sort((a, b) => a.order - b.order).map(s => [s.name, s.text()]));
-  const defs = tools.schemas().map(({ name, description, parameters }) => ({ name, description, parameters }))
-    .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-  const schema = Object.fromEntries(defs.map(d => [d.name, {
-    ...cost(JSON.stringify(d)), parameters: cost(JSON.stringify(d.parameters)), description: cost(d.description),
-  }]));
+  const ordered = sections.toSorted((a, b) => a.order - b.order);
+  assert.equal(ordered.at(-1).name, 'roost-guard');
+  const system = Object.fromEntries(ordered.map(s => [s.name, s.text()]));
+  assert.ok(system['roost-guard']);
+  assert.ok(system['roost-persona']);
+  return system;
+}
+
+function readInjection(h, { agent, chat, bucket, scenario }) {
   const close = () => h.closingTurnText(h.closingOnce, h.closing, chat.chatId, agent.session.id);
-  const memory = scenario.internal ? '' : h.memoryDynamic(bucket, chat);
-  const recent = scenario.internal ? '' : h.recentSection(chat, bucket);
+  const { internal } = scenario;
+  const memory = internal ? '' : h.memoryDynamic(bucket, chat);
+  const recent = internal ? '' : h.recentSection(chat, bucket);
   const dynamic = {
-    closing: scenario.internal ? '' : close(),
-    sentContext: scenario.internal ? '' : h.sentContextBlock(chat.chatId, { historyText: memory }),
+    closing: internal ? '' : close(),
+    sentContext: internal ? '' : h.sentContextBlock(chat.chatId, { historyText: memory }),
     volatile: h.volatileTurnText(agent, chat),
     memory,
   };
-  assert.ok(system['roost-guard'] && system['roost-persona'] && dynamic.volatile);
-  assert.ok(scenario.internal || schema.qq_send);
-  if (scenario.extensions) assert.ok(system['roost-ext-context'] && system['roost-ext-rules'] && schema.calendar_lookup && dynamic.sentContext);
+  assert.ok(dynamic.volatile);
+  // 明细已计入动态段。第二次读取只用于检查收尾是否重复注入。
+  const diary = memory.split('\n').find(line => line.includes('一本日记')) || '';
+  return { dynamic, detail: { recent, diary, nextClosing: internal ? '' : close() } };
+}
+
+function verifyScene(scenario, { system, tools, dynamic, detail }) {
+  if (!scenario.internal) assert.ok(tools.qq_send);
+  if (scenario.extensions) {
+    assert.ok(system['roost-ext-context']);
+    assert.ok(system['roost-ext-rules']);
+    assert.ok(tools.calendar_lookup);
+    assert.ok(dynamic.sentContext);
+  }
   if (scenario.memory) {
-    assert.ok(recent && dynamic.closing);
-    assert.match(memory, /一本日记/);
+    assert.ok(detail.recent);
+    assert.ok(dynamic.closing);
+    assert.match(dynamic.memory, /一本日记/);
     assert.match(system['roost-memory'], /雨天/);
   }
-  const stable = block(system);
-  const list = JSON.stringify(defs);
-  const fixed = stable + list;
+}
+
+function sha256(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function byName(a, b) {
+  if (a.name === b.name) return 0;
+  return a.name < b.name ? -1 : 1;
+}
+
+function toolCosts(definitions) {
+  const defs = definitions.map(({ name, description, parameters }) => ({ name, description, parameters }))
+    .sort(byName);
+  const tools = Object.fromEntries(defs.map(d => [d.name, {
+    ...cost(JSON.stringify(d)), parameters: cost(JSON.stringify(d.parameters)), description: cost(d.description),
+  }]));
+  assert.equal(Object.keys(tools).length, defs.length, '裁剪后仍有重复工具名');
   // 只剔除工具及属性说明，保留名为 description 的参数本身。
   const contract = JSON.stringify(defs, (k, v) => k === 'description' && typeof v === 'string' ? undefined : v);
+  return { list: JSON.stringify(defs), tools, toolCount: defs.length, contractSHA256: sha256(contract) };
+}
+
+function snapshot(h, turn) {
+  const system = readSystem(turn.sections);
+  const { tools, list, toolCount, contractSHA256 } = toolCosts(input?.supplied ?? turn.tools.getAll(turn.agent));
+  const { dynamic, detail } = readInjection(h, turn);
+  verifyScene(turn.scenario, { system, tools, dynamic, detail });
+  const stable = block(system);
+  const fixed = stable + list;
+  const injected = block(dynamic);
   return {
-    contractSHA256: createHash('sha256').update(contract).digest('hex'),
-    guardSHA256: createHash('sha256').update(system['roost-guard']).digest('hex'),
+    contractSHA256, guardSHA256: sha256(system['roost-guard']),
     system: breakdown(system), systemTotal: cost(stable),
-    toolCount: defs.length, tools: schema, toolTotal: cost(list), fixed: cost(fixed),
-    injection: breakdown(dynamic), dynamicTotal: cost(block(dynamic)),
-    // 以下为已计入各层的明细及重复注入检查，不再加进总数。
-    detail: breakdown({
-      recent, diary: memory.split('\n').find(line => line.includes('一本日记')) || '',
-      nextClosing: scenario.internal ? '' : close(),
-    }),
-    total: cost(fixed + block(dynamic)),
+    toolCount, tools, toolTotal: cost(list), fixed: cost(fixed),
+    injection: breakdown(dynamic), dynamicTotal: cost(injected),
+    detail: breakdown(detail), total: cost(fixed + injected),
   };
 }
 
-async function measure(h, scenario) {
-  const { id, internal, member, folded } = scenario;
-  const bucket = member ? 'member' : 'owner';
+// 等宿主完成挂载再查重，部分旧宿主会捕获注册异常并跳过余下的同组工具。
+function registerExtras(tools, agent, extras) {
+  const existing = new Set(tools.getAll(agent).map(def => def.name));
+  for (const definition of extras) {
+    assert.ok(!existing.has(definition.name), '附加工具与宿主工具名重复');
+    tools.register(definition);
+  }
+}
+
+async function mountTurn(h, scenario) {
+  const { id, member, folded } = scenario;
   const chat = { chatId: id, sessionKey: id, kind: scenario.private ? 'c2c' : 'group', name: '示例' };
   const fixture = agentFixture(id);
   const { agent, tools } = fixture;
@@ -187,24 +290,47 @@ async function measure(h, scenario) {
   if (scenario.memory) seedMemory(h, id);
   h.mount(agent, chat);
   await h.qqToolRegistry.waitFor(agent);
+  if (input?.extras.length) registerExtras(tools, agent, input.extras);
+  return { ...fixture, chat, scenario, bucket: member ? 'member' : 'owner' };
+}
+
+function restrictTurn(h, { agent, chat, bucket, scenario }) {
+  const { id, internal, member } = scenario;
   if (!internal) {
     h.turnScenes.set(id, { ...chat, bucket, sender: '小林' });
     h.speaker.set(id, { payload: { chat, sender: { id: bucket, name: '小林' } }, bucket });
   }
-  const cut = h.restrictTurnTools(agent, {
+  return h.restrictTurnTools(agent, {
     mode: member ? 'chat' : 'all', bucket, chatId: internal ? '' : id,
     personaTools: h.personaToolsFor(chat, { count: false }),
     denyExtra: internal ? h.AWAKE_DENY_TOOLS : [],
   });
-  assert.ok(cut.ok, cut.reason);
-  const read = () => snapshot(h, fixture, chat, scenario, bucket);
+}
+
+async function measure(h, scenario) {
+  const turn = await mountTurn(h, scenario);
+  const cut = restrictTurn(h, turn);
+  const read = () => snapshot(h, turn);
   try {
-    return internal ? await h.withOwnerSpeaker(agent, read) : read();
+    assert.ok(cut.ok, cut.reason);
+    return scenario.internal ? await h.withOwnerSpeaker(turn.agent, read) : read();
   } finally {
     cut.off?.();
-    h.speaker.delete(id);
+    h.speaker.delete(scenario.id);
     if (scenario.extensions) h.extRules.set('calendar', []);
   }
+}
+
+async function runScenarios(host) {
+  if (input) {
+    const group = await measure(host, { id: 'owner-group' });
+    assert.equal(group.toolCount, input.expected, '主人群聊工具数与预期不符');
+    for (const { name } of input.extras) assert.ok(Object.hasOwn(group.tools, name), '附加工具未通过裁剪');
+    return { toolInput: input.metadata, scenarios: { 'owner-group': group } };
+  }
+  const results = {};
+  for (const s of scenarios) results[s.id] = await measure(host, s);
+  return { scenarios: results };
 }
 
 const cleanups = [];
@@ -216,12 +342,10 @@ try {
   });
   Date.now = () => now;
   const host = await openHost(cleanups);
-  const results = {};
-  for (const s of scenarios) results[s.id] = await measure(host, s);
   process.stdout.write(JSON.stringify({
     unit: 'Unicode code points; approxTokens = ceil((chars + nonAscii) / 4)',
     scope: 'Roost snapshot + visible tool JSON + injected text; excludes DSH wrappers, history and user input',
-    scenarios: results,
+    ...await runScenarios(host),
   }, null, 2) + '\n');
 } finally {
   for (const off of cleanups.reverse()) await off();

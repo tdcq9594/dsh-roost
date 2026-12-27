@@ -15,6 +15,7 @@
  * 跑法：node --test test/ext-tooldebug.test.js（需先 npm run build:ts）
  */
 
+import { readClientSource } from './client-source.js';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -506,7 +507,7 @@ test('B4-static-2 trace 审计豁免；host guard / 三 case 齐全', () => {
 });
 
 test('B4-static-3 client：工具调试卡片受 devMode && toolDebug 门控，含 confirm 二次确认', () => {
-  const src = readSrc('client-src/client.ts');
+  const src = readClientSource('client-src/client.ts');
   assert.ok(src.includes("extensions.toolDebug.trace"), '缺 trace 调用');
   assert.ok(src.includes("extensions.toolDebug.clear"), '缺 clear 调用');
   assert.ok(src.includes("extensions.toolDebug.run"), '缺 run 调用');

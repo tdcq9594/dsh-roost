@@ -9,6 +9,7 @@
 // 客户端渲染测试要真跑 hook（useEffect 拉状态、setState 重渲染），
 // 所以这里自带一个支持 effect + 保留 state 的极简 React 替身，不依赖 client-render.test.js。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -212,7 +213,7 @@ const CONSOLIDATE_OK = {
 /* ---------------- 1. 源码契约 ---------------- */
 
 test('172-T1 面板卡源码：记忆页含「混合式整理」卡、4 开关/3 数字、状态读取与手动整理按钮', () => {
-  const src = read('client-src/client.ts');
+  const src = readClientSource('client-src/client.ts');
   const start = src.indexOf('function MemoryTab(');
   const end = src.indexOf('function starScoreOf(');
   assert.ok(start > 0 && end > start, '找不到 MemoryTab 边界');

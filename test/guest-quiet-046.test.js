@@ -5,6 +5,7 @@
 // 这里钉住：两栏只改草稿、保留另一栏、点「保存对外静默」一次成对提交两键；
 // 清空 = 成对提交 null 停用；缺一栏 / 起止相同不提交并给提示；失败保留草稿可重试。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -272,7 +273,7 @@ test('046 群聊页：对外静默行接 GuestQuietRow，一次保存同时提�
     roostHost: { decide: { policy: { guestQuietFrom: null, guestQuietTo: null } } },
   }, '清空成对提交 null')
 
-  const src = readSrc('client-src/client.ts')
+  const src = readClientSource('client-src/client.ts')
   const js = readSrc('client/client.js')
   assert.ok(!src.includes("setPolicy('guestQuietFrom'") && !src.includes("setPolicy('guestQuietTo'"),
     '对外静默不得再走单键 setPolicy')

@@ -15,6 +15,7 @@
  *
  * 跑法：node --test test/ext-health-view.test.js（需先 npm run build:ts）
  */
+import { readClientSource } from './client-source.js';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -41,7 +42,7 @@ const readSrc = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 
 /** 去注释（TS 编译器负责：字符串 / 模板 / 正则里的 `//` 不会被误当注释） */
 function codeOf(rel) {
-  return ts.transpileModule(readSrc(rel), {
+  return ts.transpileModule(rel === 'client-src/client.ts' ? readClientSource(rel) : readSrc(rel), {
     compilerOptions: {
       target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ESNext,

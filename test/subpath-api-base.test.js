@@ -12,6 +12,7 @@
  *     （用与 ext-quick-guard 相同的沙箱真跑 PAGE_SHIM）。
  */
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -19,7 +20,7 @@ import ts from 'typescript';
 
 import { PAGE_SHIM } from '../src/ext-page-shim.js';
 
-const CLIENT_TS = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT_TS = readClientSource('client-src/client.ts');
 const CLIENT_JS = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
 
 /* ---------------- A. 前端 API 基址 ---------------- */

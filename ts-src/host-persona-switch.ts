@@ -166,10 +166,14 @@ function hasSessionEntryKey(row: any) {
   return Boolean(row && (row.chatId || row.sessionKey));
 }
 
+function sessionRows(deps: any) {
+  if (typeof deps.sessionEntries === 'function') return deps.sessionEntries() || [];
+  if (typeof deps.sessionBases === 'function') return deps.sessionBases() || [];
+  return [];
+}
+
 function bySenderSessionEntries(deps: any) {
-  const hasRows = typeof deps.sessionEntries === 'function';
-  const rows = hasRows ? (deps.sessionEntries() || []) : (typeof deps.sessionBases === 'function' ? (deps.sessionBases() || []) : []);
-  return rows.map(normalizeSessionEntry).filter(hasSessionEntryKey);
+  return sessionRows(deps).map(normalizeSessionEntry).filter(hasSessionEntryKey);
 }
 
 function entryKindExcluded(entry: any) {
@@ -221,26 +225,38 @@ function registerPendingBySenderChange(deps: any, sid: string, id: any) {
   if (pending.size > 300) pending.delete(pending.keys().next().value);
 }
 
-function bySenderExplicitChange(deps: any, sid: string, input: string, explicit: any, id: any, affected: any[], processed: string[]) {
-  const base = explicit.sessionKey || explicit.chatId;
-  const one = bySenderAffectedOf({ deps, base, explicit, senderId: sid, input, id });
-  if (one) affected.push(one);
-  processed.push(String(explicit.chatId || base || '').trim(), String(explicit.sessionKey || base || '').trim());
+type ChangeBatch = {
+  deps: any;
+  senderId: string;
+  id: any;
+  affected: any[];
+  processed: string[];
+  deferred: number;
+};
+
+function recordChange(batch: ChangeBatch, base: string, keys: any, input: string) {
+  const { deps, senderId, id } = batch;
+  const explicit = input ? keys : null;
+  const item = bySenderAffectedOf({ deps, base, explicit, senderId, input, id });
+  if (item) batch.affected.push(item);
+  batch.processed.push(String(keys.chatId || base || '').trim(), String(keys.sessionKey || base || '').trim());
 }
 
-function bySenderConfirmedChange(deps: any, sid: string, id: any, affected: any[], processed: string[]) {
-  let deferred = 0;
+function resolveSession(deps: any, base: string) {
+  if (typeof deps.resolveKeys === 'function') return deps.resolveKeys(base);
+  return { chatId: base, sessionKey: base };
+}
+
+function processKnownSessions(batch: ChangeBatch) {
+  const { deps, senderId, id } = batch;
   for (const entry of bySenderSessionEntries(deps)) {
     const base = String(entry.sessionKey || entry.chatId || '').trim();
     if (!base) continue;
-    const resolved = typeof deps.resolveKeys === 'function' ? deps.resolveKeys(base) : { chatId: base, sessionKey: base };
-    if (!senderOwnedSessionOf(sid, base, resolved, entry)) { deferred++; continue; }
-    const one = bySenderAffectedOf({ deps, base, explicit: null, senderId: sid, input: '', id });
-    if (one) affected.push(one);
-    processed.push(String(resolved.chatId || base).trim(), String(resolved.sessionKey || base).trim());
+    const keys = resolveSession(deps, base);
+    if (senderOwnedSessionOf(senderId, base, keys, entry)) recordChange(batch, base, keys, '');
+    else batch.deferred++;
   }
-  registerPendingBySenderChange(deps, sid, id);
-  return deferred;
+  registerPendingBySenderChange(deps, senderId, id);
 }
 
 function markBySenderProcessed(deps: any, sid: string, keys: string[]) {
@@ -261,13 +277,11 @@ export function runBySenderPersonaChange(deps: any, senderId: any, chatIdInput: 
   if (!sid) return { changed: 0, affected: [], deferred: 0 };
   const input = String(chatIdInput || '').trim();
   const explicit = input ? deps.resolveKeys(input) : null;
-  const affected: any[] = [];
-  const processed: string[] = [];
-  const deferred = explicit
-    ? (bySenderExplicitChange(deps, sid, input, explicit, id, affected, processed), 0)
-    : bySenderConfirmedChange(deps, sid, id, affected, processed);
-  markBySenderProcessed(deps, sid, processed);
-  return { changed: affected.length, affected, deferred };
+const batch: ChangeBatch = { deps, senderId: sid, id, affected: [], processed: [], deferred: 0 };
+  if (explicit) recordChange(batch, explicit.sessionKey || explicit.chatId, explicit, input);
+  else processKnownSessions(batch);
+  markBySenderProcessed(deps, sid, batch.processed);
+  return { changed: batch.affected.length, affected: batch.affected, deferred: batch.deferred };
 }
 
 function pendingRecordFor(deps: any, sid: string) {
@@ -308,13 +322,18 @@ export function runPendingBySenderPersonaForTurn(deps: any, senderId: any, chatI
   if (!keys) return { changed: false };
   if (rec.done && rec.done.has(keys.doneKey)) return { changed: false, skipped: true };
   pendingDoneAdd(rec, keys.doneKey);
-  const pick = runtimePickOf(deps.keywordPick, keys.cid, keys.sk);
-  const prevId = pendingEffectiveId(rec.prevPersona, sid, keys.cid, keys.sk, pick);
-  const nextId = pendingEffectiveId(deps.cfg?.persona, sid, keys.cid, keys.sk, pick);
+return applyPendingChange(deps, rec, keys, sid);
+}
+
+function applyPendingChange(deps: any, rec: any, keys: any, sid: string) {
+  const { cid, sk } = keys;
+  const pick = runtimePickOf(deps.keywordPick, cid, sk);
+  const prevId = pendingEffectiveId(rec.prevPersona, sid, cid, sk, pick);
+  const nextId = pendingEffectiveId(deps.cfg?.persona, sid, cid, sk, pick);
   if (prevId === nextId) return { changed: false, prevId, nextId };
-  const item = { personaKey: keys.cid, sessionKey: keys.sk, prevId, nextId };
+  const item = { personaKey: cid, sessionKey: sk, prevId, nextId };
   resetBySenderChange(deps, item);
-  setNoteForKeys(deps.keywordNote, [keys.cid, keys.sk], bySenderNoteOf(rec.id));
-  if (typeof deps.remember === 'function') deps.remember(keys.sk, nextId);
+  setNoteForKeys(deps.keywordNote, [cid, sk], bySenderNoteOf(rec.id));
+  if (typeof deps.remember === 'function') deps.remember(sk, nextId);
   return { changed: true, ...item };
 }

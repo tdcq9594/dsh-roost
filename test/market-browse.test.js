@@ -1,6 +1,7 @@
 /**
  * 5.6 扩展市场：搜索 / 分类 / 能力标签 / 安装进度。
  */
+import { readClientSource } from './client-source.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync } from 'node:fs';
@@ -133,7 +134,7 @@ test('接线：quick op 传筛选条件 + 进度轮询，面板四项控件都�
   assert.ok(host.includes('category: String(arg?.category'), 'list 要接分类');
   assert.ok(host.includes('tag: String(arg?.tag'), 'list 要接标签');
 
-  const client = src('client-src/client.ts');
+  const client = readClientSource('client-src/client.ts');
   assert.ok(client.includes("EXT_POST('extensions.market.progress'"), '面板要轮询进度');
   assert.ok(client.includes('搜名字 / id / 描述 / 标签 / 作者'), '要有搜索框');
   assert.ok(client.includes('全部分类'), '要有分类下拉');

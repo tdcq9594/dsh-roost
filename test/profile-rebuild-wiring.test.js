@@ -5,8 +5,10 @@
  * 发 `session/event`（assistant/message + turn/end），不打真模型。
  * dataDir 用 mkdtempSync 临时目录。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -80,7 +82,7 @@ async function boot({
     model: { current: () => ({ provider: 'stub', model: 'stub-model' }) },
     ctx: {
       systemPrompt: { context: noopOff },
-      tools: { schemas: () => ['qq_send', 'chat_look'], restrict: noopOff },
+      ...toolScope(['qq_send', 'chat_look']),
     },
     async followup(payload) {
       modelCalls += 1;
@@ -527,7 +529,7 @@ test('W10 用量：backgroundGenerate 归 source:background（meterKey=consolida
 });
 
 test('W11 客户端：详情档案栏「按记忆重写档案」按钮 + 确认文案 + busy 防重 + 无 quick op', () => {
-  const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const src = readClientSource('client-src/client.ts');
   const js = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   for (const [label, text] of [['client.ts', src], ['client.js', js]]) {
     assert.ok(text.includes('按记忆重写档案'), `${label} 缺按钮文案`);

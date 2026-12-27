@@ -2,6 +2,7 @@
 // 入队失败回退同步、run 闭包行为（巩固/做梦/备份/云推/失败/取消）、文档与版本守护。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -156,11 +157,7 @@ async function boot({
     model: { current: () => ({ provider: 'stub', model: 'stub-model' }) },
     ctx: {
       systemPrompt: { context: noopOff },
-      tools: {
-        schemas: () => ['qq_send', 'chat_look'],
-        register: () => noopOff,
-        restrict: noopOff,
-      },
+      ...toolScope(['qq_send', 'chat_look']),
     },
     cancel() {
       cancelCalls += 1;

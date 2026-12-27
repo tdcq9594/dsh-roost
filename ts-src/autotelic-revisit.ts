@@ -7,11 +7,27 @@ const source = 'autotelic_revisit';
 const HOUR = 3600_000;
 const digest = (...v) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 
-function permitted(plan, cfg, t) {
-  if (plan?.enabled !== true || !Array.isArray(plan.groups) || !cfg.enabled || !cfg.allowAct || !cfg.heartbeatMin) return [];
+function groupId(id) {
+  return typeof id === 'string' && id.trim() && !/^(private|guild):/.test(id);
+}
+
+function permitted(ctx) {
+  const plan = ctx.revisit.settings();
+  if (plan?.enabled !== true || !Array.isArray(plan.groups)) return [];
+  const cfg = ctx.cfg();
+  if (!cfg.enabled || !cfg.allowAct || !cfg.heartbeatMin) return [];
+  const t = ctx.now();
   if (!Number.isSafeInteger(plan.pauseUntil) || plan.pauseUntil < 0 || plan.pauseUntil > t) return [];
   if (!inWindow(new Date(t).getHours(), cfg.awakeFrom, cfg.awakeTo)) return [];
-  return plan.groups.slice(0, 20).filter(id => typeof id === 'string' && id.trim() && !/^(private|guild):/.test(id));
+  return plan.groups.slice(0, 20).filter(groupId);
+}
+
+function seedActive(ctx, seed) {
+  if (!ctx.cfg().seeds.includes(seed) || ctx.state.project?.text !== seed) return false;
+  const { feedback } = ctx;
+  if (feedback?.isSilent?.()) return false;
+  if (!feedback?.weightOf) return true;
+  return feedback.weightOf(seed) > 0 && feedback.weightOf('好奇') > 0;
 }
 
 function readHistory(file) {
@@ -22,10 +38,13 @@ function readHistory(file) {
 
 function withinBudget(rows, cfg, t) {
   const actions = rows.filter(r => r.kind === 'step' || r.kind === 'ticket');
-  if (actions.filter(r => t - r.at < HOUR).length >= cfg.budgetActionsPerHour) return false;
+  const recent = actions.filter(r => t - r.at < HOUR);
+  if (recent.length >= cfg.budgetActionsPerHour) return false;
   const today = localDayOf(t);
-  if (cfg.maxPerDay && actions.filter(r => r.kind === 'step' && localDayOf(r.at) === today).length >= cfg.maxPerDay) return false;
-  return !actions.some(r => r.source === source && t - r.at < cfg.igniteCooldownMinutes * 60_000);
+  const steps = actions.filter(r => r.kind === 'step' && localDayOf(r.at) === today);
+  if (cfg.maxPerDay && steps.length >= cfg.maxPerDay) return false;
+  const cooldown = cfg.igniteCooldownMinutes * 60_000;
+  return !actions.some(r => r.source === source && t - r.at < cooldown);
 }
 
 function safeText(cfg, text, hideText) {
@@ -34,83 +53,128 @@ function safeText(cfg, text, hideText) {
   return !skipped && !check(rules, { title: text, tag: '群回访' }).vetoed;
 }
 
+function humanChat(row, chatId) {
+  if (row?.chatId !== chatId || row.kind !== 'chat') return false;
+  if (!['user', 'member'].includes(row.role)) return false;
+  return row.id && !/^api-/i.test(row.id);
+}
+
+function recentText(row, t, hideText) {
+  if (typeof row.text !== 'string' || !row.text.trim()) return false;
+  const age = t - row.at;
+  return age >= 0 && age <= 7 * 24 * HOUR && !hideText?.(row.text);
+}
+
 /** 仅把同群真人日记转为 216 观察窗，不搬运主人私聊、本地计划、机器人回复或扩展代发。 */
-function candidate(ctx, chatId, seed, t) {
+function observationWindow(ctx, chatId, t) {
   if (!ctx.roomAllowed(chatId)) return null;
   const entries = ctx.revisit.rowsOf(chatId)
-    .filter(r => r?.chatId === chatId && r.kind === 'chat' && ['user', 'member'].includes(r.role)
-      && r.id && !/^api-/i.test(r.id) && typeof r.text === 'string' && r.text.trim()
-      && r.at <= t && t - r.at <= 7 * 24 * HOUR && !ctx.hideText?.(r.text))
+    .filter(r => humanChat(r, chatId) && recentText(r, t, ctx.hideText))
     .map(r => ({ id: r.id, at: r.at, text: r.text.slice(0, 200), source: 'chat', chatId, tag: '好奇' }));
-  const w = ctx.windows(entries)[0];
-  if (!w || t - w.latestAt < ctx.cfg().igniteCooldownMinutes * 60_000 || ctx.waiting(w.signature)) return null;
-  const last = w.rows.slice(-2);
+  const [window] = ctx.windows(entries);
+  if (!window || t - window.latestAt < ctx.cfg().igniteCooldownMinutes * 60_000) return null;
+  if (ctx.waiting(window.signature)) return null;
+  return window;
+}
+
+function candidate(ctx, chatId, seed) {
+  const window = observationWindow(ctx, chatId, ctx.now());
+  if (!window) return null;
+  const last = window.rows.slice(-2);
   if (!last.some(r => r.text.includes(seed))) return null;
   const context = last.map(r => r.text).join('\n');
   if (!safeText(ctx.cfg(), context, ctx.hideText)) return null;
-  return { chatId, context, signature: w.signature, key: digest(chatId, seed) };
+  return { chatId, context, signature: window.signature, key: digest(chatId, seed), seed };
 }
 
-/** 先落 step 预占，再生成。即使进程在发送之后、终态落盘之前退出，也不补发。 */
-export async function tryRevisit(ctx) {
-  const { revisit, cfg, file, now, feedback, state } = ctx;
-  const seed = state.project?.text;
-  if (!revisit || !seed) return null;
-  const groups = () => permitted(revisit.settings(), cfg(), now());
-  const ready = () => cfg().seeds.includes(seed) && state.project?.text === seed && !feedback?.isSilent?.()
-    && (!feedback?.weightOf || (feedback.weightOf(seed) > 0 && feedback.weightOf('好奇') > 0));
-  if (!groups().length || !ready()) return null;
-  const history = readHistory(file);
-  if (!withinBudget(history, cfg(), now())) return null;
-  const seen = new Set(history.filter(r => r.source === source && r.kind === 'step').map(r => r.payload.key));
-  let plan;
-  for (const id of groups()) {
+function selectPlan(ctx, seed) {
+  const groups = permitted(ctx);
+  if (!groups.length || !seedActive(ctx, seed)) return null;
+  const history = readHistory(ctx.file);
+  if (!withinBudget(history, ctx.cfg(), ctx.now())) return null;
+  const claims = history.filter(r => r.source === source && r.kind === 'step');
+  const seen = new Set(claims.map(r => r.payload.key));
+  for (const id of groups) {
     if (seen.has(digest(id, seed))) continue;
-    plan = candidate(ctx, id, seed, now());
-    if (plan) break;
+    const plan = candidate(ctx, id, seed);
+    if (plan) return plan;
   }
-  if (!plan) return null;
+  return null;
+}
 
-  const { key, signature, chatId, context } = plan;
+function currentEvidence(ctx, { seed, chatId, signature }) {
+  if (!seedActive(ctx, seed) || !permitted(ctx).includes(chatId)) return false;
+  if (ctx.quiet() || ctx.state.stuckUntil > ctx.now()) return false;
+  return candidate(ctx, chatId, seed)?.signature === signature;
+}
+
+/** 生成后须能找回自己的预占；复算额度和查重时仅排除该条。 */
+function claimAllowed(ctx, key, claimSeq) {
+  const rows = readHistory(ctx.file);
+  if (claimSeq && !rows.some(r => r.seq === claimSeq && r.payload.key === key)) return false;
+  const others = rows.filter(r => r.seq !== claimSeq);
+  if (!withinBudget(others, ctx.cfg(), ctx.now())) return false;
+  return !others.some(r => r.kind === 'step' && r.payload.key === key);
+}
+
+function reservation(ctx, plan) {
+  const { key, signature } = plan;
   let claimSeq = 0;
-  const allowed = () => {
-    if (!ready() || !groups().includes(chatId) || ctx.quiet() || state.stuckUntil > now()) return false;
-    if (candidate(ctx, chatId, seed, now())?.signature !== signature) return false;
-    const rows = readHistory(file);
-    if (claimSeq && !rows.some(r => r.seq === claimSeq && r.payload.key === key)) return false;
-    const others = rows.filter(r => r.seq !== claimSeq);
-    return withinBudget(others, cfg(), now()) && !others.some(r => r.kind === 'step' && r.payload.key === key);
-  };
-  const claim = () => {
+  const allowed = () => currentEvidence(ctx, plan) && claimAllowed(ctx, key, claimSeq);
+  function claim() {
     if (claimSeq || !allowed()) return false;
-    const r = appendLedger(file, {
-      kind: 'step', at: now(), source, tag: '回访', note: '回访占用一次推进额度',
+    const r = appendLedger(ctx.file, {
+      kind: 'step', at: ctx.now(), source, tag: '回访', note: '回访占用一次推进额度',
       payload: { key, signature, status: 'reserved' },
     });
     claimSeq = r.entry?.seq || 0;
     return r.ok && claimSeq > 0;
-  };
-  let outcome = 'error';
+  }
+  return { allowed, claim, sequence: () => claimSeq };
+}
+
+async function requestRevisit(ctx, plan, lock) {
   try {
-    const r = await revisit.run({
-      source, chatId, context, requestId: key, reason: '回访本群原有话题，询问是否有进展，不猜测结果',
-      allowed, claim, outputAllowed: text => safeText(cfg(), text, ctx.hideText),
+    const { body } = await ctx.revisit.run({
+      source, chatId: plan.chatId, context: plan.context, requestId: plan.key,
+      reason: '回访本群原有话题，询问是否有进展，不猜测结果',
+      allowed: lock.allowed, claim: lock.claim,
+      outputAllowed: text => safeText(ctx.cfg(), text, ctx.hideText),
     });
-    outcome = r.body.state || r.body.error;
-  } catch { /* 不保留异常正文，不重试 */ }
-  const ok = ['sent', 'skipped', 'review', 'dry'].includes(outcome);
-  const verdict = ok ? 'pass' : 'reject';
-  const payload = { key, signature, claimSeq, outcome };
-  const review = appendLedger(file, {
-    kind: claimSeq ? 'review' : 'deny', at: now(), source, tag: '回访', verdict, payload,
-    note: `回访结果 ${outcome}`,
-  });
-  await ctx.noteDecision('review', { source, ...payload, verdict });
+    return body.state || body.error;
+  } catch { return 'error'; } // 不保留异常正文，不重试
+}
+
+function updateState(ctx, failed, outcome) {
+  const { state, now, cfg } = ctx;
   state.lastTickAt = now();
-  if (claimSeq && !ok) {
+  if (failed) {
     state.failures += 1;
     if (state.failures >= cfg().failLimit) state.stuckUntil = now() + cfg().stuckHours * HOUR;
   } else if (outcome === 'sent') state.failures = 0;
   ctx.saveState();
+}
+
+async function recordOutcome(ctx, { key, signature }, claimSeq, outcome) {
+  const ok = ['sent', 'skipped', 'review', 'dry'].includes(outcome);
+  const verdict = ok ? 'pass' : 'reject';
+  const payload = { key, signature, claimSeq, outcome };
+  const review = appendLedger(ctx.file, {
+    kind: claimSeq ? 'review' : 'deny', at: ctx.now(), source, tag: '回访', verdict, payload,
+    note: `回访结果 ${outcome}`,
+  });
+  await ctx.noteDecision('review', { source, ...payload, verdict });
+  updateState(ctx, claimSeq > 0 && !ok, outcome);
   return { ok: ok && review.ok, outcome, recorded: review.ok };
+}
+
+/** 先落 step 预占，再生成。即使进程在发送之后、终态落盘之前退出，也不补发。 */
+export async function tryRevisit(ctx) {
+  const seed = ctx.state.project?.text;
+  if (!ctx.revisit || !seed) return null;
+  const plan = selectPlan(ctx, seed);
+  if (!plan) return null;
+  const lock = reservation(ctx, plan);
+  const outcome = await requestRevisit(ctx, plan, lock);
+  return recordOutcome(ctx, plan, lock.sequence(), outcome);
 }

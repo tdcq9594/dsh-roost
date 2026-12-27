@@ -9,44 +9,51 @@
  * `remaining` 取第一页（配额是机器人级总量，各页一致）。
  */
 export async function fetchOnlineMediaIds(ch: any, { maxPages = 20 }: any = {}) {
-  if (!ch || typeof ch.listImages !== 'function') {
-    return { ok: false, alive: null, remaining: null, pages: 0, message: '当前通道不支持查官方素材池' };
-  }
+  if (typeof ch?.listImages !== 'function') return incomplete(0, '当前通道不支持查官方素材池');
   const alive = new Set<string>();
-  const seenCursors = new Set<string>();
+  const seen = new Set<string>();
   let cursor = '';
   let remaining: number | null = null;
-  let pages = 0;
-  for (;;) {
-    let r: any;
-    try {
-      r = await ch.listImages({ cursor });
-    } catch (e) {
-      return { ok: false, alive: null, remaining: null, pages, message: e?.message ?? String(e) };
+  for (let pages = 0; ; pages++) {
+    const { page, error } = await readImagePage(ch, cursor);
+    if (!page) return incomplete(pages, error);
+    if (pages === 0) remaining = firstPageQuota(page.remaining);
+    collectIds(alive, page.images);
+    cursor = String(page.nextCursor ?? '').trim();
+    if (!cursor) return { ok: true, alive, remaining, pages: pages + 1, message: '' };
+    if (seen.has(cursor) || pages + 1 >= maxPages) {
+      return incomplete(pages + 1, '素材池分页异常（游标重复或页数过多）');
     }
-    if (!r || r.ok === false) {
-      return { ok: false, alive: null, remaining: null, pages, message: r?.message ?? '查不了官方素材池' };
-    }
-    if (pages === 0) {
-      const n = r.remaining;
-      remaining = n != null && Number.isFinite(Number(n)) ? Number(n) : null;
-    }
-    if (Array.isArray(r.images)) {
-      for (const it of r.images) {
-        const id = String(it?.imageId ?? '').trim();
-        if (id) alive.add(id);
-      }
-    }
-    pages += 1;
-    const next = String(r.nextCursor ?? '').trim();
-    if (!next) break;
-    if (seenCursors.has(next) || pages >= maxPages) {
-      return { ok: false, alive: null, remaining: null, pages, message: '素材池分页异常（游标重复或页数过多）' };
-    }
-    seenCursors.add(next);
-    cursor = next;
+    seen.add(cursor);
   }
-  return { ok: true, alive, remaining, pages, message: '' };
+}
+
+function incomplete(pages: number, message: string) {
+  return { ok: false, alive: null, remaining: null, pages, message };
+}
+
+async function readImagePage(ch: any, cursor: string) {
+  try {
+    const page = await ch.listImages({ cursor });
+    if (!page || page.ok === false) return { error: page?.message ?? '查不了官方素材池' };
+    return { page };
+  } catch (e) {
+    return { error: e?.message ?? String(e) };
+  }
+}
+
+function firstPageQuota(raw: unknown) {
+  if (raw == null) return null;
+  const quota = Number(raw);
+  return Number.isFinite(quota) ? quota : null;
+}
+
+function collectIds(alive: Set<string>, images: any) {
+  if (!Array.isArray(images)) return;
+  for (const image of images) {
+    const id = String(image?.imageId ?? '').trim();
+    if (id) alive.add(id);
+  }
 }
 
 /**
@@ -76,35 +83,37 @@ export function reconcileOnlineMedia(galleryApi: any, alive: any, log: any = nul
  *   · 探测失败不写缓存（下次重试），返回 `{ ok:false }` 由调用方走保守策略。
  */
 export function createOnlineMediaProbe({ listImagesOf, ttlMs = 8_000 }: any = {}) {
-  let cache: any = { at: 0, alive: null, inflight: null };
-  const fetchSnapshot = async () => {
-    if (cache.alive && Date.now() - cache.at < ttlMs) {
-      return { ok: true, alive: cache.alive, cached: true };
+  let snapshot: { at: number; alive: Set<string> } | undefined;
+  let inflight: Promise<any> | undefined;
+
+  async function refresh() {
+    const result = await probeChannel(listImagesOf);
+    if (!result.ok) return { ok: false, alive: null, message: result.message };
+    snapshot = { at: Date.now(), alive: result.alive };
+    return { ok: true, alive: result.alive, remaining: result.remaining, cached: false };
+  }
+
+  async function fetchSnapshot() {
+    if (snapshot && Date.now() - snapshot.at < ttlMs) {
+      return { ok: true, alive: snapshot.alive, cached: true };
     }
-    if (cache.inflight) return await cache.inflight;
-    const p = (async () => {
-      let r: any;
-      try {
-        const ch = typeof listImagesOf === 'function' ? listImagesOf() : null;
-        r = await fetchOnlineMediaIds(ch);
-      } catch (e) {
-        r = { ok: false, alive: null, message: e?.message ?? String(e) };
-      }
-      if (r.ok) {
-        cache = { at: Date.now(), alive: r.alive, inflight: null };
-        return { ok: true, alive: r.alive, remaining: r.remaining, cached: false };
-      }
-      cache = { ...cache, inflight: null };
-      return { ok: false, alive: null, message: r.message };
-    })();
-    cache.inflight = p;
-    try {
-      return await p;
-    } finally {
-      if (cache.inflight === p) cache.inflight = null;
-    }
-  };
-  return { fetchSnapshot, reset: () => { cache = { at: 0, alive: null, inflight: null }; } };
+    if (inflight) return inflight;
+    const pending = refresh();
+    inflight = pending;
+    try { return await pending; }
+    finally { if (inflight === pending) inflight = undefined; }
+  }
+
+  return { fetchSnapshot, reset() { snapshot = undefined; inflight = undefined; } };
+}
+
+async function probeChannel(listImagesOf: any) {
+  try {
+    const ch = typeof listImagesOf === 'function' ? listImagesOf() : null;
+    return await fetchOnlineMediaIds(ch);
+  } catch (e) {
+    return incomplete(0, e?.message ?? String(e));
+  }
 }
 
 /**

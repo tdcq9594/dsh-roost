@@ -1,5 +1,6 @@
 // F2 B3b（206）· DSH jobs 桥接：映射/幂等/会话过滤/镜像/裁剪/恢复/通知状态机/脱敏、
 // preset 配置源码断言、host 订阅与 `/background/tasks` additive `dshJobs`、面板只读区。
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -705,7 +706,7 @@ test('T11 config：background.dshJobs 默认 false、字符串/非法归一、sa
  * T12 面板源码/产物
  * ------------------------------------------------------------------ */
 test('T12 面板后台任务卡新增 DSH 只读区、无取消按钮；产物与清单同步', () => {
-  const clientSrc = readRepo('client-src/client.ts');
+  const clientSrc = readClientSource('client-src/client.ts');
   const clientOut = readRepo('client/client.js');
   for (const src of [clientSrc, clientOut]) {
     for (const must of ['DSH 后台作业镜像', 'bgTasks?.dshJobs', '来源 DSH', 'dshJobs.enabled', '不可在此取消']) {

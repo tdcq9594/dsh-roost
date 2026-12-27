@@ -10,6 +10,7 @@
  *   · 按 day + chatId 缓存；save(manual/auto)/clear 当场失效；unlock 不作废；
  *   · 配置归一化与客户端文案（D5：不加控件）。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
@@ -509,7 +510,7 @@ test('B14：host 静态契约：默认关不调 injectText；两处 sections 均
 });
 
 test('B15：客户端群印象卡补注入说明（D5 不加控件）', () => {
-  const src = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const src = readClientSource('client-src/client.ts');
   assert.match(src, /注入默认关闭；开启后每轮会多带一小段群印象，在配置 memory\.chatImpressionInject 打开/, '文案要写清默认关与开启方式');
   const built = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
   assert.match(built, /注入默认关闭；开启后每轮会多带一小段群印象，在配置 memory\.chatImpressionInject 打开/, '产物要同步');

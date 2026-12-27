@@ -54,16 +54,46 @@ test('无冲突和旧版回执兼容，非清单脚本仍走原有分发', () =>
   assert.equal(active.resolve('ext:script', 'refreshNow', ''), undefined);
 });
 
-test('只隔离第 61 条命令，清单动作不丢失，长名称改名不截断码点', () => {
-  const extensions = Array.from({ length: 60 }, (_, i) => ext('abcdefghij' + i, command('abcdefghijklmnop')));
+const many = Array.from({ length: 60 }, (_, i) => ext('abcdefghij' + i, command('abcdefghijklmnop')));
+
+test('恰好 60 条均可分配，别名不计入上限，长名称改名不截断码点', () => {
+  const extensions = many.slice(0, 59);
   const plan = planCommandCatalog(extensions, host);
   assert.equal(plan.bindings.length, 60);
-  assert.equal(plan.rejected.length, 1);
-  assert.deepEqual(plan.extensions.find(e => !e.commands.length).actions, [{ id: 'ping' }]);
+  assert.deepEqual(plan.rejected, []);
+  assert.deepEqual(plan.host, host);
+  assert.ok(plan.extensions.every(e => e.commands.length === 1));
   const all = plan.bindings.map(b => b.wire);
   assert.equal(new Set(all).size, 60);
   assert.ok(all.every(n => [...n].length <= 16));
   const cp = '𠮷'.repeat(8);
   const emoji = planCommandCatalog([ext('abcdefgh', command('abc', cp)), ext('xyz', command('xyz', cp))], null);
   assert.ok(emoji.extensions[1].commands[0].aliases[0].isWellFormed());
+});
+
+test('第 61 条触发旧协议整批拒绝：完整上报，宿主和全部扩展命令均失效，动作仍可用', () => {
+  const plan = planCommandCatalog(many, host);
+  assert.deepEqual(plan.host, host);
+  assert.deepEqual(plan.extensions, many);
+  assert.deepEqual(plan.bindings, []);
+  const rejected = [{ name: '*', reason: '命令总数 61 超过上限 60' }];
+  const active = acceptCommandCatalog(plan, { commands: 0, rejected });
+  assert.deepEqual(active.rejected, rejected);
+  assert.deepEqual(active.renamed, []);
+  assert.equal(active.resolve('host', 'reset', '重开'), null);
+  for (const item of plan.extensions) {
+    assert.deepEqual(item.actions, [{ id: 'ping' }]);
+    assert.equal(active.resolve('ext:' + item.id, 'abcdefghijklmnop', ''), null);
+  }
+  assert.equal(active.resolve('ext:script', 'refreshNow', ''), undefined);
+});
+
+test('无宿主时仍向框架完整提交 61 条，减至 60 条后重新注册可用', () => {
+  const commands = Array.from({ length: 61 }, (_, i) => command('c' + i));
+  const overflow = planCommandCatalog([ext('a', ...commands)], null);
+  assert.deepEqual(overflow.extensions[0].commands, commands);
+  const restored = planCommandCatalog([ext('a', ...commands.slice(0, 60))], null);
+  assert.equal(restored.bindings.length, 60);
+  const active = acceptCommandCatalog(restored, { commands: 60, rejected: [] });
+  assert.deepEqual(active.resolve('ext:a', 'c59', ''), { name: 'c59', trigger: 'c59' });
 });

@@ -776,7 +776,10 @@ test('TA-31 真实 git 删除、间接导入和失效清单：不漏转导出，
     const put = (name, code) => fs.writeFileSync(path.join(dir, name), code);
     put('src/removed.js', 'export const name = 1;');
     put('src/consumer.js', "export * from './removed.js';");
+    put('src/cycle.js', "export * from './consumer.js';");
+    fs.appendFileSync(path.join(dir, 'src/consumer.js'), "export * from './cycle.js';");
     put('test/consumer.test.js', "import '../src/consumer.js'");
+    put('test/cycle.test.js', "import '../src/cycle.js'");
     put('test/unrelated.test.js', "import 'node:test'");
     gitIn(dir, ['add', '.']);
     gitIn(dir, ['commit', '-qm', 'base']);
@@ -785,11 +788,22 @@ test('TA-31 真实 git 删除、间接导入和失效清单：不漏转导出，
     assert.equal(cli.status, 0, cli.stderr);
     assert.match(cli.stdout, /mode=affected/);
     assert.match(cli.stdout, /test\/consumer\.test\.js/);
+    assert.match(cli.stdout, /test\/cycle\.test\.js/);
     assert.doesNotMatch(cli.stdout, /test\/unrelated\.test\.js/);
     fs.unlinkSync(path.join(dir, 'test/consumer.test.js'));
+    fs.unlinkSync(path.join(dir, 'test/cycle.test.js'));
     fs.unlinkSync(path.join(dir, 'test/unrelated.test.js'));
     assert.equal(runScriptCli(dir, ['--full']).status, 2);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+test('TA-32 读盘参数里嵌套的动态导入仍会触发全量回退', () => {
+  const tests = ['test/read.test.js', 'test/other.test.js'];
+  const code = 'fs.readFile((await import /* nested */ (unknown)).path)';
+  const r = selectTests({ tests, changedFiles: ['src/x.js'], readText: file => file === tests[0] ? code : '' });
+  assert.equal(r.mode, 'full');
+  assert.match(r.reason, /unresolvable dynamic path ref in test\/read/);
+  assert.deepEqual(r.selected, [...tests].sort());
 });

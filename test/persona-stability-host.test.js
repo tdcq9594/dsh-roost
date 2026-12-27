@@ -5,6 +5,7 @@
  * T14 客户端源码/产物/路由配对、T16 备份包含、T17 读报告不改写旧文件、
  * 事件挂钩（panel / manual / teach / ext 回调）与失败吞错。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -299,7 +300,7 @@ test('T12 POST /persona/stability/anchor：confirm 校验/未知人格/成功审
 
 test('T14 客户端：HerTab 只读稳定度小节文案与调用、产物同步、路由单引号配对', () => {
   const host = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
-  const clientSrc = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const clientSrc = readClientSource('client-src/client.ts');
   const clientOut = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
 
   assert.ok(host.includes("route('/persona/stability'"), '后端 GET 路由必须用单引号注册');

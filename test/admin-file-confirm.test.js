@@ -10,6 +10,7 @@
  *     指纹不符 / 过期 / E_* 失败 / 不可问会话的拒绝与审计；
  *   · host 接线位置（危险命令分支之后、quota 早退之前）与默认关不改旧行为。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
@@ -400,7 +401,7 @@ test('接线：host guard 在危险命令分支之后、quota 早退之前调用
   assert.equal(readFileSync(new URL('../src/safety.js', import.meta.url), 'utf8').includes('function decideAdminFileWrite'), true);
 
   /** 面板安全页有对应开关（默认关，可点） */
-  const clientSrc = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const clientSrc = readClientSource('client-src/client.ts');
   assert.ok(clientSrc.includes('管理员请求修改文件时也逐次确认'));
   assert.ok(clientSrc.includes('adminFileConfirm?.enabled === true'));
   const clientBuilt = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');

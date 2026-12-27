@@ -3,6 +3,7 @@
  *
  * 路由用真 host（temp dataDir，不写真实 personas/）；client 用源码/产物切片。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
@@ -414,7 +415,7 @@ test('鉴权：既有 route() 栅栏拦非 owner——旧宿主跨站/非回环 
 /* ---------------- 客户端 / 产物切片 ---------------- */
 
 test('客户端切片：编辑弹窗有只读小节「已教规则（补全）」、三条路由调用，且无自由编辑输入框', () => {
-  const client = src('client-src/client.ts');
+  const client = readClientSource('client-src/client.ts');
   assert.ok(client.includes('已教规则（补全）'), '缺只读小节标题');
   assert.ok(client.includes("get('/personas/supplement?id='"), '进入编辑要拉补全');
   assert.ok(client.includes("post('/personas/supplement/remove'"), '缺删掉按钮调用');

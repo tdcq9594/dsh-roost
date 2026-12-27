@@ -100,6 +100,24 @@ test('group_settings：同值幂等、跨轮冷却、试运行和读写失败均
   assert.doesNotMatch(JSON.stringify(f.events), /sensitive|确认群设置/);
 });
 
+test('group_settings：同群重挂后写冷却仍为 60 秒，其他群独立计时', async () => {
+  const f = fixture();
+  let now = 0;
+  const mount = f.create({ now: () => now });
+  const tool = id => mount(id, () => ({ ...f.speaker, chatId: id }));
+  assert.equal((await tool('room').execute({ interjectChance: 0 })).code, 'updated');
+  assert.equal((await tool('other').execute({ interjectChance: 0 })).code, 'updated');
+  f.speaker.turnMessages[0].text = '确认群设置 interjectChance=1';
+  const reset = () => tool('room').execute({ interjectChance: 1 });
+  now = 59_999;
+  assert.equal((await reset()).code, 'cooldown');
+  assert.equal(f.saves(), 2);
+  now = 60_000;
+  assert.deepEqual(await reset(), { ok: true, code: 'updated', interjectChance: 1 });
+  assert.equal(f.saves(), 3);
+  assert.equal(resolvePolicy(f.cfg(), 'other').interjectChance, 0);
+});
+
 test('group_settings：内层限制恢复后，旧引用仍服从本轮准入，换轮须重新授权', async () => {
   const { readFileSync } = await import('node:fs');
   const { createQqToolState } = await import('../src/qq-tool-state.js');
@@ -129,10 +147,14 @@ test('group_settings：内层限制恢复后，旧引用仍服从本轮准入，
   restore();
   speaker.set(sid, { ...f.speaker, groupSettingsAllowed: undefined });
   assert.equal((await cached.execute({})).code, 'forbidden');
+  await begin({ ...env, payload: { ...env.payload } });
+  assert.equal((await cached.execute({ interjectChance: 0 })).code, 'forbidden', '另一条入站不能为当前发言授权');
   await begin(env);
   assert.equal((await cached.execute({})).code, 'read');
   state.setDenied(agent, ['group_settings']);
   assert.equal((await cached.execute({})).code, 'forbidden');
+  assert.equal((await cached.execute({ interjectChance: 0 })).code, 'forbidden', '初始允许也须执行时复核');
+  assert.equal(f.saves(), 0);
   state.wrapRestore(agent, () => {})();
   assert.equal((await cached.execute({ interjectChance: 0 })).code, 'updated');
   assert.equal(f.saves(), 1);

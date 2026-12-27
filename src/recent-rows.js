@@ -44,6 +44,29 @@ export function inBody(text, bodyNorm) {
         return false;
     return bodyNorm.includes(t);
 }
+function rowTime(row) {
+    return Number(row.at) || 0;
+}
+function rowList(rows) {
+    return Array.isArray(rows) ? rows : [];
+}
+/**
+ * 日记和账本没有共同的 eventId，按时间和原文匹配。
+ * 同一次合并共用 seen，先取的缺口行优先于日记行。
+ */
+function recentRowFilter(bodyText) {
+    const bodyNorm = normText(bodyText);
+    const seen = new Set();
+    return (row) => {
+        if (!row || inBody(row.text, bodyNorm))
+            return false;
+        const key = `${rowTime(row)}|${normText(row.text)}`;
+        if (seen.has(key))
+            return false;
+        seen.add(key);
+        return true;
+    };
+}
 /**
  * 合并缺口与日记，凑到 `limit` 条。
  *
@@ -57,32 +80,12 @@ export function mergeRecentRows({ gap = [], journalRows = [], limit = 8, bodyTex
     const max = Math.max(0, Math.trunc(Number(limit) || 0));
     if (!max)
         return [];
-    const bodyNorm = normText(bodyText);
-    /**
-     * 去重键用「时间 + 原文」而不是 eventId：日记行没有 eventId（只有
-     * `eventIds` 数组，且合并批那条本来就不全），账本行有；两边凑不出一个
-     * 共同键。时间和原文同时相同，才是同一条。
-     */
-    const seen = new Set();
-    const take = (r) => {
-        if (!r)
-            return false;
-        if (inBody(r.text, bodyNorm))
-            return false;
-        const key = `${Number(r.at) || 0}|${normText(r.text)}`;
-        if (seen.has(key))
-            return false;
-        seen.add(key);
-        return true;
-    };
+    const take = recentRowFilter(bodyText);
     /**
      * 缺口先全过一遍再截断：`gap` 是正序，缺口比 `limit` 多时该丢的是**最老**
      * 那几条（模型对「刚才」最敏感），所以不能在攒够 `limit` 条时就提前返回。
      */
-    const picked = [];
-    for (const r of Array.isArray(gap) ? gap : [])
-        if (take(r))
-            picked.push(r);
+    const picked = rowList(gap).filter(take);
     /** 缺口自己就够数：日记不用再查（调用方据 `gap.length >= limit` 省一次查询） */
     if (picked.length >= max)
         return picked.slice(-max);
@@ -90,28 +93,70 @@ export function mergeRecentRows({ gap = [], journalRows = [], limit = 8, bodyTex
      * 补足：日记是**倒序**（新→旧），从最近的往回拿；已经被缺口拿走的同一条
      * 会被 `take` 的 seen 挡掉。
      */
-    for (const r of Array.isArray(journalRows) ? journalRows : []) {
+    for (const r of rowList(journalRows)) {
         if (picked.length >= max)
             break;
         if (take(r))
             picked.push(r);
     }
-    return picked.sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
+    return picked.sort((a, b) => rowTime(a) - rowTime(b));
 }
-/**
- * 仅合并日记中同一条已完整呈现的原文。缺口行可能来自账本，不能只按正文、
- * 时间或消息编号猜测重复。带摘要的命中仍留给 memoryLine 渲染。
- */
+/** 缺口行可能来自账本，两端都要确认是本会话中有编号和时间的聊天记录。 */
+function isJournalChat(row, chatId) {
+    if (row?.kind !== 'chat' || row.chatId !== chatId)
+        return false;
+    return Boolean(row.id && row.at);
+}
+const ENTRY_FIELDS = ['id', 'at', 'role', 'sender', 'text'];
+function sameEntry(row, hit) {
+    return ENTRY_FIELDS.every(field => row[field] === hit[field]);
+}
+/** shown 只含已完整展示的行。带摘要的命中仍留给 memoryLine 渲染。 */
 export function excludeShownHits(hits, shown, chatId) {
     if (!chatId || !shown.length || !Array.isArray(hits))
         return hits;
-    const sameEntry = (row, hit) => row.kind === 'chat' && row.chatId === chatId && row.id === hit.id
-        && row.at === hit.at && row.role === hit.role && row.sender === hit.sender && row.text === hit.text;
+    const entries = shown.filter(row => isJournalChat(row, chatId));
     return hits.filter(hit => {
-        if (!hit?.id || !hit.at || hit.kind !== 'chat' || hit.chatId !== chatId || hit.digest)
+        if (!isJournalChat(hit, chatId) || hit.digest)
             return true;
-        return !shown.some(row => sameEntry(row, hit));
+        return !entries.some(row => sameEntry(row, hit));
     });
+}
+function eventId(value) {
+    try {
+        return String(value ?? '').trim();
+    }
+    catch {
+        return ''; // 畸形对象（如 toString 非函数）不参与匹配
+    }
+}
+function eventIdSet(values) {
+    const ids = new Set();
+    if (!Array.isArray(values) && !(values instanceof Set))
+        return ids;
+    for (const value of values) {
+        const id = eventId(value);
+        if (id)
+            ids.add(id);
+    }
+    return ids;
+}
+function matchesCurrentEvent(hit, ids) {
+    if (!ids.size || !Array.isArray(hit.eventIds))
+        return false;
+    for (const id of hit.eventIds) {
+        if (ids.has(eventId(id)))
+            return true;
+    }
+    return false;
+}
+function matchesCurrentBody(hit, bodyNorm) {
+    try {
+        return !!bodyNorm && inBody(hit.text, bodyNorm);
+    }
+    catch {
+        return false; // 无法读取或转换原文时保留历史行
+    }
 }
 /**
  * 从「可能有关的旧事」召回命中里剔除本轮消息自身（消除自我回声）。
@@ -132,50 +177,19 @@ export function excludeShownHits(hits, shown, chatId) {
  * @returns {object[]} 过滤后的命中行（保持原顺序）
  */
 export function filterCurrentHits(hits, { currentEventIds = [], bodyText = '' } = {}) {
-    const list = Array.isArray(hits) ? hits : [];
-    const toId = (v) => {
-        if (v === null || v === undefined)
-            return '';
-        try {
-            return String(v).trim();
-        }
-        catch {
-            return ''; // 畸形对象（如 toString 非函数）不抛错、也不参与匹配
-        }
-    };
-    const rawIds = Array.isArray(currentEventIds)
-        ? currentEventIds
-        : (currentEventIds instanceof Set ? [...currentEventIds] : []);
-    const ids = new Set();
-    for (const v of rawIds) {
-        const s = toId(v);
-        if (s)
-            ids.add(s);
-    }
+    if (!Array.isArray(hits))
+        return [];
+    const ids = eventIdSet(currentEventIds);
     let bodyNorm = '';
     try {
         bodyNorm = normText(bodyText);
     }
     catch { }
-    return list.filter((h) => {
+    return hits.filter((h) => {
         try {
             if (!h || typeof h !== 'object')
                 return false;
-            if (ids.size && Array.isArray(h.eventIds)) {
-                for (const id of h.eventIds) {
-                    const s = toId(id);
-                    if (s && ids.has(s))
-                        return false;
-                }
-            }
-            if (bodyNorm) {
-                try {
-                    if (inBody(h.text, bodyNorm))
-                        return false;
-                }
-                catch { }
-            }
-            return true;
+            return !matchesCurrentEvent(h, ids) && !matchesCurrentBody(h, bodyNorm);
         }
         catch {
             return false; // 单行极端脏数据不拖垮整轮过滤

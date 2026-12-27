@@ -4,22 +4,11 @@
 //       开启端到端：可见数 48→9、memory_review 延迟加载、roost_task 常驻、加载/调用/权限复核/3 轮·5 分钟·3 组/dispose。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { actualHostDefs } from './d2-host-definitions.js';
 
 import * as TL from '../src/tool-loader.js';
 import { DEFAULTS } from '../src/config.js';
-import { buildToolDefs } from '../src/tools.js';
-import { buildQqToolDefs } from '../src/qq-tools.js';
-import { buildStickerToolDefs } from '../src/sticker-tools.js';
-import { buildGalleryToolDefs } from '../src/gallery-tools.js';
-import { buildSubscriptionToolDefs } from '../src/subscription-tools.js';
-import { buildMenuTool } from '../src/menu-tool.js';
-import { buildProfileTools } from '../src/profile-tool.js';
-import { createTaskTool } from '../src/delegation-tool.js';
-import { createExtMemoryStore } from '../src/ext-memory-store.js';
-import { createExtMemory } from '../src/ext-memory.js';
 import { createToolDebug, READONLY_RUN_WHITELIST } from '../src/ext-tooldebug.js';
 import { shapeTool, setToolRecorder } from '../src/tools.js';
 import { buildOutputPrompt } from '../src/qq-tool-state.js';
@@ -27,55 +16,6 @@ import { withExtraPool } from '../src/capabilities.js';
 
 const TS_DIR = new URL('../ts-src/', import.meta.url);
 const readTs = (name) => readFileSync(new URL(name, TS_DIR), 'utf8');
-
-function actualHostDefs() {
-  const dir = mkdtempSync(join(tmpdir(), 'roost-171-defs-'));
-  const noop = () => ({ ok: true });
-  const caller = () => ({ bucket: 'owner', chatId: 'c1', kind: 'group', senderId: 'u1' });
-  const cfg = () => ({
-    chat: { tools: true }, memory: { tools: true },
-    persona: { teach: { enabled: true } }, background: { enabled: true },
-  });
-  try {
-    const store = createExtMemoryStore({ dir, log: noop });
-    const extMemory = createExtMemory({ store, log: noop });
-    const memory = buildToolDefs({
-      journal: { add: () => ({ added: true }), list: () => [] },
-      graphOf: () => ({ nodes: [] }), callerOf: caller, cfgOf: cfg,
-      allowMemory: true, extMemory, personaSupplement: noop,
-      personaRefs: {
-        readRefs: () => [], personaIdOf: () => 'p', modelSeesImage: () => false,
-        shrinkImage: async () => null, admitPromptContent: async () => [],
-        turnKeyOf: () => '', log: noop,
-      },
-      memeLookup: () => ({ hits: [] }), bgList: noop, bgCancel: noop,
-      memoryReview: async () => ({ ok: true }),
-    });
-    const qq = buildQqToolDefs({
-      callerOf: () => ({ bucket: 'owner', chatId: 'c1', kind: 'group', said: '', hasPayload: true, senderId: 'u1' }),
-      sendOf: noop, closeOf: noop, fileOf: noop, cfgOf: cfg,
-      stateOf: () => ({ parts: 0 }), groupOf: () => null,
-      infoOf: noop, searchOf: noop, postThreadOf: noop, reminderOf: noop,
-      proposeOf: noop, sayOf: noop, noteOf: noop, modulesOf: noop,
-      handOf: noop, retractOf: noop,
-    });
-    const sticker = buildStickerToolDefs({ pickOf: () => ({ ok: true }) });
-    const gallery = buildGalleryToolDefs({
-      listOf: () => ({}), saveOf: noop, editOf: noop, removeOf: noop, showOf: noop,
-    });
-    const sub = buildSubscriptionToolDefs({
-      hub: {}, currentRoom: () => 'r', currentText: () => '', permission: () => ({ ok: true }),
-    });
-    const menu = [buildMenuTool({ rpc: noop, cfgOf: cfg, slots: {}, history: [] })];
-    const prof = buildProfileTools({ rpc: noop, cfgOf: cfg, history: [] }).tools;
-    const task = [createTaskTool({ runtime: {}, runtimeOf: () => null, cfgOf: () => ({}), actorOf: () => null })];
-    const all = [...memory, ...qq, ...sticker, ...gallery, ...sub, ...menu, ...prof, ...task];
-    const byName = Object.fromEntries(all.map((d) => [d.name, d]));
-    return { all, byName };
-  } finally {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
-}
 
 function fakeRegistry(initial = []) {
   const tools = new Map(initial.map((t) => [t.name, t]));

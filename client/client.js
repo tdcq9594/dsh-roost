@@ -26,8 +26,6 @@ window.__ModuleLoader__.load({
     factory: (require) => {
         var module = { exports: {} };
         var exports = module.exports;
-        // 下方为生成区。改 modules/*.mts 后运行 node client-src/assemble.mts 和 npm run build:ts。
-        // <roost-modules>
         const React = require('react');
         const { useState, useEffect, useCallback, useRef } = React;
         const h = React.createElement;
@@ -33070,7 +33068,6 @@ window.__ModuleLoader__.load({
                 }, toastMsg)
                 : null);
         }
-        // </roost-modules>
         /* ---------------- 侧栏图标 ---------------- */
         const RoostIcon = () => h('svg', {
             width: 16, height: 16, viewBox: '0 0 512 512',

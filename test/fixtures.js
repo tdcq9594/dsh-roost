@@ -3,29 +3,27 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
-// Deadline stays referenced even if the service under test uses unref() timers (Node 22).
-// Check for a state change, never rerun the action under test.
+async function poll(check, interval, signal) {
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    await delay(interval, undefined, { signal });
+  }
+}
+
+// Keep a referenced deadline even when check() hangs or only unref'd handles remain.
 export async function waitFor(check, timeoutMs = 3000, label = '条件', interval = 10) {
-  let poll;
-  let deadline;
-  let stopped = false;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const deadline = delay(timeoutMs, undefined, { signal }).then(() => {
+    throw new Error(`等待超时：${label} (${timeoutMs}ms)`);
+  });
   try {
-    return await new Promise((resolve, reject) => {
-      deadline = setTimeout(() => reject(new Error(`等待超时：${label} (${timeoutMs}ms)`)), timeoutMs);
-      async function inspect() {
-        try {
-          const value = await check();
-          if (value) resolve(value);
-          else if (!stopped) poll = setTimeout(inspect, interval);
-        } catch (error) { reject(error); }
-      }
-      void inspect();
-    });
+    return await Promise.race([poll(check, interval, signal), deadline]);
   } finally {
-    stopped = true;
-    clearTimeout(poll);
-    clearTimeout(deadline);
+    controller.abort();
   }
 }
 
@@ -35,15 +33,19 @@ export function tempDir(t, prefix = 'roost-') {
   return dir;
 }
 
+function closeServer(server) {
+  const closed = once(server, 'close');
+  server.close();
+  server.closeAllConnections();
+  return closed;
+}
+
 // Keep the allocated socket bound. SSE responses may outlive the client under test.
 export async function listenLoopback(t, handler) {
   const server = createServer(handler);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise((resolve, reject) => {
-    server.close((err) => err ? reject(err) : resolve());
-    server.closeAllConnections();
-  }));
+  t.after(() => closeServer(server));
   return `http://127.0.0.1:${server.address().port}`;
 }
 

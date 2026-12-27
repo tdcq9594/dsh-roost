@@ -13,6 +13,7 @@
  *   H4 模型不能收图 → 拒且不带 blocks；能收图 → 经 admitPromptContent 注入附件块；
  *      有图才注入静态短提示（≤120 字，含工具名与禁普通聊天），无图不注入
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -380,7 +381,7 @@ test('H4b 有图才注入静态短提示（≤120 字，含工具名与禁普通
   assert.match(slice, /return ''/);
   assert.match(slice, /\? PERSONA_REFS_HINT : ''/);
 
-  const client = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+  const client = readClientSource('client-src/client.ts');
   assert.match(client, /persona_view_reference_images/);
   assert.match(client, /tools: null/);
 });

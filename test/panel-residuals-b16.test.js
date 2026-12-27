@@ -7,6 +7,7 @@
  *
  * 跑法：node --test test/panel-residuals-b16.test.js（需先 npm run build:ts）
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
@@ -286,7 +287,7 @@ function sliceClientFn(source, name) {
 }
 
 function loadServiceBadgeOf() {
-  const fnSrc = sliceClientFn(src('client-src/client.ts'), 'serviceBadgeOf');
+  const fnSrc = sliceClientFn(readClientSource('client-src/client.ts'), 'serviceBadgeOf');
   const js = ts.transpileModule(fnSrc, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
   }).outputText;
@@ -337,7 +338,7 @@ test('A1 serviceBadgeOf：hint 拼入 title（reason · hint / 仅 hint）、≤
 });
 
 test('A2 broken 行显示「重试」并触发当前页刷新，非 broken 无按钮；失败有 toast；零新路由', async () => {
-  const clientSrc = src('client-src/client.ts');
+  const clientSrc = readClientSource('client-src/client.ts');
   const block = sliceClientFn(clientSrc, 'ExtSettingsBlock');
   assert.ok(block.includes('svc.state === \'broken\''), '按 broken 判定渲染重试');
   assert.ok(block.includes('retryService(`ext:${x.id}`)'), '已装行重试复用 retryService');
@@ -514,7 +515,7 @@ test('B1 补全视角纯函数：无 chatId 不显示「本群」、私聊/不�
     'group 清空只带 group scope + chatId，不带 content',
   );
 
-  const clientSrc = src('client-src/client.ts');
+  const clientSrc = readClientSource('client-src/client.ts');
   const her = sliceClientFn(clientSrc, 'HerTab');
   assert.ok(her.includes("'/personas/supplement?id=' + encodeURIComponent(id) + '&chatId=' + encodeURIComponent(cid)"),
     '本群视角 GET 带 chatId');
@@ -848,7 +849,7 @@ test('C1 POST /memes/lookup：正常命中/拼音/limit 默认与上限/非法 4
 });
 
 test('C2 MemesTab 只读试查区：输入框/按钮/结果区；空输入不发请求；不调写接口；源码无新增模型工具', async () => {
-  const clientSrc = src('client-src/client.ts');
+  const clientSrc = readClientSource('client-src/client.ts');
   const memesTab = sliceClientFn(clientSrc, 'MemesTab');
   assert.ok(memesTab.includes("post('/memes/lookup'"), '试查调用只读路由');
   assert.ok(memesTab.includes('试查（只读）'), '有试查区');

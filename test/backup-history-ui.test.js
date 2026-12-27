@@ -2,11 +2,12 @@
 //
 // 只做源码切片与离线渲染（不起真服务、不写真实 dataDir）；后端路由由 116/119 的测试覆盖。
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const CLIENT_TS = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT_TS = readClientSource('client-src/client.ts');
 const CLIENT_JS = readFileSync(new URL('../client/client.js', import.meta.url), 'utf8');
 const HOST_TS = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
 const MANUAL = readFileSync(new URL('../docs/USER-MANUAL.md', import.meta.url), 'utf8');

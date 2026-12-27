@@ -181,30 +181,44 @@ export function mountInstructionFilter(agentCtx, { prefix = 'mcp:', log = () => 
 /** QQ 会话只在组装完成后限制运行时说明，不修改握手、工具注册或独立 Agent 的全过滤。 */
 const INSTRUCTION_BYTES = 4096;
 const TOTAL_INSTRUCTION_BYTES = 8192;
+function appendInstruction(section, budget, limited) {
+    // waterfall 已经渲染完毕。不能执行外部提供的延迟函数。
+    const text = section.text;
+    if (typeof text !== 'string') {
+        budget.dropped++;
+        return;
+    }
+    const size = bytesOf(text);
+    budget.original += size;
+    const room = Math.min(INSTRUCTION_BYTES, budget.remaining);
+    if (!room) {
+        budget.dropped++;
+        return;
+    }
+    if (size <= room) {
+        budget.remaining -= size;
+        limited.push(section);
+        return;
+    }
+    const clipped = takeBytes(text, room);
+    budget.remaining -= bytesOf(clipped);
+    limited.push({ ...section, text: clipped });
+}
 function limitInstructions(sections, enabled) {
-    let original = 0;
-    let kept = 0;
-    let dropped = 0;
+    const total = enabled ? TOTAL_INSTRUCTION_BYTES : 0;
+    const budget = { original: 0, remaining: total, dropped: 0 };
     const limited = [];
     for (const section of sections) {
-        if (typeof section?.name !== 'string' || !section.name.startsWith('mcp:')) {
+        const name = section?.name;
+        if (typeof name === 'string' && name.startsWith('mcp:'))
+            appendInstruction(section, budget, limited);
+        else
             limited.push(section);
-            continue;
-        }
-        // waterfall 拿到的应为渲染后的文本，不调用不明来源的函数。
-        const text = section.text;
-        const bytes = typeof text === 'string' ? bytesOf(text) : 0;
-        original += bytes;
-        const room = Math.min(INSTRUCTION_BYTES, TOTAL_INSTRUCTION_BYTES - kept);
-        if (!enabled || typeof text !== 'string' || room <= 0) {
-            dropped++;
-            continue;
-        }
-        const value = bytes > room ? takeBytes(text, room) : text;
-        kept += bytesOf(value);
-        limited.push(value === text ? section : { ...section, text: value });
     }
-    return { limited, original, kept, dropped };
+    const kept = total - budget.remaining;
+    const { original, dropped } = budget;
+    const summary = original === kept && !dropped ? '' : `MCP instructions：${original} → ${kept} 字节，移除 ${dropped} 段`;
+    return { limited, summary };
 }
 export function mountInstructionBudget(agentCtx, { enabled = () => true, log = {} } = {}) {
     let lastWarning = '';
@@ -212,16 +226,11 @@ export function mountInstructionBudget(agentCtx, { enabled = () => true, log = {
         const out = await next();
         if (!Array.isArray(out?.sections))
             return out;
-        const { limited, original, kept, dropped } = limitInstructions(out.sections, enabled());
-        if (original === kept && !dropped) {
-            lastWarning = '';
-            return out;
-        }
-        const summary = `MCP instructions：${original} → ${kept} 字节，移除 ${dropped} 段`;
-        if (summary !== lastWarning)
+        const { limited, summary } = limitInstructions(out.sections, enabled());
+        if (summary && summary !== lastWarning)
             log.warn?.(summary);
         lastWarning = summary;
-        return { ...out, sections: limited };
+        return summary ? { ...out, sections: limited } : out;
     });
     return () => invokeDisposer(off);
 }

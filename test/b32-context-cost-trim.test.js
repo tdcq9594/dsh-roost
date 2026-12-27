@@ -11,6 +11,7 @@
  *   2. 压缩阈值 thresholdRatio 0.3 → 0.2（retainRatio 0.16 不动），面板与手册文案
  *      「约 30%」→「约 20%」，compact / config 注释同步。
  */
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -327,7 +328,7 @@ test('B32-11 cordis.patch.yml 4 处 compaction-basic 全部 thresholdRatio: 0.2 
 
 test('B32-12 面板 / 手册 / README 出现「约 20%」且不再出现「约 30%」；compact/config/features 注释同步', () => {
   for (const rel of ['cordis.patch.yml', 'client-src/client.ts', 'client/client.js', 'docs/USER-MANUAL.md']) {
-    const s = readRepo(rel);
+    const s = rel === 'client-src/client.ts' ? readClientSource(rel) : readRepo(rel);
     assert.ok(s.includes('约 20%'), `${rel} 必须包含「约 20%」`);
     assert.equal(s.includes('约 30%'), false, `${rel} 不得残留「约 30%」`);
   }

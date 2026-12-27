@@ -6,6 +6,9 @@ import { roostCardHintText, roostGuardText } from '../src/host.js';
 import { CHAT_ONLY } from '../src/capabilities.js';
 import { GALLERY_HINT } from '../src/gallery.js';
 
+// 取自 1bea636 主人群聊中实际渲染的完整安全段，字面变更须复核。
+const FROZEN_GUARD = '63e85f6d5e8293316226b53b23a6ffb8313fdafc8eb773be418459b671dfea5c';
+
 test('稳定段保留身份、保密、图片、命令确认和跨会话拒绝边界', () => {
   const text = roostGuardText();
   for (const phrase of [
@@ -22,34 +25,75 @@ test('卡片与图库说明保留格式、尺寸、路径真实性和数量限�
   assert.match(GALLERY_HINT, /\|x14.*默认等比缩到宽 480，小图不放大/);
 });
 
-test('离线成本基准跨进程一致，区分受限工具、稳定快照与动态注入', () => {
+function measure() {
   const file = fileURLToPath(new URL('../scripts/measure-context-cost.mjs', import.meta.url));
-  const measure = () => execFileSync(process.execPath, [file], { encoding: 'utf8', timeout: 45000 });
-  const report = measure();
-  assert.ok(report === measure(), '同一输入应逐字节一致');
-  const { scenarios: s } = JSON.parse(report);
-  const group = s['owner-group'];
-  assert.equal(Object.keys(s).length, 7);
-  for (const scene of Object.values(s)) {
-    assert.equal(scene.toolCount, Object.keys(scene.tools).length);
-    assert.equal(Object.keys(scene.system).length, 11);
-    assert.equal(scene.guardSHA256, group.guardSHA256);
-    assert.equal(scene.fixed.chars, scene.systemTotal.chars + scene.toolTotal.chars);
-    assert.equal(scene.total.chars, scene.fixed.chars + scene.dynamicTotal.chars);
-    assert.ok(scene.fixed.approxTokens > 0);
-    assert.ok(scene.detail.nextClosing.chars === 0);
-    assert.ok(Object.values(scene.tools).every(tool => tool.parameters.chars > 0 && tool.description.chars > 0));
+  return execFileSync(process.execPath, [file], { encoding: 'utf8', timeout: 45000 });
+}
+
+function assertLayerCosts(scene) {
+  assert.equal(scene.toolCount, Object.keys(scene.tools).length);
+  assert.equal(Object.keys(scene.system).length, 11);
+  assert.equal(Object.keys(scene.system).at(-1), 'roost-guard');
+  assert.equal(scene.system['roost-guard'].chars, 621);
+  assert.equal(scene.guardSHA256, FROZEN_GUARD);
+  assert.equal(scene.fixed.chars, scene.systemTotal.chars + scene.toolTotal.chars);
+  assert.equal(scene.total.chars, scene.fixed.chars + scene.dynamicTotal.chars);
+  assert.ok(scene.fixed.approxTokens > 0);
+  assert.equal(scene.detail.nextClosing.chars, 0);
+  for (const [name, tool] of Object.entries(scene.tools)) {
+    assert.ok(tool.parameters.chars > 0, name);
+    assert.ok(tool.description.chars > 0, name);
   }
-  assert.deepEqual(Object.keys(s['member-chatOnly'].tools), [...CHAT_ONLY].sort());
-  assert.ok(!s.consolidate.tools.qq_send && !s.consolidate.tools.qq_close && !s.consolidate.tools.qq_send_file);
-  assert.ok(s['owner-folded'].tools.load_tools && s['owner-folded'].toolCount < group.toolCount);
-  assert.ok(s.extensions.system['roost-ext-context'].chars && s.extensions.injection.sentContext.chars);
-  const diary = s['memory-diary'];
-  assert.equal(diary.contractSHA256, s['owner-c2c'].contractSHA256);
-  assert.ok(diary.detail.recent.chars && diary.detail.diary.chars && diary.injection.closing.chars);
-  // 冻结输入的成本上限，给少量措辞调整留余量。放宽前先复查新增开销。
-  assert.ok(group.systemTotal.chars < 2100 && group.fixed.approxTokens < 7100);
-  assert.ok(s['member-chatOnly'].fixed.approxTokens < 1800);
-  assert.ok(s.extensions.system['roost-ext-context'].chars < 100);
-  assert.ok(diary.injection.memory.chars < 200);
+}
+
+// 只在需要基准的用例中启动宿主，单独复验护栏或卡片时无需启动子进程。
+let cached;
+function benchmark() {
+  if (!cached) {
+    const report = measure();
+    cached = { report, scenes: JSON.parse(report).scenarios };
+  }
+  return cached;
+}
+
+test('同一输入跨进程逐字节一致', () => {
+  assert.ok(benchmark().report === measure(), '同一输入应逐字节一致');
+});
+
+test('七场景均保留完整安全段，分层计数一致，收尾仅一次', () => {
+  const { scenes } = benchmark();
+  assert.equal(Object.keys(scenes).length, 7);
+  for (const scene of Object.values(scenes)) assertLayerCosts(scene);
+});
+
+test('成员、巩固与折叠场景保留各自的工具限制', () => {
+  const { scenes } = benchmark();
+  assert.deepEqual(Object.keys(scenes['member-chatOnly'].tools), [...CHAT_ONLY].sort());
+  for (const name of ['qq_send', 'qq_close', 'qq_send_file']) {
+    assert.ok(!scenes.consolidate.tools[name], name);
+  }
+  const folded = scenes['owner-folded'];
+  assert.ok(folded.tools.load_tools);
+  assert.ok(folded.toolCount < scenes['owner-group'].toolCount);
+});
+
+test('扩展资料和已发消息均非空，记忆与日记不改变工具契约', () => {
+  const { scenes } = benchmark();
+  assert.ok(scenes.extensions.system['roost-ext-context'].chars);
+  assert.ok(scenes.extensions.injection.sentContext.chars);
+  const diary = scenes['memory-diary'];
+  assert.equal(diary.contractSHA256, scenes['owner-c2c'].contractSHA256);
+  assert.ok(diary.detail.recent.chars);
+  assert.ok(diary.detail.diary.chars);
+  assert.ok(diary.injection.closing.chars);
+});
+
+test('固定及注入成本保持在原预算内', () => {
+  const { scenes } = benchmark();
+  const group = scenes['owner-group'];
+  assert.ok(group.systemTotal.chars < 2100);
+  assert.ok(group.fixed.approxTokens < 7100);
+  assert.ok(scenes['member-chatOnly'].fixed.approxTokens < 1800);
+  assert.ok(scenes.extensions.system['roost-ext-context'].chars < 100);
+  assert.ok(scenes['memory-diary'].injection.memory.chars < 200);
 });

@@ -57,6 +57,30 @@ test('超时动作未结算时阻止重复执行，不影响其它动作；迟�
   assert.equal((await write()).result, 2);
 });
 
+test('并发超时按调用计数：迟到成功只释放一次，最后一次结算后才允许重试', async (t) => {
+  const ext = makeExt(`
+    export function createActions() {
+      const waiting = [];
+      let calls = 0;
+      return {
+        write() { return ++calls <= 2 ? new Promise(resolve => waiting.push(resolve)) : calls; },
+        count() { return calls; },
+        release() { waiting.shift()(); return waiting.length; },
+      };
+    }
+  `);
+  t.after(() => { clearInProcessCache(ext.id); cleanup(ext.root); });
+  const run = action => runInProcessAction({ ...ext, action, timeoutMs: 250 });
+  assert.equal((await run('count')).result, 0);
+  const expires = () => assert.rejects(run('write'), { code: 'E_ACTION_TIMEOUT' });
+  await Promise.all([expires(), expires()]);
+  assert.equal((await run('count')).result, 2);
+  assert.equal((await run('release')).result, 1);
+  await assert.rejects(run('write'), { code: 'E_ACTION_STILL_RUNNING' });
+  assert.equal((await run('release')).result, 0);
+  assert.equal((await run('write')).result, 3);
+});
+
 test('同步 __context 的 getter 抛错也要隔离，普通动作仍可用', async (t) => {
   const ext = makeExt(`
     export const createActions = () => ({

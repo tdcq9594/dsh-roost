@@ -520,17 +520,122 @@ export function loaderPolicyFor(opts: any = {}) {
  * 加载器实例：暂存定义、按权限复核、注册/收回
  * ------------------------------------------------------------------ */
 
+function bounded(value, limit: number, fallback: number) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(limit, Math.max(1, Math.floor(n))) : fallback;
+}
+
+function policyCheck(opts, policy, names) {
+  if (typeof opts.resolveAllowed === 'function') return name => opts.resolveAllowed(name, policy);
+  if (typeof policy === 'function') return policy;
+  if (Array.isArray(policy?.allowed)) {
+    const allowed = new Set(policy.allowed);
+    return name => allowed.has(name);
+  }
+  if (policy?.allow instanceof Set) return name => policy.allow.has(name);
+  const result = loaderPolicyFor({ ...policy, names });
+  const allowed = new Set(result.ok ? result.allowed : []);
+  return name => allowed.has(name);
+}
+
+// 先按当轮掩码收窄，再检查最新策略。命中缓存也必须走完两步。
+function loadPermission(opts, policy, names) {
+  const live = typeof opts.getPolicy === 'function' ? opts.getPolicy() : (policy ?? {});
+  if (!live || live.ok === false) return () => false;
+  const allowed = policyCheck(opts, live, names);
+  return (name: string) => {
+    try {
+      if (opts.turnAllows && opts.turnAllows(name) !== true) return false;
+      return allowed(name) === true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+function planLoad(groups, current, manifest, registrations, allowed) {
+  const alreadyLoaded: string[] = [];
+  const denied: string[] = [];
+  const pending: string[] = [];
+  const names = new Set<string>();
+  for (const id of groups) {
+    const group = manifest.groups.find(g => g.id === id);
+    const selection = (group?.tools ?? []).filter(allowed);
+    if (!selection.length) {
+      denied.push(id);
+    } else if (current.includes(id) && selection.every(n => registrations.has(n))) {
+      alreadyLoaded.push(id);
+    } else {
+      pending.push(id);
+      for (const name of selection) names.add(name);
+    }
+  }
+  return { alreadyLoaded, denied, pending, names: [...names] };
+}
+
+function registerDeferred(opts, ctx, item) {
+  // 宿主注入的受限注册器是唯一入口，即使直接调用 loadGroups 也不能用原始 ctx 覆盖。
+  if (typeof opts.getRegistry === 'function') {
+    const registry = opts.getRegistry();
+    if (typeof registry?.register !== 'function') throw new Error('宿主工具注册器不可用');
+    return registry.register(item.tool);
+  }
+  if (typeof ctx?.register === 'function') return ctx.register(item.tool);
+  if (item.register) return item.register(item.tool);
+  throw new Error(`没有可用的注册器（${item.name}）`);
+}
+
+function commitLoad(plan, request, state, store, ctx) {
+  const { registrations, stashed, opts } = store;
+  const tools: string[] = [];
+  try {
+    for (const name of plan.names) {
+      if (registrations.has(name)) continue;
+      const off = registerDeferred(opts, ctx, stashed.get(name));
+      registrations.set(name, typeof off === 'function' ? off : () => {});
+      tools.push(name);
+    }
+    if (plan.pending.length) {
+      const result = markLoaded(state, { ...request, groups: plan.pending });
+      if (!result.ok) throw new Error(result.reason || '记录展开状态失败');
+    }
+    return { ok: true, tools };
+  } catch (error) {
+    for (const name of tools.reverse()) {
+      try { registrations.get(name)(); } catch {}
+      registrations.delete(name);
+    }
+    return { ok: false, message: `注册工具失败：${error?.message || error}` };
+  }
+}
+
+function loadRequested(groups, request, store, ctx, policy): any {
+  const { state, manifest, registrations, stashed, opts } = store;
+  const v = validateLoaderGroups(groups, manifest, state.maxGroups);
+  if (!v.ok) return { ok: false, message: v.message };
+  const current = loadedGroups(state, request);
+  if (new Set([...current, ...v.groups]).size > state.maxGroups) {
+    return { ok: false, message: `一次最多加载 ${state.maxGroups} 个工具组（已加载 ${current.length} 组，本次请求 ${v.groups.length} 组）` };
+  }
+  const allowed = loadPermission(opts, policy, manifest.deferred);
+  const plan = planLoad(v.groups, current, manifest, registrations, allowed);
+  const { denied, alreadyLoaded } = plan;
+  if (denied.length) {
+    return { ok: false, message: `当前权限不允许加载工具组：${denied.join('、')}`, denied, alreadyLoaded };
+  }
+  const missing = plan.names.find(n => !stashed.has(n));
+  if (missing) return { ok: false, message: `工具定义未暂存：${missing}（不可用）`, groups: alreadyLoaded };
+  const result = commitLoad(plan, request, state, store, ctx);
+  if (!result.ok) return result;
+  const count = result.tools.length;
+  return { ...result, groups: plan.pending, alreadyLoaded, count, message: `已加载 ${count} 个，下一步按工具定义调用` };
+}
+
 export function createToolLoader(opts: any = {}) {
   const manifest = opts.manifest || TOOL_LOADER_MANIFEST;
-  const maxGroups = Number.isFinite(Number(opts.maxGroups))
-    ? Math.min(8, Math.max(1, Math.floor(Number(opts.maxGroups))))
-    : TOOL_LOADER_DEFAULTS.maxGroups;
-  const ttlTurns = Number.isFinite(Number(opts.ttlTurns))
-    ? Math.min(20, Math.max(1, Math.floor(Number(opts.ttlTurns))))
-    : TOOL_LOADER_DEFAULTS.ttlTurns;
-  const ttlMinutes = Number.isFinite(Number(opts.ttlMinutes))
-    ? Math.min(120, Math.max(1, Math.floor(Number(opts.ttlMinutes))))
-    : TOOL_LOADER_DEFAULTS.ttlMinutes;
+  const maxGroups = bounded(opts.maxGroups, 8, TOOL_LOADER_DEFAULTS.maxGroups);
+  const ttlTurns = bounded(opts.ttlTurns, 20, TOOL_LOADER_DEFAULTS.ttlTurns);
+  const ttlMinutes = bounded(opts.ttlMinutes, 120, TOOL_LOADER_DEFAULTS.ttlMinutes);
   const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const state = createExpansionState({ maxGroups, ttlTurns, ttlMinutes });
   const stashed = new Map<string, any>();
@@ -589,136 +694,22 @@ export function createToolLoader(opts: any = {}) {
       });
     },
     async loadGroups({ groups, ctx = null, room = null, user = null, policy = null }: any = {}) {
-      const v = validateLoaderGroups(groups, manifest, maxGroups);
-      if (!v.ok) return { ok: false, message: v.message };
-      const rk = room != null ? String(room) : curRoom;
-      const uk = user != null ? String(user) : curUser;
-      const now = nowFn();
-      const current = loadedGroups(state, { room: rk, user: uk, now });
-
-      // 并集上限预检（含已经加载过的组）
-      const nextAll = [...current];
-      for (const g of v.groups) if (!nextAll.includes(g)) nextAll.push(g);
-      if (nextAll.length > maxGroups) {
-        return {
-          ok: false,
-          message: `一次最多加载 ${maxGroups} 个工具组（已加载 ${current.length} 组，本次请求 ${v.groups.length} 组）`,
-        };
-      }
-
-      const pol = policy != null ? policy : (typeof opts.getPolicy === 'function' ? opts.getPolicy() : {});
-      const policyCache = (() => {
-        if (typeof pol === 'function') return null;
-        if (Array.isArray(pol?.allowed)) return new Set<string>(pol.allowed);
-        if (pol?.allow instanceof Set) return pol.allow as Set<string>;
-        const r = loaderPolicyFor({ ...(pol || {}), names: manifest.deferred });
-        if (!r.ok) return new Set<string>(); // fail-closed：算不出策略就不加载
-        return new Set<string>(r.allowed);
-      })();
-      const isAllowed = (name: string) => {
-        try {
-          // 当前轮限制（包括临时收紧、审核轮、强制委派）只能再收窄，不能被缓存覆盖。
-          if (typeof opts.turnAllows === 'function' && !opts.turnAllows(name)) return false;
-          if (typeof opts.resolveAllowed === 'function') return Boolean(opts.resolveAllowed(name, pol));
-          if (typeof pol === 'function') return Boolean(pol(name));
-        } catch {
-          return false;
-        }
-        return policyCache ? policyCache.has(name) : false;
-      };
-
-      const newGroups: string[] = [];
-      const alreadyLoaded: string[] = [];
-      const deniedGroups: string[] = [];
-      const plan: Array<{ group: string; names: string[] }> = [];
-      for (const gid of v.groups) {
-        const g = manifest.groups.find((x: any) => x.id === gid);
-        const allowedNames = (g?.tools || []).filter((n: string) => isAllowed(n));
-        if (!allowedNames.length) {
-          deniedGroups.push(gid);
-          continue;
-        }
-        if (current.includes(gid) && allowedNames.every((n) => registrations.has(n))) {
-          alreadyLoaded.push(gid);
-          continue;
-        }
-        newGroups.push(gid);
-        plan.push({ group: gid, names: allowedNames });
-      }
-      if (deniedGroups.length) {
-        return {
-          ok: false,
-          message: `当前权限不允许加载工具组：${deniedGroups.join('、')}`,
-          denied: deniedGroups,
-          alreadyLoaded,
-        };
-      }
-
-      // 暂存定义缺失（宿主没把该名字交给 loader 拦截）——明说，不静默少加载
-      for (const p of plan) {
-        if (!p.names.length) continue;
-        for (const n of p.names) {
-          if (!stashed.has(n)) {
-            return { ok: false, message: `工具定义未暂存：${n}（不可用）`, groups: alreadyLoaded };
-          }
-        }
-      }
-
-      const registry = ctx || (typeof opts.getRegistry === 'function' ? opts.getRegistry() : null);
-      const made: Array<{ name: string; off: () => void }> = [];
+      const request = { room: String(room ?? curRoom), user: String(user ?? curUser), now: nowFn() };
+      const store = { state, manifest, registrations, stashed, opts };
       try {
-        for (const p of plan) {
-          for (const n of p.names) {
-            if (registrations.has(n)) continue;
-            const item = stashed.get(n);
-            const regFn = registry && typeof registry.register === 'function'
-              ? (tool: any) => registry.register(tool)
-              : (item?.register ? (tool: any) => item.register(tool) : null);
-            if (typeof regFn !== 'function') {
-              throw new Error(`没有可用的注册器（${n}）`);
-            }
-            const off = regFn(item.tool);
-            const wrapped = typeof off === 'function' ? off : () => {};
-            made.push({ name: n, off: wrapped });
-            registrations.set(n, wrapped);
-          }
+        const result = loadRequested(groups, request, store, ctx, policy);
+        if (result.ok) {
+          const { groups, alreadyLoaded, tools } = result;
+          emit({ type: 'loaded', groups, alreadyLoaded, tools, status: loader.status() });
         }
-      } catch (e) {
-        for (const m of made) {
-          try { m.off(); } catch {}
-          registrations.delete(m.name);
-        }
-        return { ok: false, message: `注册工具失败：${e?.message || e}` };
+        return result;
+      } catch (error) {
+        return { ok: false, message: `工具加载复核失败：${error?.message || error}` };
       }
-
-      if (newGroups.length) {
-        const m = markLoaded(state, { room: rk, user: uk, groups: newGroups, now });
-        if (!m.ok) {
-          for (const m2 of made) {
-            try { m2.off(); } catch {}
-            registrations.delete(m2.name);
-          }
-          return { ok: false, message: m.reason || '记录展开状态失败' };
-        }
-      }
-      const tools = made.map((m) => m.name);
-      const status = loader.status();
-      emit({ type: 'loaded', groups: newGroups, alreadyLoaded, tools, status });
-      return {
-        ok: true,
-        groups: newGroups,
-        alreadyLoaded,
-        tools,
-        count: tools.length,
-        message: `已加载 ${tools.length} 个，下一步按工具定义调用`,
-      };
     },
     buildLoadToolDef() {
-      const def = buildLoadToolDef({ manifest, maxGroups, onLoad: (groups: string[], toolCtx: any = null) => {
-        // 优先使用宿主提供的受限注册器，避免执行上下文绕开当前 agent 的注册层。
-        const ctx = typeof opts.getRegistry === 'function' ? opts.getRegistry() : (toolCtx?.tools || toolCtx?.ctx?.tools);
-        return loader.loadGroups({ groups, ctx });
-      } });
+      const def = buildLoadToolDef({ manifest, maxGroups, onLoad: (groups: string[], toolCtx: any = null) =>
+        loader.loadGroups({ groups, ctx: toolCtx?.tools || toolCtx?.ctx?.tools }) });
       // 描述里补上当前实际上限（buildLoadToolDef 的默认参数也可能来自外部 manifest）
       def.parameters.groups.description = `要加载的工具组名（数组，去重后最多 ${maxGroups} 组）`;
       return def;

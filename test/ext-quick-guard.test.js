@@ -7,8 +7,8 @@
  * 所以断言盯行为，不盯实现。
  */
 
+import { readClientSource } from './client-source.js';
 import { test } from 'node:test';
-import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 
 import { guardQuickCall, PANEL_MARK } from '../src/ext-quick-guard.js';
@@ -130,7 +130,7 @@ test('垫片：空输入不炸', () => {
 
 /* ---------------- 前端接线 ---------------- */
 
-const CLIENT = readFileSync(new URL('../client-src/client.ts', import.meta.url), 'utf8');
+const CLIENT = readClientSource('client-src/client.ts');
 
 test('前端：iframe 带 sandbox，且放行了 5 个页面实测要用的能力', () => {
   const m = CLIENT.match(/sandbox: '([^']+)'/);

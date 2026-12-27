@@ -28,6 +28,26 @@ test('pluginCall：无工具单轮、主动发送、计入插话、同号同内�
   assert.doesNotMatch(readFileSync(join(dir, 'turn.json'), 'utf8') + JSON.stringify(f.events), /星象|结果已出/);
 });
 
+test('pluginCall：重建通道后仍按 10 分钟冷却，不同请求号也受 24 小时同背景去重', async t => {
+  const { dir, f } = fixture(t);
+  f.model = () => ({ ok: true, text: '<<skip>>' });
+  assert.equal((await f.ask()).body.state, 'skipped');
+  const next = controlledFixture(dir);
+  const other = { requestId: 'fresh', context: '新背景' };
+  next.t = f.t + 599_999;
+  assert.equal((await next.ask(other)).body.error, 'cooldown');
+  assert.equal(next.calls.length, 0);
+  next.t++;
+  assert.equal((await next.ask(other)).body.state, 'sent');
+  const repeat = { requestId: 'different' };
+  next.t = f.t + 86_399_999;
+  assert.equal((await next.ask(repeat)).body.error, 'cooldown');
+  assert.equal(next.calls.length, 1);
+  next.t++;
+  assert.equal((await next.ask(repeat)).body.state, 'sent');
+  assert.equal(next.sent.length, 2);
+});
+
 test('pluginCall：扩展身份、额外 scope、配对、已知群和 group_push 必须同时成立', async t => {
   const { f } = fixture(t);
   for (const patch of [{ extId: 'bad' }, { scene: 'group' }, { reply: 'url' }, { context: 'x'.repeat(801) },

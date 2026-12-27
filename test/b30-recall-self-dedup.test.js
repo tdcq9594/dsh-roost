@@ -13,6 +13,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -382,7 +383,7 @@ async function bootInboundHost(markerText) {
     id: 'a1',
     ctx: {
       systemPrompt: { context: noopOff },
-      tools: { schemas: () => [{ name: 'qq_send' }], restrict: noopOff, register: noopOff },
+      ...toolScope(['qq_send']),
     },
   };
   const svc = {

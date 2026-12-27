@@ -1339,7 +1339,7 @@ export function apply(ctx) {
                  */
                 const deny = protectOutputTools([...denySet], { denyExtra, forceDeny: forced });
                 if (!deny.length)
-                    return { ok: false, nothing: true, reason: 'nothing' };
+                    return t.seal?.(extraNames) ?? { ok: false, nothing: true, reason: 'nothing' };
                 /**
                  * 阶段 5 诊断页：能力层是真接了线的。只记扩展工具（mcp__ 前缀），
                  * 免得把每轮固定收走的一堆内置工具刷进日志。createRejectionLog 对
@@ -1412,6 +1412,8 @@ export function apply(ctx) {
              * 与既有切片断言原样保留。
              */
             const t = bindToolScope(rawT, agent);
+            if (t.failure)
+                return t.failure;
             /**
              * `noTools`：这一轮**只准说话**（追问轮用）。
              *
@@ -1430,7 +1432,7 @@ export function apply(ctx) {
                 if (!plan.ok)
                     return { ok: false, reason: plan.reason, fatal: true, ...(plan.code ? { code: plan.code } : {}) };
                 if (!plan.deny.length)
-                    return { ok: true, off: () => { }, names: [], nothing: true };
+                    return t.seal?.() ?? { ok: true, off: () => { }, names: [], nothing: true };
                 try {
                     const off = t.restrict({ deny: plan.deny });
                     qqToolRegistry.setDenied(agent, plan.deny);
@@ -1486,6 +1488,8 @@ export function apply(ctx) {
                         return { ok: false, code: 'E_TOOL_LIST_UNREADABLE', reason: `review 轮读不到工具清单（${read.reason}）`, fatal: true };
                     const names = read.names;
                     const deny = names.filter((n) => n !== TASK_TOOL_NAME);
+                    if (!deny.length && t.seal)
+                        return t.seal();
                     const off = deny.length ? t.restrict({ deny }) : () => { };
                     qqToolRegistry.setDenied(agent, deny);
                     return { ok: true, off: qqToolRegistry.wrapRestore(agent, off), names: deny };
@@ -1578,7 +1582,7 @@ export function apply(ctx) {
             /** 输出通道硬保证：能力策略没启用时这条旧路同样要保住发言出口 */
             const deny = protectOutputTools([...new Set([...base, ...(extra.ok ? extra.deny : [])])], { denyExtra, forceDeny: forced });
             if (!deny.length)
-                return { ok: false, nothing: true, reason: 'nothing' };
+                return t.seal?.(extraNames) ?? { ok: false, nothing: true, reason: 'nothing' };
             try {
                 const off = t.restrict({ deny }, extraNames);
                 qqToolRegistry.setDenied(agent, deny);
@@ -1634,7 +1638,7 @@ export function apply(ctx) {
             const cut = restrictTurnTools(agent, { mode: 'chat', bucket: steererBucket, chatId });
             if (!cut.ok) {
                 if (!cut.nothing)
-                    log.warn(`插话收紧工具失败：${cut.reason}。这一轮可能保留 owner 级工具`);
+                    throw new Error(cut.reason);
                 return false;
             }
             const list = steerTightens.get(chatId) ?? [];
@@ -9872,14 +9876,15 @@ export function apply(ctx) {
                 /**
                  * 插话已经进了正在跑的轮——此时按插话者身份补一道工具收紧。
                  * 必须在 steer 成功之后：失败回退攒批时那条消息没进当前轮，权限不该变。
-                 * 收紧失败不影响插话本身（best-effort 加固）。
+                 * 无法落实新身份的限制时，终止已接到插话的这轮。
                  */
                 if (steered) {
                     try {
                         await tightenForSteer(agent, chatId, batch?.msg);
                     }
                     catch (e) {
-                        log.warn(`插话工具收紧出错（不影响这一轮）：${e?.message ?? e}`);
+                        turnAborts.get(keyId)?.abort();
+                        log.warn(`插话工具收紧失败，终止本轮：${e?.message ?? e}`);
                     }
                     /** 049：插话成功已接走本批消息，释放 pending（不记回复）避免旧 continuing 残留 */
                     try {
@@ -10447,8 +10452,12 @@ export function apply(ctx) {
                             list.push(cut.off);
                             steerTightens.set(chatId, list);
                         }
+                        if (!cut?.ok && !cut?.nothing)
+                            turnAborts.get(chatId)?.abort();
                     }
-                    catch { /* 收紧失败不阻断撤回提示 */ }
+                    catch {
+                        turnAborts.get(chatId)?.abort();
+                    }
                 }
                 if (agent) {
                     try {
@@ -18425,11 +18434,6 @@ export function apply(ctx) {
                 }
             }
             finally {
-                // 工具权限和「谁在说话」都要还原，别串到下一轮
-                try {
-                    restore?.();
-                }
-                catch { }
                 /**
                  * 群友 steer 插话做的收紧按 LIFO 恢复：它们在基础 restrict 之后叠加，
                  * 要先解掉再解基础的，且一轮结束必须清空——否则降过的权限会泄漏到下一轮。
@@ -18444,6 +18448,10 @@ export function apply(ctx) {
                         catch { }
                     }
                 }
+                try {
+                    restore?.();
+                }
+                catch { }
                 if (sid)
                     speaker.delete(sid);
                 try {

@@ -2,6 +2,7 @@
 // shortTerm 注入、U43 护栏、冲突重放与源码契约（158 §5/§8/§9.4）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { toolScope } from './d2-tool-scope.js';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -122,11 +123,7 @@ async function boot({
     model: { current: () => ({ provider: 'stub', model: 'stub-model' }) },
     ctx: {
       systemPrompt: { context: noopOff },
-      tools: {
-        schemas: () => ['qq_send'],
-        register: (t) => { registeredTools.push(t); return noopOff; },
-        restrict: noopOff,
-      },
+      ...toolScope(['qq_send'], { onRegister: tool => registeredTools.push(tool) }),
     },
     async followup(payload) {
       modelCalls += 1;

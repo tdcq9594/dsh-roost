@@ -70,3 +70,21 @@ test('非法 MCP 段不执行延迟函数，空段不挤占预算，缺失 secti
   const legacy = { tools: [] };
   assert.equal(await s.assemble(legacy), legacy);
 });
+
+test('只扣实际保留的 UTF-8 字节，下一段可用余量，预算和重复告警随组装重置', async () => {
+  const s = session();
+  const first = { name: 'mcp:a', text: 'x'.repeat(4096) };
+  const second = { name: 'mcp:b', text: 'y'.repeat(4095) + '𠮷' };
+  const last = { name: 'mcp:c', text: 'z' };
+  const raw = { sections: [first, second, last, { name: 'mcp:d', text: 'x' }] };
+  const clipped = await s.assemble(raw);
+  assert.deepEqual(clipped.sections, [first, { ...second, text: 'y'.repeat(4095) }, last]);
+  assert.equal(clipped.sections[0], first);
+  assert.equal(clipped.sections[2], last);
+  const summary = 'MCP instructions：8197 → 8192 字节，移除 1 段';
+  assert.deepEqual(s.logs, [summary]);
+  const exact = { sections: [first, first] };
+  assert.equal(await s.assemble(exact), exact);
+  assert.deepEqual(await s.assemble(raw), clipped);
+  assert.deepEqual(s.logs, [summary, summary]);
+});
