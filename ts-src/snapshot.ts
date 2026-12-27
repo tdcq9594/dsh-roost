@@ -534,6 +534,17 @@ function collectEntriesSync(dir: string) {
  * `.restore-failed.json`（`kind:'rollback'`）；无残留则清 pending/journal/stage
  * 可重试，有残留则保留现场并在标记里记 `residual`（下次启动只自愈不重跑）。
  */
+/** Node 的 rename 错误带源和目标路径。先精确匹配两个字段，目录名本身也可能含单引号。 */
+function maskQuotedPaths(error: NodeJS.ErrnoException & { dest?: string }, text: string): string {
+  for (const path of [error?.path, error?.dest]) {
+    if (typeof path === 'string' && path) text = text.replaceAll("'" + path + "'", "'<路径>'");
+  }
+  // 只有 message 的错误也可能带引号路径，不能按第一个空格截断。
+  return text
+    .replace(/'(?:[A-Za-z]:[\\/]|\\\\|~?\/)[^'\r\n]*'/g, "'<路径>'")
+    .replace(/"(?:[A-Za-z]:[\\/]|\\\\|~?\/)[^"\r\n]*"/g, '"<路径>"');
+}
+
 /**
  * 授权清理失败提示脱敏：去掉路径（盘符/UNC/POSIX）、URL 凭据与敏感查询参数、
  * Bearer/Authorization、常见令牌前缀、JSON/键值敏感字段，压空白并截断。
@@ -541,7 +552,7 @@ function collectEntriesSync(dir: string) {
  * 导出仅供单测核对规则表；生产路径仍只由 applyPendingRollback 调用。
  */
 export function safeAuthWarnText(e: any): string {
-  let s = String(e?.message ?? e ?? '未知错误');
+  let s = maskQuotedPaths(e, String(e?.message ?? e ?? '未知错误'));
   /** URL userinfo：保留 scheme 与 host，去掉 user:pass（也覆盖裸 user@host） */
   s = s.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]+@/g, '$1<凭据>@');
   /** URL 查询里的敏感参数值 → ***（保留参数名，大小写不敏感） */

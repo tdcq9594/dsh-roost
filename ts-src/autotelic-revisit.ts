@@ -8,17 +8,22 @@ const HOUR = 3600_000;
 const digest = (...v) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 
 function groupId(id) {
-  return typeof id === 'string' && id.trim() && !/^(private|guild):/.test(id);
+  if (typeof id !== 'string' || !id.trim()) return false;
+  return !/^(private|guild):/.test(id);
+}
+
+function scheduleOpen(plan, cfg, t) {
+  if (!Number.isSafeInteger(plan.pauseUntil)) return false;
+  if (plan.pauseUntil < 0 || plan.pauseUntil > t) return false;
+  return inWindow(new Date(t).getHours(), cfg.awakeFrom, cfg.awakeTo);
 }
 
 function permitted(ctx) {
   const plan = ctx.revisit.settings();
   if (plan?.enabled !== true || !Array.isArray(plan.groups)) return [];
   const cfg = ctx.cfg();
-  if (!cfg.enabled || !cfg.allowAct || !cfg.heartbeatMin) return [];
-  const t = ctx.now();
-  if (!Number.isSafeInteger(plan.pauseUntil) || plan.pauseUntil < 0 || plan.pauseUntil > t) return [];
-  if (!inWindow(new Date(t).getHours(), cfg.awakeFrom, cfg.awakeTo)) return [];
+  if (!cfg.enabled || !cfg.allowAct) return [];
+  if (!cfg.heartbeatMin || !scheduleOpen(plan, cfg, ctx.now())) return [];
   return plan.groups.slice(0, 20).filter(groupId);
 }
 
@@ -62,7 +67,8 @@ function humanChat(row, chatId) {
 function recentText(row, t, hideText) {
   if (typeof row.text !== 'string' || !row.text.trim()) return false;
   const age = t - row.at;
-  return age >= 0 && age <= 7 * 24 * HOUR && !hideText?.(row.text);
+  const inRange = age >= 0 && age <= 7 * 24 * HOUR;
+  return inRange && !hideText?.(row.text);
 }
 
 /** 仅把同群真人日记转为 216 观察窗，不搬运主人私聊、本地计划、机器人回复或扩展代发。 */
@@ -77,27 +83,34 @@ function observationWindow(ctx, chatId, t) {
   return window;
 }
 
-function candidate(ctx, chatId, seed) {
+function matchingWindow(ctx, chatId, seed) {
   const window = observationWindow(ctx, chatId, ctx.now());
   if (!window) return null;
   const last = window.rows.slice(-2);
   if (!last.some(r => r.text.includes(seed))) return null;
   const context = last.map(r => r.text).join('\n');
   if (!safeText(ctx.cfg(), context, ctx.hideText)) return null;
-  return { chatId, context, signature: window.signature, key: digest(chatId, seed), seed };
+  return { context, signature: window.signature };
+}
+
+/** 冷却与总额度决定能否回访，历史预占决定可以选哪些群。 */
+function claimedKeysWithinBudget(ctx) {
+  const history = readHistory(ctx.file);
+  if (!withinBudget(history, ctx.cfg(), ctx.now())) return null;
+  const claims = history.filter(r => r.source === source && r.kind === 'step');
+  return new Set(claims.map(r => r.payload.key));
 }
 
 function selectPlan(ctx, seed) {
   const groups = permitted(ctx);
   if (!groups.length || !seedActive(ctx, seed)) return null;
-  const history = readHistory(ctx.file);
-  if (!withinBudget(history, ctx.cfg(), ctx.now())) return null;
-  const claims = history.filter(r => r.source === source && r.kind === 'step');
-  const seen = new Set(claims.map(r => r.payload.key));
-  for (const id of groups) {
-    if (seen.has(digest(id, seed))) continue;
-    const plan = candidate(ctx, id, seed);
-    if (plan) return plan;
+  const claimed = claimedKeysWithinBudget(ctx);
+  if (!claimed) return null;
+  for (const chatId of groups) {
+    const key = digest(chatId, seed);
+    if (claimed.has(key)) continue;
+    const window = matchingWindow(ctx, chatId, seed);
+    if (window) return { chatId, seed, key, ...window };
   }
   return null;
 }
@@ -105,7 +118,7 @@ function selectPlan(ctx, seed) {
 function currentEvidence(ctx, { seed, chatId, signature }) {
   if (!seedActive(ctx, seed) || !permitted(ctx).includes(chatId)) return false;
   if (ctx.quiet() || ctx.state.stuckUntil > ctx.now()) return false;
-  return candidate(ctx, chatId, seed)?.signature === signature;
+  return matchingWindow(ctx, chatId, seed)?.signature === signature;
 }
 
 /** 生成后须能找回自己的预占；复算额度和查重时仅排除该条。 */
@@ -145,14 +158,12 @@ async function requestRevisit(ctx, plan, lock) {
   } catch { return 'error'; } // 不保留异常正文，不重试
 }
 
-function updateState(ctx, failed, outcome) {
+function updateFailures(ctx, failed, outcome) {
   const { state, now, cfg } = ctx;
-  state.lastTickAt = now();
-  if (failed) {
-    state.failures += 1;
-    if (state.failures >= cfg().failLimit) state.stuckUntil = now() + cfg().stuckHours * HOUR;
-  } else if (outcome === 'sent') state.failures = 0;
-  ctx.saveState();
+  if (outcome === 'sent') state.failures = 0;
+  if (!failed) return;
+  state.failures += 1;
+  if (state.failures >= cfg().failLimit) state.stuckUntil = now() + cfg().stuckHours * HOUR;
 }
 
 async function recordOutcome(ctx, { key, signature }, claimSeq, outcome) {
@@ -164,7 +175,9 @@ async function recordOutcome(ctx, { key, signature }, claimSeq, outcome) {
     note: `回访结果 ${outcome}`,
   });
   await ctx.noteDecision('review', { source, ...payload, verdict });
-  updateState(ctx, claimSeq > 0 && !ok, outcome);
+  ctx.state.lastTickAt = ctx.now();
+  updateFailures(ctx, claimSeq > 0 && !ok, outcome);
+  ctx.saveState();
   return { ok: ok && review.ok, outcome, recorded: review.ok };
 }
 

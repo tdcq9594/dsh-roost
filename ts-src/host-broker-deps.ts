@@ -10,7 +10,7 @@ function profileKey(value: unknown) {
   return brokerDepText(value).trim().toLowerCase();
 }
 
-function brokerDepSafe(fn: () => any, fallback: any): any {
+function brokerDepSafe<T>(fn: () => T, fallback: T): T {
   try {
     const v = fn();
     return v === undefined ? fallback : v;
@@ -25,17 +25,13 @@ function brokerProfileMatches(row: any, want: string) {
   return row.aliases.some(alias => profileKey(alias) === want);
 }
 
-function brokerProfileExcluded(r: any, isForgottenFn?: (key: string) => boolean): boolean {
-  if (r == null) return true;
-  if (r.noMemory) return true;
-  if (typeof isForgottenFn !== 'function') return false;
-  /** 遗忘名单查询失败时按「已遗忘」排除，与 profiles.render 隐私口径一致 */
-  return brokerDepSafe(() => isForgottenFn(brokerDepText(r.key)) === true, true);
-}
-
-function brokerProfileMatchRow(r: any, want: string, isForgottenFn?: (key: string) => boolean): boolean {
-  if (brokerProfileExcluded(r, isForgottenFn)) return false;
-  return brokerProfileMatches(r, want);
+/** 遗忘名单查询失败时按「已遗忘」排除，与 profiles.render 隐私口径一致。 */
+function profilePermission(isForgotten?: (key: string) => boolean) {
+  const forgotten = typeof isForgotten === 'function' ? isForgotten : undefined;
+  return (row: any) => {
+    if (row == null || row.noMemory) return false;
+    return brokerDepSafe(() => forgotten?.(brokerDepText(row.key)) !== true, false);
+  };
 }
 
 function recentProfiles(profiles: any): any[] {
@@ -48,8 +44,9 @@ function recentProfiles(profiles: any): any[] {
 export function findBrokerProfile(profilesObj: any, ownerKey: any, isForgottenFn?: (key: string) => boolean): any {
   const want = profileKey(ownerKey);
   if (!want) return null;
-const list = recentProfiles(profilesObj);
-  return list.find(row => brokerProfileMatchRow(row, want, isForgottenFn)) ?? null;
+  const canRead = profilePermission(isForgottenFn);
+  const match = recentProfiles(profilesObj).find(row => canRead(row) && brokerProfileMatches(row, want));
+  return match ?? null;
 }
 
 function personaLimit(cfg: any) {
@@ -60,51 +57,33 @@ function personaLimit(cfg: any) {
 /** 与主会话同一套人格解析：keywordPick > bySender > byChat > current（personaCfgFor），再叠 getPersonaOverride */
 function brokerPersonaBodyText(e: any, chatId: string, senderId: string): string {
   const personaCfg = e.personaCfgFor({ chatId, senderId });
-  const persona = e.personasOf().resolve(chatId, personaCfg) || {};
+  const persona = e.personasOf().resolve(chatId, personaCfg);
   const maxChars = personaLimit(e.cfgOf());
   const override = brokerDepSafe(() => e.memoryOf().getPersonaOverride(chatId, e.aliasesOf(chatId)), '');
   if (typeof override === 'string' && override) return `（本群临时人设）\n${override}`;
-  return trimPersonaBody(persona.body, maxChars);
+  return trimPersonaBody(persona?.body, maxChars);
 }
 
-function brokerProfEnabled(e: any): boolean {
-  const cfg = e.cfgOf();
-  return cfg?.profiles?.enabled === true;
-}
-
-function brokerMemClosed(e: any, chatId: string): boolean {
-  return e.memoryOff(chatId, e.ownerId()) === true;
-}
-
-function brokerMemoryOffFlag(e: any, chatId: string, senderId?: string): boolean {
-  const sid = senderId || e.ownerId();
-  return e.memoryOff(chatId, sid) === true;
-}
-
-function brokerOwnerName(e: any): string {
-  const cfg = e.cfgOf();
-  return brokerDepText(cfg?.ownerName || '主人');
-}
-
-function brokerMoodText(e: any): string {
-  const m = e.moodOf();
-  return brokerDepText(m ? m.text() : '');
-}
-
-function brokerProfileOf(e: any, ownerKey: string): any {
-  if (!brokerProfEnabled(e)) return null;
-  return findBrokerProfile(e.profilesOf(), ownerKey, e.isForgotten);
-}
-
-function brokerMemoryOf(e: any, chatId: string): any {
-  if (brokerMemClosed(e, chatId)) return null;
-  return e.memoryOf();
-}
-
-function brokerRecentChatOf(e: any, chatId: string, limit: number): any {
-  if (brokerMemClosed(e, chatId)) return [];
-  // listChat 一次取回 chat + bot proactive，由 broker-review 内过滤 digest/占位/角色（避免漏掉 bot 主动话导致复读误判）
-  return e.journalOf().listChat(chatId, limit, e.aliasesOf(chatId));
+/** 直调提供器和上层检查共用同一开关。每次读取时再取当前主人和配置。 */
+function brokerHistoryReaders(e: any) {
+  const profilesEnabledOf = () => e.cfgOf()?.profiles?.enabled === true;
+  const memoryOffOf = (chatId: string, senderId?: string) => e.memoryOff(chatId, senderId || e.ownerId()) === true;
+  return {
+    memoryOffOf, profilesEnabledOf,
+    profileOf(ownerKey: string) {
+      if (!profilesEnabledOf()) return null;
+      return findBrokerProfile(e.profilesOf(), ownerKey, e.isForgotten);
+    },
+    memoryOf(chatId: string) {
+      if (memoryOffOf(chatId)) return null;
+      return e.memoryOf();
+    },
+    recentChatOf(chatId: string, limit: number) {
+      if (memoryOffOf(chatId)) return [];
+      // 保留 bot 主动话，digest、占位和角色仍由 broker-review 过滤。
+      return e.journalOf().listChat(chatId, limit, e.aliasesOf(chatId));
+    },
+  };
 }
 
 /**
@@ -113,18 +92,22 @@ function brokerRecentChatOf(e: any, chatId: string, limit: number): any {
  */
 export function buildBrokerReviewDeps(env: any): any {
   const e = env || {};
+  const history = brokerHistoryReaders(e);
   return {
     enabledOf: () => e.extPanelOf().enabled(),
     ownerIdOf: () => brokerDepText(e.ownerId()),
-    ownerNameOf: () => brokerOwnerName(e),
-    memoryOffOf: (chatId, senderId) => brokerMemoryOffFlag(e, chatId, senderId),
-    profilesEnabledOf: () => brokerProfEnabled(e),
+    ownerNameOf: () => brokerDepText(e.cfgOf()?.ownerName || '主人'),
+    memoryOffOf: history.memoryOffOf,
+    profilesEnabledOf: history.profilesEnabledOf,
     personaTextOf: (chatId, senderId) => brokerPersonaBodyText(e, chatId, senderId),
-    moodTextOf: () => brokerMoodText(e),
-    profileOf: (ownerKey) => brokerProfileOf(e, ownerKey),
-    memoryOf: (chatId) => brokerMemoryOf(e, chatId),
+    moodTextOf: () => {
+      const mood = e.moodOf();
+      return brokerDepText(mood ? mood.text() : '');
+    },
+    profileOf: history.profileOf,
+    memoryOf: history.memoryOf,
     aliasesOf: (chatId) => e.aliasesOf(chatId),
-    recentChatOf: (chatId, limit) => brokerRecentChatOf(e, chatId, limit),
+    recentChatOf: history.recentChatOf,
     runTurn: (prompt, opts) => e.runTurn(prompt, opts),
     log: e.log,
   };

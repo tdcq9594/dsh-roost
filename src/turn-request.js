@@ -20,14 +20,19 @@ function validText(v, max) {
         return false;
     return !!v.trim() && !v.includes('\0');
 }
-function validBody(body) {
-    if (!body || typeof body !== 'object' || Array.isArray(body))
+function validEnvelope(body) {
+    if (!body || typeof body !== 'object')
+        return false;
+    if (Array.isArray(body))
         return false;
     if (!Object.keys(body).every(k => fields.includes(k)))
         return false;
-    const { requestId, chatId, reason, context } = body;
-    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(requestId))
+    return typeof body.requestId === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(body.requestId);
+}
+function validBody(body) {
+    if (!validEnvelope(body))
         return false;
+    const { chatId, reason, context } = body;
     if (!validText(chatId, 128) || chatId !== chatId.trim())
         return false;
     return validText(reason, 160) && validText(context, 800);
@@ -42,7 +47,9 @@ function paired(cfg, extId, chatId) {
     return Array.isArray(pairs) && pairs.some(p => p?.extId === extId && p?.chatId === chatId);
 }
 function stillGranted(live, client, cfg, chatId) {
-    if (!granted(live) || live.extId !== client.extId || live.hash !== client.hash)
+    if (!granted(live))
+        return false;
+    if (live.extId !== client.extId || live.hash !== client.hash)
         return false;
     return paired(cfg, client.extId, chatId);
 }
@@ -73,7 +80,9 @@ function inflightReceipt(job, at) {
     };
 }
 function validReceipt(row) {
-    return row?.key && row.room && Number.isFinite(row.at) && row.state;
+    if (!row?.key || !row.room)
+        return false;
+    return Number.isFinite(row.at) && !!row.state;
 }
 function receipts(file, t) {
     try {
@@ -95,6 +104,14 @@ function replay(old, entry) {
         return result('inflight', 409);
     return { status: old.status, body: { ...result(old.state).body, replay: true } };
 }
+function rateLimited(rows, entry) {
+    if (rows.length >= 96)
+        return true;
+    const recent = rows.filter(r => entry.at - r.at < 60 * MIN);
+    if (recent.length >= 12)
+        return true;
+    return recent.filter(r => r.source === entry.source).length >= 3;
+}
 function priorResult(rows, entry) {
     const old = rows.find(r => r.key === entry.key);
     if (old)
@@ -103,9 +120,7 @@ function priorResult(rows, entry) {
     if (room.some(r => r.content === entry.content || entry.at - r.at < ROOM_COOLDOWN)) {
         return result('cooldown', 429);
     }
-    const recent = rows.filter(r => entry.at - r.at < 60 * MIN);
-    const bySource = recent.filter(r => r.source === entry.source);
-    if (bySource.length >= 3 || recent.length >= 12 || rows.length >= 96)
+    if (rateLimited(rows, entry))
         return result('rate_limited', 429);
     return null;
 }
@@ -119,12 +134,18 @@ function consumedBy(rows, id) {
     const room = hash(id);
     return rows.filter(r => r.room === room && consumed.has(r.state));
 }
-function groupBudget(host, id, rows, t) {
-    const cfg = host.cfgOf().awake;
+function awakeGroup(host, cfg, id) {
     if (cfg?.enabled !== true || !Array.isArray(cfg.groups))
-        return false;
+        return null;
     const group = cfg.groups.find(g => g?.chatId === id);
     if (!group || !host.authz(id))
+        return null;
+    return group;
+}
+function groupBudget(host, id, rows, t) {
+    const cfg = host.cfgOf().awake;
+    const group = awakeGroup(host, cfg, id);
+    if (!group)
         return false;
     const st = host.awakeState(id);
     if (st?.inflight || t - st?.lastBotAt < ROOM_COOLDOWN)
@@ -138,7 +159,9 @@ function permission(host, job) {
     const cfg = host.cfgOf();
     if (host.paused() || isOff(cfg.enabled))
         return result('disabled', 409);
-    if (!job.allowed(cfg) || !host.groupKnown(job.chatId) || !host.authz(job.chatId))
+    if (!job.allowed(cfg))
+        return result('forbidden', 403);
+    if (!host.groupKnown(job.chatId) || !host.authz(job.chatId))
         return result('forbidden', 403);
     if (isOn(cfg.dryRun))
         return result('dry');
@@ -164,6 +187,13 @@ function generationOptions(job) {
         prompt: JSON.stringify({ reason: job.reason, context: job.context }), maxTokens: 160,
     };
 }
+function validateOutput(text) {
+    if (!text || /^<<\s*skip\s*>>$/i.test(text))
+        return { denial: result('skipped') };
+    if (text.length > 400 || /[<>@]|\[CQ:|https?:\/\//i.test(text))
+        return { denial: result('unsafe_output', 422) };
+    return { text };
+}
 async function draft(host, job) {
     let reply;
     try {
@@ -174,12 +204,7 @@ async function draft(host, job) {
     }
     if (!reply?.ok || typeof reply.text !== 'string')
         return { denial: result('model_error', 502) };
-    const text = host.guard(reply.text.trim(), job.chatId).trim();
-    if (!text || /^<<\s*skip\s*>>$/i.test(text))
-        return { denial: result('skipped') };
-    if (text.length > 400 || /[<>@]|\[CQ:|https?:\/\//i.test(text))
-        return { denial: result('unsafe_output', 422) };
-    return { text };
+    return validateOutput(host.guard(reply.text.trim(), job.chatId).trim());
 }
 async function deliver(host, job, entry, text) {
     let state = 'unknown';
@@ -196,6 +221,17 @@ async function deliver(host, job, entry, text) {
         return result(state, 202);
     return result(state, success.has(state) ? 200 : 502);
 }
+/** 正文生成期间可能超时、撤权或出现新消息。沿用首次抽签，复核后同步进入发送。 */
+function deliveryDenial(host, job, entry, { live, roll, text }) {
+    if (!live() || host.now() - entry.at >= 90_000)
+        return result('expired', 409);
+    const after = checkInitiative(host, job, entry, roll);
+    if (after.denial)
+        return after.denial;
+    if (job.outputAllowed && !job.outputAllowed(text))
+        return result('constraint', 409);
+    return null;
+}
 async function perform(host, job, entry, live) {
     const before = checkInitiative(host, job, entry);
     if (before.denial)
@@ -205,14 +241,8 @@ async function perform(host, job, entry, live) {
     const { text, denial } = await draft(host, job);
     if (denial)
         return denial;
-    if (!live() || host.now() - entry.at >= 90_000)
-        return result('expired', 409);
-    const after = checkInitiative(host, job, entry, before.roll);
-    if (after.denial)
-        return after.denial;
-    if (job.outputAllowed && !job.outputAllowed(text))
-        return result('constraint', 409);
-    return deliver(host, job, entry, text);
+    const blocked = deliveryDenial(host, job, entry, { live, roll: before.roll, text });
+    return blocked ?? deliver(host, job, entry, text);
 }
 async function schedule(host, job, entry, queue) {
     let active = true;
@@ -279,13 +309,23 @@ async function run(host, state, job) {
 }
 function messageConflict(rows, room, extId, body) {
     const key = hash(hash('pluginCall', extId), body.requestId);
+    if (rows.some(r => r.key === key))
+        return true;
     const content = hash(String(body.text || '').trim());
-    return rows.some(r => r.key === key || (r.room === room && r.content === content));
+    return rows.some(r => r.room === room && r.content === content);
+}
+function rememberMessage(messages, room, t) {
+    for (const [k, until] of messages) {
+        if (until <= t)
+            messages.delete(k);
+    }
+    messages.set(room, t + ROOM_COOLDOWN);
 }
 /** 仅影响明确授权的新通道。原 message 不触发二次生成，也不借用其权限。 */
 async function message(host, state, args, original) {
     const { body, client } = args;
-    const id = String(body?.target ?? body?.chatId ?? '').trim();
+    const target = body?.target ?? body?.chatId;
+    const id = String(target ?? '').trim();
     if (!client?.extId || !paired(host.cfgOf(), client.extId, id))
         return original(args);
     const t = host.now();
@@ -294,11 +334,7 @@ async function message(host, state, args, original) {
         host.audit({ op: 'pluginCall', chatId: id, note: 'message_conflict' });
         return result('conflict', 409);
     }
-    for (const [k, until] of state.messages) {
-        if (until <= t)
-            state.messages.delete(k);
-    }
-    state.messages.set(room, t + ROOM_COOLDOWN);
+    rememberMessage(state.messages, room, t);
     return original(args);
 }
 function awakeAllowed(host, id) {

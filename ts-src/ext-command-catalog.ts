@@ -1,134 +1,147 @@
 import { RESERVED_COMMAND_NAMES } from './command-overrides.js';
 
 type Trigger = { original: string, wire: string };
-type Binding = {
-  plugin: string, target: string, name: string, wire: string, triggers: Trigger[],
-};
+type Target = { plugin: string, target: string };
+type Binding = Target & { name: string, wire: string, triggers: Trigger[] };
+type Rejection = { plugin?: string, name: string, reason: string };
+const MAX_COMMANDS = 60;
 const VALID_TRIGGER = /^[\p{L}\p{N}_-]{1,16}$/u;
 const key = (target, name) => `${target}:${name}`;
 
-/** 不抢走其它项的原名。截断按码点算，并给数字后缀留位。 */
-function allocate(plugin, name, used, reserved) {
-  if (!used.has(name)) return name;
-  const base = `${plugin.slice(0, 8)}-${name}`;
-  for (let i = 1; i <= 99; i++) {
-    const suffix = i === 1 ? '' : `-${i}`;
-    const candidate = [...base].slice(0, 16 - suffix.length).join('') + suffix;
-    if (!used.has(candidate) && !reserved.has(candidate)) return candidate;
+/** 每批独立分配。原名只可由首个声明者领取，备选名不能占用任何声明或内核名。 */
+class CatalogAllocator {
+  private readonly originals: Set<string>;
+  private readonly occupied: Set<string>;
+  readonly rejected: Rejection[] = [];
+  readonly bindings: Binding[] = [];
+
+  constructor(commands) {
+    this.originals = new Set(commands.flatMap(c => [c.name, ...c.aliases]));
+    this.occupied = new Set([...this.originals, ...RESERVED_COMMAND_NAMES]);
+    for (const name of RESERVED_COMMAND_NAMES) this.originals.delete(name);
   }
-  return '';
-}
 
-const MAX_COMMANDS = 60;
-type Rejection = { plugin?: string, name: string, reason: string };
-type Target = { plugin: string, target: string };
-
-function createAllocator(groups) {
-  const reserved = new Set(groups.flatMap(g => g.commands.flatMap(c => [c.name, ...c.aliases])));
-  const used = new Set(RESERVED_COMMAND_NAMES);
-  const rejected: Rejection[] = [];
-  const bindings: Binding[] = [];
-
-  function claim(plugin: string, original: string): Trigger | null {
-    const wire = allocate(plugin, original, used, reserved);
-    if (!wire) {
-      rejected.push({ plugin, name: original, reason: '可用名称已耗尽' });
-      return null;
+  private claim(plugin: string, original: string): Trigger | null {
+    if (this.originals.delete(original)) return { original, wire: original };
+    // 按码点截断，保留数字后缀的位置。
+    const base = [...`${plugin.slice(0, 8)}-${original}`];
+    for (let i = 1; i <= 99; i++) {
+      const suffix = i === 1 ? '' : `-${i}`;
+      const wire = base.slice(0, 16 - suffix.length).join('') + suffix;
+      if (this.occupied.has(wire)) continue;
+      this.occupied.add(wire);
+      return { original, wire };
     }
-    used.add(wire);
-    return { original, wire };
+    this.rejected.push({ plugin, name: original, reason: '可用名称已耗尽' });
+    return null;
   }
 
-  function assign(cmd, owner: Target) {
-    const primary = claim(owner.plugin, cmd.name);
+  private assign(cmd, owner: Target) {
+    const primary = this.claim(owner.plugin, cmd.name);
     if (!primary) return null;
-    const aliases = [];
-    const triggers = [primary];
     const names = new Set<string>(cmd.aliases);
     names.delete(cmd.name);
-    for (const name of names) {
-      const alias = claim(owner.plugin, name);
-      if (!alias) continue;
-      triggers.push(alias);
-      aliases.push(alias.wire);
-    }
-    bindings.push({ ...owner, name: cmd.name, wire: primary.wire, triggers });
-    return { ...cmd, name: primary.wire, aliases };
+    const aliases = [...names].map(name => this.claim(owner.plugin, name)).filter(Boolean);
+    const triggers = [primary, ...aliases];
+    this.bindings.push({ ...owner, name: cmd.name, wire: primary.wire, triggers });
+    return { ...cmd, name: primary.wire, aliases: aliases.map(alias => alias.wire) };
   }
 
-  function assignGroup(group, owner: Target) {
-    const commands = group.commands.map(cmd => assign(cmd, owner)).filter(Boolean);
+  assignGroup(group, owner: Target) {
+    const commands = group.commands.map(cmd => this.assign(cmd, owner)).filter(Boolean);
     return { ...group, commands };
   }
-  return { assignGroup, rejected, bindings };
 }
 
-/**
- * 框架先装 extensions 再装 host。这里先为宿主占名，扩展按 id 避让，
- * 上报时恢复原顺序。超限必须原样交给桥整批裁决，不能因避让或截断改变计数。
- */
+function compareIds(a, b) {
+  if (a.id < b.id) return -1;
+  return a.id > b.id ? 1 : 0;
+}
+
+/** 宿主先占名，扩展按 id 分配，按输入顺序上报。超限交给桥整批裁决。 */
 export function planCommandCatalog(extensions, host) {
   const groups = host ? [host, ...extensions] : extensions;
   const count = groups.reduce((sum, group) => sum + group.commands.length, 0);
   if (count > MAX_COMMANDS) return { extensions, host, rejected: [], bindings: [] };
 
-  const { assignGroup, rejected, bindings } = createAllocator(groups);
-  const plannedHost = host && assignGroup(host, { plugin: host.name, target: 'host' });
+  const allocator = new CatalogAllocator(groups.flatMap(group => group.commands));
+  const plannedHost = host && allocator.assignGroup(host, { plugin: host.name, target: 'host' });
   const planned = new Map();
-  const ordered = [...extensions].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  for (const ext of ordered) {
-    planned.set(ext, assignGroup(ext, { plugin: ext.id, target: `ext:${ext.id}` }));
+  for (const ext of [...extensions].sort(compareIds)) {
+    planned.set(ext, allocator.assignGroup(ext, { plugin: ext.id, target: `ext:${ext.id}` }));
   }
+  const { rejected, bindings } = allocator;
   return { extensions: extensions.map(e => planned.get(e)), host: plannedHost, rejected, bindings };
 }
 
-function actualTrigger(plugin, wire, moves, denied) {
-  if (denied.some(d => d?.name === wire && (!d.plugin || d.plugin === plugin))) return null;
-  const matching = moves.filter(m => m?.plugin === plugin && m.from === wire);
-  if (matching.length > 1) return null;
-  const actual = matching.length ? matching[0].to : wire;
-  return typeof actual === 'string' && VALID_TRIGGER.test(actual) ? actual : null;
+/** 协议触发词在该批全局唯一。只接收对应归属的回执，重复改名一律失效。 */
+function indexRenames(owners: Map<string, string>, moves) {
+  const changes = new Map<string, string>();
+  for (const move of moves) {
+    if (!move || owners.get(move.from) !== move.plugin) continue;
+    const to = typeof move.to === 'string' ? move.to : '';
+    changes.set(move.from, changes.has(move.from) ? '' : to);
+  }
+  return changes;
 }
 
-function acceptedTriggers(binding: Binding, moves, denied, renamed) {
+function receiptChanges(owners, receipt, denied) {
+  const moves = Array.isArray(receipt?.renamed) ? receipt.renamed : [];
+  const changes = indexRenames(owners, moves);
+  // 拒绝优先于改名。旧版无归属的拒绝项同样生效。
+  for (const item of denied) {
+    if (item?.plugin && item.plugin !== owners.get(item.name)) continue;
+    changes.set(item?.name, '');
+  }
+  return changes;
+}
+
+function acceptedTriggers(binding: Binding, changes, renamed) {
   const triggers = new Map<string, string>();
-  const { plugin } = binding;
   for (const { original, wire } of binding.triggers) {
-    const actual = actualTrigger(plugin, wire, moves, denied);
-    if (!actual) continue;
+    const actual = changes.get(wire) ?? wire;
+    if (!VALID_TRIGGER.test(actual)) continue;
     if (triggers.has(actual)) {
-      triggers.set(actual, ''); // 有歧义就拒绝，避免借另一别名绕过禁用。
+      triggers.set(actual, ''); // 歧义不能借另一别名绕过禁用。
       continue;
     }
     triggers.set(actual, original);
-    if (actual !== original) renamed.push({ plugin, from: original, to: actual });
+    if (actual !== original) renamed.push({ plugin: binding.plugin, from: original, to: actual });
   }
   return triggers;
 }
 
-/** 整批拒绝时也要挡住在途的旧命令；未参与上报的脚本仍走原分发门。 */
+/** 整批拒绝时拦住在途的旧命令，未上报的脚本仍走原分发门。 */
 function rejectedCatalog(plan, rejected) {
   const targets = new Set(plan.extensions.map(e => `ext:${e.id}`));
   if (plan.host) targets.add('host');
   return { rejected, renamed: [], resolve: target => targets.has(target) ? null : undefined };
 }
 
-/** 只按本次发出的 (归属, 协议主名, 触发词) 还原。不能凭前缀猜测权限键。 */
+function buildRoutes(bindings: Binding[], receipt, denied) {
+  const routes = new Map<string, { name: string, triggers: Map<string, string> }>();
+  const owners = new Map<string, string>();
+  // 登记触发词归属时先封住旧主名，防止回落到原分发。有效绑定可覆盖此占位。
+  for (const b of bindings) {
+    routes.set(key(b.target, b.name), { name: b.name, triggers: new Map() });
+    for (const { wire } of b.triggers) owners.set(wire, b.plugin);
+  }
+  const changes = receiptChanges(owners, receipt, denied);
+  const renamed = [];
+  for (const b of bindings) {
+    const triggers = acceptedTriggers(b, changes, renamed);
+    routes.set(key(b.target, b.wire), { name: b.name, triggers });
+  }
+  return { routes, renamed };
+}
+
+/** 只按本次发出的 (归属, 协议主名, 触发词) 还原，不能凭前缀猜测权限键。 */
 export function acceptCommandCatalog(plan: ReturnType<typeof planCommandCatalog>, receipt) {
-  const moves = Array.isArray(receipt?.renamed) ? receipt.renamed : [];
   const denied = Array.isArray(receipt?.rejected) ? receipt.rejected : [];
   const rejected = [...plan.rejected, ...denied];
   if (denied.some(d => d?.name === '*')) return rejectedCatalog(plan, rejected);
 
-  const routes = new Map<string, { name: string, triggers: Map<string, string> }>();
-  const renamed = [];
-  // 挪到新名后，旧主名不再回落到原分发。另一个有效绑定使用时，以实际绑定为准。
-  for (const b of plan.bindings) routes.set(key(b.target, b.name), { name: b.name, triggers: new Map() });
-  for (const b of plan.bindings) {
-    const triggers = acceptedTriggers(b, moves, denied, renamed);
-    routes.set(key(b.target, b.wire), { name: b.name, triggers });
-  }
-
+  const { routes, renamed } = buildRoutes(plan.bindings, receipt, denied);
   function resolve(target, name, trigger) {
     const route = routes.get(key(target, name));
     if (!route) return undefined;

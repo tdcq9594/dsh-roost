@@ -29,6 +29,30 @@ function fixture(t) {
   return { e, f, c, plan, rows, phases, make, file: ledgerPath(dir), ledger: () => readLedger(ledgerPath(dir)).rows };
 }
 
+test('autotelic_revisit：暂停到期才预占，失败后跳过原群，同种子可在另一已授权群回访', async t => {
+  const { e, f, plan, rows, ledger } = fixture(t);
+  plan.groups.push('second');
+  f.cfg.awake.groups.push({ chatId: 'second', enabled: true });
+  rows.push(...rows.map(r => ({ ...r, chatId: 'second', id: 'second-' + r.id, text: '另群' + r.text })));
+  for (const until of [-1, 0.5, String(f.t), f.t + 1]) {
+    plan.pauseUntil = until;
+    await e.tick();
+    assert.equal(f.calls.length, 0);
+    assert.equal(ledger().length, 1);
+  }
+  plan.pauseUntil = f.t;
+  f.model = () => ({ ok: false });
+  assert.equal((await e.tick()).outcome, 'model_error');
+  assert.equal(e.status().failures, 1);
+  f.t += 61 * 60_000;
+  f.model = () => ({ ok: true, text: '新进展如何？' });
+  assert.equal((await e.tick()).outcome, 'sent');
+  assert.equal(e.status().failures, 0);
+  assert.deepEqual(f.calls.map(r => r.chatId), ['room', 'second']);
+  assert.deepEqual(f.sent.map(r => r.target), ['second']);
+  assert.equal(verifyChain(ledger()).ok, true);
+});
+
 test('autotelic_revisit：心跳根据已立项种子和原群真人观察回访，记账并复盘，重启不重复', async t => {
   const { f, e, ledger, phases, make, rows } = fixture(t);
   rows.push({ ...rows[1], chatId: 'other', text: '跨群' }, { ...rows[1], role: 'bot', text: '机器人' },

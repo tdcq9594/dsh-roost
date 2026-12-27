@@ -22,20 +22,14 @@ function brokerProfileMatches(row, want) {
         return false;
     return row.aliases.some(alias => profileKey(alias) === want);
 }
-function brokerProfileExcluded(r, isForgottenFn) {
-    if (r == null)
-        return true;
-    if (r.noMemory)
-        return true;
-    if (typeof isForgottenFn !== 'function')
-        return false;
-    /** 遗忘名单查询失败时按「已遗忘」排除，与 profiles.render 隐私口径一致 */
-    return brokerDepSafe(() => isForgottenFn(brokerDepText(r.key)) === true, true);
-}
-function brokerProfileMatchRow(r, want, isForgottenFn) {
-    if (brokerProfileExcluded(r, isForgottenFn))
-        return false;
-    return brokerProfileMatches(r, want);
+/** 遗忘名单查询失败时按「已遗忘」排除，与 profiles.render 隐私口径一致。 */
+function profilePermission(isForgotten) {
+    const forgotten = typeof isForgotten === 'function' ? isForgotten : undefined;
+    return (row) => {
+        if (row == null || row.noMemory)
+            return false;
+        return brokerDepSafe(() => forgotten?.(brokerDepText(row.key)) !== true, false);
+    };
 }
 function recentProfiles(profiles) {
     if (typeof profiles?.recent !== 'function')
@@ -48,8 +42,9 @@ export function findBrokerProfile(profilesObj, ownerKey, isForgottenFn) {
     const want = profileKey(ownerKey);
     if (!want)
         return null;
-    const list = recentProfiles(profilesObj);
-    return list.find(row => brokerProfileMatchRow(row, want, isForgottenFn)) ?? null;
+    const canRead = profilePermission(isForgottenFn);
+    const match = recentProfiles(profilesObj).find(row => canRead(row) && brokerProfileMatches(row, want));
+    return match ?? null;
 }
 function personaLimit(cfg) {
     const limit = Number(cfg?.persona?.maxChars);
@@ -58,47 +53,36 @@ function personaLimit(cfg) {
 /** 与主会话同一套人格解析：keywordPick > bySender > byChat > current（personaCfgFor），再叠 getPersonaOverride */
 function brokerPersonaBodyText(e, chatId, senderId) {
     const personaCfg = e.personaCfgFor({ chatId, senderId });
-    const persona = e.personasOf().resolve(chatId, personaCfg) || {};
+    const persona = e.personasOf().resolve(chatId, personaCfg);
     const maxChars = personaLimit(e.cfgOf());
     const override = brokerDepSafe(() => e.memoryOf().getPersonaOverride(chatId, e.aliasesOf(chatId)), '');
     if (typeof override === 'string' && override)
         return `（本群临时人设）\n${override}`;
-    return trimPersonaBody(persona.body, maxChars);
+    return trimPersonaBody(persona?.body, maxChars);
 }
-function brokerProfEnabled(e) {
-    const cfg = e.cfgOf();
-    return cfg?.profiles?.enabled === true;
-}
-function brokerMemClosed(e, chatId) {
-    return e.memoryOff(chatId, e.ownerId()) === true;
-}
-function brokerMemoryOffFlag(e, chatId, senderId) {
-    const sid = senderId || e.ownerId();
-    return e.memoryOff(chatId, sid) === true;
-}
-function brokerOwnerName(e) {
-    const cfg = e.cfgOf();
-    return brokerDepText(cfg?.ownerName || '主人');
-}
-function brokerMoodText(e) {
-    const m = e.moodOf();
-    return brokerDepText(m ? m.text() : '');
-}
-function brokerProfileOf(e, ownerKey) {
-    if (!brokerProfEnabled(e))
-        return null;
-    return findBrokerProfile(e.profilesOf(), ownerKey, e.isForgotten);
-}
-function brokerMemoryOf(e, chatId) {
-    if (brokerMemClosed(e, chatId))
-        return null;
-    return e.memoryOf();
-}
-function brokerRecentChatOf(e, chatId, limit) {
-    if (brokerMemClosed(e, chatId))
-        return [];
-    // listChat 一次取回 chat + bot proactive，由 broker-review 内过滤 digest/占位/角色（避免漏掉 bot 主动话导致复读误判）
-    return e.journalOf().listChat(chatId, limit, e.aliasesOf(chatId));
+/** 直调提供器和上层检查共用同一开关。每次读取时再取当前主人和配置。 */
+function brokerHistoryReaders(e) {
+    const profilesEnabledOf = () => e.cfgOf()?.profiles?.enabled === true;
+    const memoryOffOf = (chatId, senderId) => e.memoryOff(chatId, senderId || e.ownerId()) === true;
+    return {
+        memoryOffOf, profilesEnabledOf,
+        profileOf(ownerKey) {
+            if (!profilesEnabledOf())
+                return null;
+            return findBrokerProfile(e.profilesOf(), ownerKey, e.isForgotten);
+        },
+        memoryOf(chatId) {
+            if (memoryOffOf(chatId))
+                return null;
+            return e.memoryOf();
+        },
+        recentChatOf(chatId, limit) {
+            if (memoryOffOf(chatId))
+                return [];
+            // 保留 bot 主动话，digest、占位和角色仍由 broker-review 过滤。
+            return e.journalOf().listChat(chatId, limit, e.aliasesOf(chatId));
+        },
+    };
 }
 /**
  * brokerReview 依赖闭包工厂（从 apply 抽出便于行为测试；所有数据源经零参 getter 惰性读取，避开 TDZ）。
@@ -106,18 +90,22 @@ function brokerRecentChatOf(e, chatId, limit) {
  */
 export function buildBrokerReviewDeps(env) {
     const e = env || {};
+    const history = brokerHistoryReaders(e);
     return {
         enabledOf: () => e.extPanelOf().enabled(),
         ownerIdOf: () => brokerDepText(e.ownerId()),
-        ownerNameOf: () => brokerOwnerName(e),
-        memoryOffOf: (chatId, senderId) => brokerMemoryOffFlag(e, chatId, senderId),
-        profilesEnabledOf: () => brokerProfEnabled(e),
+        ownerNameOf: () => brokerDepText(e.cfgOf()?.ownerName || '主人'),
+        memoryOffOf: history.memoryOffOf,
+        profilesEnabledOf: history.profilesEnabledOf,
         personaTextOf: (chatId, senderId) => brokerPersonaBodyText(e, chatId, senderId),
-        moodTextOf: () => brokerMoodText(e),
-        profileOf: (ownerKey) => brokerProfileOf(e, ownerKey),
-        memoryOf: (chatId) => brokerMemoryOf(e, chatId),
+        moodTextOf: () => {
+            const mood = e.moodOf();
+            return brokerDepText(mood ? mood.text() : '');
+        },
+        profileOf: history.profileOf,
+        memoryOf: history.memoryOf,
         aliasesOf: (chatId) => e.aliasesOf(chatId),
-        recentChatOf: (chatId, limit) => brokerRecentChatOf(e, chatId, limit),
+        recentChatOf: history.recentChatOf,
         runTurn: (prompt, opts) => e.runTurn(prompt, opts),
         log: e.log,
     };

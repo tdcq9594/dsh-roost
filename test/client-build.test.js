@@ -34,7 +34,7 @@ test('正式 --check 无需 TypeScript，能定位模块、配置、构建脚本
   const manifest = dir('client-src/.build-manifest.json')
   const initial = read(manifest)
   check(dir, 0)
-  for (const name of ['client-src/modules/runtime.mts', 'client-src/client.ts', 'client-src/assembly.mjs',
+  for (const name of ['client-src/modules/runtime.mts', 'client-src/client.ts', 'client-src/assembly.mjs', 'client-src/compile.mjs',
     'client-src/globals.d.ts', 'tsconfig.client.json', 'scripts/build-ts.mjs', 'client/client.js']) {
     const path = dir(name)
     const before = read(path)
@@ -108,4 +108,36 @@ test('模块修改直接进入工厂且保留模板空格，独立类型错误�
   writeFileSync(b, 'const value = 2\nexport { value }\n')
   assert.throws(compile, /client\.ts.*TS2451/)
   assert.equal(read(entry), original)
+})
+
+test('装配区分入口登记与模块依赖，同时报告未登记、重复和缺失的模块', t => {
+  const { entry, b } = fixture(t)
+  const original = read(entry)
+  const assemble = () => assembleClient(entry)
+  writeFileSync(entry, original.replace("import './modules/b.mjs'", "import './modules/a.mjs'\nimport './modules/missing.mjs'"))
+  assert.throws(assemble, /未登记：b\.mts，重复或不存在：a\.mts,missing\.mts/)
+  writeFileSync(entry, original)
+  writeFileSync(b, "import './a.mjs'\nexport {}\n")
+  assert.throws(assemble, /同名具名/)
+  writeFileSync(b, "import * as api from './a.mjs'\nexport { api }\n")
+  assert.throws(assemble, /同名具名/)
+  writeFileSync(b, "export { value } from './a.mjs'\n")
+  assert.throws(assemble, /缺少末尾具名导出/)
+  writeFileSync(b, 'const other = 2\nexport { other as alias }\n')
+  assert.throws(assemble, /同名具名/)
+})
+
+test('编译仅接受单个字面量 react，嵌入模板表达式的加载也要检查', t => {
+  const { dir, a } = fixture(t)
+  // 专门让不同参数形态通过夹具的类型层，以检查实际生成的 JS。
+  writeFileSync(dir('client-src/globals.d.ts'), 'declare function require(...args: unknown[]): unknown\n')
+  const compile = expression => {
+    writeFileSync(a, "const id = 'react'\nconst value = " + expression + "\nexport { value }\n")
+    return compileClient(dir('.'))
+  }
+  assert.match(compile("require('react')"), /require\('react'\)/)
+  for (const call of ["require('other')", "require('react', 1)", 'require()', '`x${require(id)}`']) {
+    assert.throws(() => compile(call), /只允许加载宿主 react/, call)
+  }
+  assert.throws(() => compile('import(id)'), /禁止动态 import/)
 })

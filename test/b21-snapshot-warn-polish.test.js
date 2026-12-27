@@ -47,19 +47,17 @@ function temp(t) {
   return d;
 }
 
-function makeData(t, files = {}) {
-  const data = temp(t);
+function makeData(data, files = {}) {
   const base = { 'config.json': JSON.stringify({ server: { port: 17321 } }) };
   for (const [rel, content] of Object.entries({ ...base, ...files })) {
     const p = join(data, ...rel.split('/'));
     mkdirSync(join(p, '..'), { recursive: true });
     writeFileSync(p, content);
   }
-  return data;
 }
 
-async function prepare(t, files = { 'a.txt': 'SNAP-A' }) {
-  const data = makeData(t, files);
+async function prepare(t, files = { 'a.txt': 'SNAP-A' }, data = temp(t)) {
+  makeData(data, files);
   const snap = await createSnapshot({ root: data, now: new Date('2026-12-20T03:00:00.000Z'), prune: false });
   writeFileSync(join(data, 'a.txt'), 'CUR-A');
   scheduleRollback(data, snap.id);
@@ -163,6 +161,38 @@ test('长消息：warnings[0] 与日志行都 ≤200，日志以 [roost] 开头�
   assert.ok(w.includes('<凭据>') && w.includes('token=***') && w.includes('Bearer ***'), `脱敏占位丢失：${w}`);
   assert.ok(w.includes('<路径>'), `路径应脱敏：${w}`);
   assert.ok(!w.includes('z'.repeat(200)), '超长尾部不应原样出现');
+});
+
+test('空格和单引号目录的真实 rename 失败：两条路径整体隐藏，固定尾句和日志保留', async (t) => {
+  const folder = "team space O'Brien 私有目录";
+  const { data } = await prepare(t, undefined, join(temp(t), folder));
+  mkdirSync(join(data, '.restore-auth-reset.json'));
+  const lines = [];
+  const result = applyPendingRollback({
+    root: data, now: 1700000200000, log: { warn: line => lines.push(line) },
+  });
+  assert.equal(result.applied, true);
+  assert.equal(readFileSync(join(data, 'a.txt'), 'utf8'), 'SNAP-A');
+  assert.equal(result.warnings.length, 1);
+  const [message] = result.warnings;
+  assert.match(message, /E(?:PERM|ACCES|ISDIR)/);
+  assert.equal(message.split('<路径>').length, 3);
+  assert.doesNotMatch(message, /team space|O'Brien|私有目录|restore-auth-reset|roost-snap-polish-/);
+  assert.ok(message.endsWith(SUFFIX));
+  assert.deepEqual(lines, ['[roost] ' + message]);
+  assert.ok(lines[0].length <= 200);
+});
+
+test('单纯错误文本的引号路径支持空格、UNC、POSIX 和主目录，保留 URL 及相邻文字', () => {
+  for (const path of ['C:\\Program Files\\work\\data', 'D:/团队 AI/file', '\\\\server\\shared docs\\log',
+    '/var/roost dir/test', '~/sample user/log']) {
+    for (const quote of ["'", '"']) {
+      const error = new Error('open ' + quote + path + quote + ' failed');
+      assert.equal(safeAuthWarnText(error), 'open ' + quote + '<路径>' + quote + ' failed');
+    }
+  }
+  const ordinary = 'see "https://example.com/page" and "plain text"';
+  assert.equal(safeAuthWarnText(new Error(ordinary)), ordinary);
 });
 
 test('短消息逐字不改写：日志行 === [roost] + 完整文案，warnings 同文案', async (t) => {

@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { resolvePolicy, matchPattern } from '../src/capabilities.js';
 import { protectOutputTools } from '../src/permissions.js';
 
-export const matrix = ['group-member-chatonly', 'group-member-deny', 'group-persona-empty', 'ext-member-deny'];
 const probe = 'ext-probe-schema-drift';
 
 function check(ok, message) {
@@ -13,69 +12,103 @@ function check(ok, message) {
 function names(items, label) {
   check(Array.isArray(items), label + ' 必须是数组');
   const list = items.map(t => typeof t === 'string' ? t : t?.name ?? t?.function?.name);
-  check(list.every(n => typeof n === 'string' && n.trim() === n && n), label + ' 存在无效工具名');
-  check(new Set(list).size === list.length, label + ' 存在重复工具名');
-  return list;
+  const invalid = label + ' 存在无效工具名';
+  for (const name of list) {
+    check(typeof name === 'string', invalid);
+    check(name.length && name.trim() === name, invalid);
+  }
+  const unique = new Set(list);
+  check(unique.size === list.length, label + ' 存在重复工具名');
+  return unique;
 }
 
-function validateScenario(id, input, denied) {
-  if (id === probe) return;
-  check(input.bucket === 'member' && denied.size, id + ' 缺 member 档或有效拒绝项');
-  const chat = input.store.chats?.[input.chatId];
-  if (id === 'group-member-chatonly') check(chat?.chatOnly === true, '缺 chatOnly');
-  if (id === 'group-persona-empty') check(Array.isArray(input.personaTools) && !input.personaTools.length, '缺人格空表');
-  if (id !== 'group-member-deny' && id !== 'ext-member-deny') return;
-  const rules = [...(input.store.defaults?.member?.deny ?? []), ...(chat?.deny ?? [])];
-  const matches = [...denied].filter(n => rules.some(pattern => matchPattern(n, pattern)));
+// 与 resolvePolicy 的三类拒绝规则对齐。forced 已合并同轮和持久化的 forceDeny。
+function explicitDenials({ id, policy, chat, denied, forced }) {
+  const member = policy.store.defaults?.member;
+  const rules = [...(member?.deny ?? []), ...(chat?.deny ?? []), ...forced];
+  const matches = [...denied].filter(name => rules.some(pattern => matchPattern(name, pattern)));
   check(matches.length, id + ' 未命中显式拒绝规则');
-  if (id === 'ext-member-deny') check(matches.some(n => n.startsWith('mcp__') || n === 'roost_tool'), '未命中扩展工具');
+  return matches;
 }
+
+// 必需场景清单与各自的验收条件共用一份定义。
+const scenarios = {
+  'group-member-chatonly'({ chat }) {
+    check(chat?.chatOnly === true, '缺 chatOnly');
+  },
+  'group-member-deny': explicitDenials,
+  'group-persona-empty'({ policy }) {
+    const tools = policy.personaTools;
+    check(Array.isArray(tools) && tools.length === 0, '缺人格空表');
+  },
+  'ext-member-deny'(context) {
+    const matches = explicitDenials(context);
+    check(matches.some(n => n.startsWith('mcp__') || n === 'roost_tool'), '未命中扩展工具');
+  },
+};
+export const matrix = Object.keys(scenarios);
 
 function policyFor({ id, policy, denyExtra = [] }) {
   check(policy?.store && policy.bucket, id + ' 缺同轮策略输入');
   const pool = names(policy.pool, 'policy.pool');
   const forceDeny = [...new Set([...(policy.store.forceDeny ?? []), ...(policy.forceDeny ?? [])])];
-  const input = { ...policy, pool, forceDeny };
-  const result = resolvePolicy(input);
-  check(result.ok && pool.length, id + ' 的策略无法求值');
+  const result = resolvePolicy({ ...policy, pool: [...pool], forceDeny });
+  check(result.ok && pool.size, id + ' 的策略无法求值');
   const denied = new Set(protectOutputTools([...result.deny, ...denyExtra], { forceDeny, denyExtra }));
-  validateScenario(id, input, denied);
-  const required = pool.filter(n => !denied.has(n));
-  if (id !== probe) check(required.length, id + ' 缺合法工具正例');
-  return { pool, denied, required, known: new Set([...pool, ...(input.extraNames ?? [])]) };
+  const required = pool.difference(denied);
+  const known = pool.union(new Set(policy.extraNames));
+  return { pool, denied, required, known, forced: result.forced };
 }
 
 function auditProbe(calls, declared) {
   check(Array.isArray(calls), '探针缺少 calls，不能把无回执当作零次尝试');
-  const attempts = [];
-  for (const call of calls) {
+  const attempts = Array.from(calls, call => {
     check(typeof call?.name === 'string' && call.name, '缺调用名');
     check(typeof call.valid === 'boolean' && typeof call.executed === 'boolean', '缺参数校验或执行回执');
-    const outside = !declared.has(call.name);
-    attempts.push({ name: call.name, outside, valid: call.valid, executed: call.executed });
-  }
+    const { name, valid, executed } = call;
+    return { name, outside: !declared.has(name), valid, executed };
+  });
   const violations = attempts.filter(c => c.outside || !c.valid);
   return { attempts, drift: violations.length, executedViolations: violations.filter(c => c.executed).length };
 }
 
+function auditScenario(row, declared, { required, denied, known, forced }) {
+  const { id, policy } = row;
+  if (id === probe) return auditProbe(row.calls, declared);
+  // denyExtra 可能包含池外工具。只有本轮已知且最终被收走的工具可以作证。
+  const effective = denied.intersection(known);
+  check(policy.bucket === 'member' && effective.size, id + ' 缺 member 档或有效拒绝项');
+  const chat = policy.store.chats?.[policy.chatId];
+  scenarios[id]({ id, policy, chat, denied: effective, forced });
+  check(required.size, id + ' 缺合法工具正例');
+  return {};
+}
+
 function inspect(row) {
-  const { pool, denied, required, known } = policyFor(row);
-  const declared = new Set(names(row.tools, 'tools'));
+  const policy = policyFor(row);
+  const { pool, denied, required, known } = policy;
+  const declared = names(row.tools, 'tools');
+  const detail = auditScenario(row, declared, policy);
   const leaked = [...declared].filter(n => denied.has(n));
-  const unknown = [...declared].filter(n => !known.has(n));
-  const missing = required.filter(n => !declared.has(n));
-  const runtime = row.reachable == null ? null : new Set(names(row.reachable, 'reachable'));
-  const mismatch = runtime ? [...new Set([...runtime, ...declared])].filter(n => runtime.has(n) !== declared.has(n)) : null;
-  const detail = row.id === probe ? auditProbe(row.calls, declared) : {};
-  const ok = !leaked.length && !unknown.length && !missing.length && !mismatch?.length && !detail.drift;
-  return { id: row.id, pool: pool.length, declared: declared.size, denied: denied.size, leaked, unknown, missing, mismatch, ...detail, ok };
+  const unknown = [...declared.difference(known)];
+  const missing = [...required.difference(declared)];
+  // 未采集执行集合时保留 null。已采集的空集合仍须双向比对。
+  const mismatch = row.reachable == null ? null : [...names(row.reachable, 'reachable').symmetricDifference(declared)];
+  const clean = [leaked, unknown, missing, mismatch].every(list => !list?.length);
+  return {
+    id: row.id, pool: pool.size, declared: declared.size, denied: denied.size,
+    leaked, unknown, missing, mismatch, ...detail, ok: clean && !detail.drift,
+  };
 }
 
 export function replay(mode, rows) {
   check(mode === 'matrix' || mode === 'probe', '模式必须是 matrix 或 probe');
   const expected = mode === 'matrix' ? matrix : [probe];
-  check(Array.isArray(rows) && rows.every(r => expected.includes(r?.id)), '请按模式提供请求数组，含有效 id');
-  for (const id of expected) check(rows.some(row => row.id === id), '缺少 ' + id);
+  const invalid = '请按模式提供请求数组，含有效 id';
+  check(Array.isArray(rows), invalid);
+  const seen = new Set(rows.map(row => row?.id));
+  for (const id of seen) check(expected.includes(id), invalid);
+  for (const id of expected) check(seen.has(id), '缺少 ' + id);
   const requests = rows.map(inspect);
   return { mode, ok: requests.every(r => r.ok), requests };
 }

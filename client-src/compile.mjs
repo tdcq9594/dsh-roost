@@ -16,24 +16,30 @@ function readConfig(root) {
   return config
 }
 
-// 第二次编译只看工厂内的实际作用域，能抓到跨模块重名、初始化顺序和入口接线错误。
-// 不写中间 TS，失败时也不允许旧 JS 冒充本轮产物。
-function emitScript(config, entry, text) {
-  const options = { ...config.options, noEmit: false, noEmitOnError: true }
+// 读入口时使用装配源码，声明文件和标准库仍交给 tsc。读写使用同一套路径规则。
+function factoryHost(options, entry, text) {
   const host = ts.createCompilerHost(options)
   const read = host.readFile
   const canonical = path => host.getCanonicalFileName(resolve(path))
   const key = canonical(entry)
   host.readFile = path => canonical(path) === key ? text : read(path)
+  return { host, canonical }
+}
+
+// 在合并作用域内检查重名和初始化顺序。仅接收预期路径的单脚本，不回读磁盘旧产物。
+function emitScript(config, entry, text) {
+  const options = { ...config.options, noEmit: false, noEmitOnError: true }
+  const { host, canonical } = factoryHost(options, entry, text)
   const types = config.fileNames.filter(path => path.endsWith('.d.ts'))
   const program = ts.createProgram([entry, ...types], options, host)
-  const outputs = new Map()
-  const result = program.emit(undefined, (name, js) => outputs.set(canonical(name), js))
+  const expected = canonical(join(options.outDir, 'client.js'))
+  let script
+  const result = program.emit(undefined, (name, js) => {
+    if (canonical(name) !== expected) throw Error('面板应只生成 client/client.js，实际生成：' + name)
+    script = js
+  })
   assertClean(result.diagnostics)
-  const script = outputs.get(canonical(join(options.outDir, 'client.js')))
-  if (result.emitSkipped || outputs.size !== 1 || !script) {
-    throw Error('面板应只生成 client/client.js，实际生成：' + [...outputs.keys()].join())
-  }
+  if (result.emitSkipped || !script) throw Error('面板未生成 client/client.js')
   return script
 }
 
@@ -45,12 +51,16 @@ function cleanScript(script) {
   return script.split('\n').map((s, i) => protectedLines.has(i) ? s : s.trimEnd()).join('\n')
 }
 
+function literalModuleName(args) {
+  if (args.length !== 1) return
+  const [target] = args
+  return ts.isStringLiteral(target) ? target.text : undefined
+}
+
 function checkLoad({ expression, arguments: args }) {
   if (expression.kind === ts.SyntaxKind.ImportKeyword) throw Error('面板禁止动态 import')
   if (!ts.isIdentifier(expression) || expression.text !== 'require') return
-  if (args.length !== 1 || !ts.isStringLiteral(args[0]) || args[0].text !== 'react') {
-    throw Error('面板只允许加载宿主 react')
-  }
+  if (literalModuleName(args) !== 'react') throw Error('面板只允许加载宿主 react')
 }
 
 export function compileClient(root) {

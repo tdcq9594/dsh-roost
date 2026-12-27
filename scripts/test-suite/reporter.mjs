@@ -3,11 +3,16 @@ import { relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { spec } from 'node:test/reporters';
 
-function caseResult({ file, line, column, name, details }, failed) {
-  return {
+const outcomes = new Set(['test:pass', 'test:fail']);
+const totalMessage = /^(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) [\d.]+$/;
+
+function recordCase(cases, { type, data }) {
+  if (data.skip || data.todo) return;
+  const { file, line, column, name, details } = data;
+  cases.push({
     file: file ? relative(process.cwd(), file).replaceAll('\\', '/') : '(runner)',
-    line, column, name, ms: details.duration_ms, failed,
-  };
+    line, column, name, ms: details.duration_ms, failed: type === 'test:fail',
+  });
 }
 
 // Keep stdout available for ordinary output, including assertion diagnostics.
@@ -16,20 +21,18 @@ async function* collect(events) {
   const cases = [];
   const destination = process.env.SUITE_RESULT;
   for await (const event of events) {
-    const { type, data } = event;
-    if (type === 'test:summary') {
-      writeFileSync(destination, JSON.stringify({ success: data.success, counts: data.counts, cases }));
+    if (outcomes.has(event.type)) recordCase(cases, event);
+    if (event.type === 'test:summary') {
+      const { success, counts } = event.data;
+      writeFileSync(destination, JSON.stringify({ success, counts, cases }));
     }
-    if (type === 'test:pass' || type === 'test:fail') {
-      if (!data.skip && !data.todo) cases.push(caseResult(data, type === 'test:fail'));
-    }
-    if (type === 'test:diagnostic' && isTotal(data)) continue;
-    yield event;
+    if (!isTotal(event)) yield event;
   }
 }
 
-function isTotal({ nesting, message }) {
-  return nesting === 0 && /^(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) [\d.]+$/.test(message);
+function isTotal({ type, data }) {
+  if (type !== 'test:diagnostic') return false;
+  return data.nesting === 0 && totalMessage.test(data.message);
 }
 
 export default async function* report(events) {

@@ -10,22 +10,23 @@
  */
 export async function fetchOnlineMediaIds(ch: any, { maxPages = 20 }: any = {}) {
   if (typeof ch?.listImages !== 'function') return incomplete(0, '当前通道不支持查官方素材池');
+  const first = await readImagePage(ch, '');
+  if (!first.page) return incomplete(0, first.error);
+  const remaining = firstPageQuota(first.page.remaining);
   const alive = new Set<string>();
+  let cursor = collectPage(alive, first.page);
   const seen = new Set<string>();
-  let cursor = '';
-  let remaining: number | null = null;
-  for (let pages = 0; ; pages++) {
-    const { page, error } = await readImagePage(ch, cursor);
-    if (!page) return incomplete(pages, error);
-    if (pages === 0) remaining = firstPageQuota(page.remaining);
-    collectIds(alive, page.images);
-    cursor = String(page.nextCursor ?? '').trim();
-    if (!cursor) return { ok: true, alive, remaining, pages: pages + 1, message: '' };
-    if (seen.has(cursor) || pages + 1 >= maxPages) {
-      return incomplete(pages + 1, '素材池分页异常（游标重复或页数过多）');
-    }
+  let pages = 1;
+  while (cursor) {
+    // 到达上限但末页没有后续游标时仍算完整。失败只统计已读成功的页数。
+    if (seen.has(cursor) || pages >= maxPages) return incomplete(pages, '素材池分页异常（游标重复或页数过多）');
     seen.add(cursor);
+    const next = await readImagePage(ch, cursor);
+    if (!next.page) return incomplete(pages, next.error);
+    cursor = collectPage(alive, next.page);
+    pages++;
   }
+  return { ok: true, alive, remaining, pages, message: '' };
 }
 
 function incomplete(pages: number, message: string) {
@@ -48,12 +49,24 @@ function firstPageQuota(raw: unknown) {
   return Number.isFinite(quota) ? quota : null;
 }
 
-function collectIds(alive: Set<string>, images: any) {
-  if (!Array.isArray(images)) return;
-  for (const image of images) {
-    const id = String(image?.imageId ?? '').trim();
+// 零可以是有效编号，只有 null / undefined 表示缺值。
+function mediaText(value: unknown) {
+  return String(value ?? '');
+}
+
+function collectPage(alive: Set<string>, page: any) {
+  const { images } = page;
+  for (const image of Array.isArray(images) ? images : []) {
+    const id = mediaText(image?.imageId).trim();
     if (id) alive.add(id);
   }
+  return mediaText(page.nextCursor).trim();
+}
+
+function canReconcile(gallery: any, alive: any) {
+  if (typeof gallery?.onlineRows !== 'function') return false;
+  if (typeof gallery.dropRemote !== 'function') return false;
+  return alive instanceof Set;
 }
 
 /**
@@ -63,12 +76,12 @@ function collectIds(alive: Set<string>, images: any) {
  * `#N 的线上副本已不在（可能被清空/过期）`。返回清掉的条数。
  */
 export function reconcileOnlineMedia(galleryApi: any, alive: any, log: any = null) {
-  if (!galleryApi || typeof galleryApi.onlineRows !== 'function' || typeof galleryApi.dropRemote !== 'function') return 0;
-  if (!(alive instanceof Set)) return 0;
+  if (!canReconcile(galleryApi, alive)) return 0;
   let dropped = 0;
   for (const row of galleryApi.onlineRows()) {
-    if (!row?.imageId || alive.has(row.imageId)) continue;
-    galleryApi.dropRemote(row.imageId);
+    const id = row?.imageId;
+    if (!id || alive.has(id)) continue;
+    galleryApi.dropRemote(id);
     dropped += 1;
     log?.warn?.(`#${row.seq} 的线上副本已不在（可能被清空/过期），已清掉映射`);
   }
@@ -116,6 +129,12 @@ async function probeChannel(listImagesOf: any) {
   }
 }
 
+// 权限错误优先于同一响应里的成功标志或 404 文案。
+function deleteDenied(code: string, message: string) {
+  if (code === 'NO_SCOPE') return true;
+  return /拒绝删除非本进程|非本进程上传|NO_SCOPE|没有\s*manage|缺\s*manage/i.test(message);
+}
+
 /**
  * 面板删官方素材的结果该不该清本地映射：
  *   · 成功，或框架明确说「素材列表里没有」（已删/已过期/404）→ 该清；
@@ -123,10 +142,9 @@ async function probeChannel(listImagesOf: any) {
  */
 export function mediaDeleteDropsRemote(r: any) {
   if (!r) return false;
-  const code = String(r.code ?? '').toUpperCase();
-  const msg = String(r.message ?? '');
-  if (/拒绝删除非本进程|非本进程上传|NO_SCOPE|没有\s*manage|缺\s*manage/i.test(msg)) return false;
-  if (code === 'NO_SCOPE') return false;
+  const code = mediaText(r.code).toUpperCase();
+  const msg = mediaText(r.message);
+  if (deleteDenied(code, msg)) return false;
   if (r.ok === true) return true;
   if (code === 'NOT_FOUND') return true;
   return /素材列表里没有|已删除|已过期|not\s*found|\b404\b/i.test(msg);

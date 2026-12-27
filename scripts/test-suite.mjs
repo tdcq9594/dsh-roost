@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { listTests, DEFAULT_TIMEOUT } from './test-affected.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
+const SIGNAL_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129, SIGBREAK: 131 };
+const MAX_TIMER_MS = 2 ** 31 - 1;
 // D6 首次采样的重文件（毫秒，已扣除修掉的等待）。本机报告可覆盖，新增文件不会被过滤。
 const SEED = {
   'test/routes.test.js': 23800, 'test/sandbox.test.js': 13300,
@@ -21,23 +23,32 @@ const SEED = {
 };
 
 function positive(value, key) {
-  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw Error(key + ' 需要正整数');
-  return Number(value);
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || !/^[1-9]\d*$/.test(value)) throw Error(key + ' 需要正整数');
+  return n;
 }
 
 function weight(file, timings) {
-  const ms = timings[file] ?? SEED[file] ?? 500;
+  const estimate = SEED[file] ?? 500;
+  const ms = timings[file] ?? estimate;
   if (!Number.isFinite(ms) || ms <= 0) throw Error('无效耗时：' + file);
   return { file, ms };
 }
 
-// Longest processing time first. Sort inputs so identical manifests give identical shards.
-export function partition(files, count, timings = {}) {
-  if (!Number.isInteger(count) || count < 1 || count > files.length) throw Error('分片数必须在 1 和文件数之间');
-  const shards = Array.from({ length: count }, () => ({ files: [], ms: 0 }));
+// Break ties by path, then by the original shard order.
+const lighterShard = (first, next) => first.ms <= next.ms ? first : next;
+
+function schedule(files, timings) {
   const weighted = [...files].sort().map(file => weight(file, timings));
-  for (const { file, ms } of weighted.sort((a, b) => b.ms - a.ms)) {
-    const shard = shards.reduce((a, b) => a.ms <= b.ms ? a : b);
+  return weighted.sort((a, b) => b.ms - a.ms);
+}
+
+export function partition(files, count, timings = {}) {
+  const validCount = Number.isInteger(count) && count >= 1;
+  if (!validCount || count > files.length) throw Error('分片数必须在 1 和文件数之间');
+  const shards = Array.from({ length: count }, () => ({ files: [], ms: 0 }));
+  for (const { file, ms } of schedule(files, timings)) {
+    const shard = shards.reduce(lighterShard);
     shard.files.push(file);
     shard.ms += ms;
   }
@@ -46,16 +57,18 @@ export function partition(files, count, timings = {}) {
 
 function readTimings(file) {
   if (!file) return {};
-  const { timings } = JSON.parse(readFileSync(file, 'utf8'));
-  if (!timings || Array.isArray(timings) || typeof timings !== 'object') throw Error('报告缺少 timings');
+  const timings = JSON.parse(readFileSync(file, 'utf8'))?.timings;
+  if (Object.prototype.toString.call(timings) !== '[object Object]') throw Error('报告缺少 timings');
   return timings;
 }
 
 function selectFiles(positionals, all) {
   if (!positionals.length) return all;
-  const files = new Set(positionals.map(p => p.replaceAll('\\', '/')));
-  for (const file of files) if (!all.includes(file)) throw Error('未知测试文件：' + file);
-  return [...files];
+  const known = new Set(all);
+  const files = [...new Set(positionals.map(p => p.replaceAll('\\', '/')))];
+  const unknown = files.find(file => !known.has(file));
+  if (unknown !== undefined) throw Error('未知测试文件：' + unknown);
+  return files;
 }
 
 function selectShard(shard, files, timings) {
@@ -66,26 +79,29 @@ function selectShard(shard, files, timings) {
 }
 
 const cli = {
-  jobs: { type: 'string' }, shard: { type: 'string' }, timings: { type: 'string' },
-  report: { type: 'string' }, repeat: { type: 'string' }, list: { type: 'boolean' },
-  'file-timeout': { type: 'string' },
+  jobs: { type: 'string', default: String(Math.max(1, Math.min(8, availableParallelism() - 1))) },
+  shard: { type: 'string', default: '1/1' },
+  repeat: { type: 'string', default: '1' },
+  'file-timeout': { type: 'string', default: String(DEFAULT_TIMEOUT) },
+  timings: { type: 'string' }, report: { type: 'string' }, list: { type: 'boolean' },
 };
 
 export function plan(argv, all) {
   const { values: opts, positionals } = parseArgs({ args: argv, allowPositionals: true, options: cli });
-  const jobs = positive(opts.jobs ?? Math.max(1, Math.min(8, availableParallelism() - 1)), '--jobs');
-  const repeat = positive(opts.repeat ?? 1, '--repeat');
-  const fileTimeout = positive(opts['file-timeout'] ?? DEFAULT_TIMEOUT, '--file-timeout');
-  if (fileTimeout > 2147483647) throw Error('--file-timeout 超出计时器范围');
-  const shard = opts.shard ?? '1/1';
-  const selected = selectShard(shard, selectFiles(positionals, all), readTimings(opts.timings));
-  return { ...selected, jobs, repeat, shard, list: opts.list, report: opts.report, timeout: DEFAULT_TIMEOUT, fileTimeout };
+  const { shard, list, report } = opts;
+  const jobs = positive(opts.jobs, '--jobs');
+  const repeat = positive(opts.repeat, '--repeat');
+  const fileTimeout = positive(opts['file-timeout'], '--file-timeout');
+  if (fileTimeout > MAX_TIMER_MS) throw Error('--file-timeout 超出计时器范围');
+  const files = selectFiles(positionals, all);
+  const selected = selectShard(shard, files, readTimings(opts.timings));
+  return { ...selected, jobs, repeat, shard, list, report, timeout: DEFAULT_TIMEOUT, fileTimeout };
 }
 
 export async function execute(options) {
   const controller = new AbortController();
   const stop = signal => controller.abort(Object.assign(new Error(signal), { signal }));
-  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'];
+  const signals = Object.keys(SIGNAL_CODES);
   for (const signal of signals) process.on(signal, stop);
   try {
     return await executeSuite({ fileTimeout: options.timeout, ...options }, ROOT, controller);
@@ -109,6 +125,6 @@ async function main() {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(error => {
     console.error('[suite]', error);
-    process.exitCode = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129, SIGBREAK: 131 }[error.signal] ?? 2;
+    process.exitCode = SIGNAL_CODES[error.signal] ?? 2;
   });
 }

@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
 
+const emptyCounts = { tests: 0, failed: 0, passed: 0, cancelled: 0, skipped: 0, todo: 0, topLevel: 0, suites: 0 };
+
 function loadResult(path) {
   try {
     return JSON.parse(readFileSync(path, 'utf8'));
@@ -24,47 +26,61 @@ export function fileResult(file, path, exit, ms) {
   return { ...result, info };
 }
 
-function addCases(history, failures, slow, cases) {
+function recordCases({ cases, info }, history, slow) {
+  const failures = [];
   for (const { file, line, column, name, ms, failed } of cases) {
     const id = [file, line, column, name].join(':');
-    if (!history.has(id)) history.set(id, { pass: 0, fail: 0 });
-    history.get(id)[failed ? 'fail' : 'pass']++;
-    if (failed) failures.push(id);
+    const tally = history.get(id) ?? { pass: 0, fail: 0 };
+    if (failed) {
+      tally.fail++;
+      failures.push(id);
+    } else {
+      tally.pass++;
+    }
+    history.set(id, tally);
     slow.push({ file, line, name, ms });
   }
+  // A file-level failure may have no corresponding test:fail event.
+  if (!failures.length && info.status !== 'passed') failures.push(info.file);
+  return failures;
 }
 
-function addCounts(counts, result) {
-  for (const key of Object.keys(counts)) counts[key] += result.counts?.[key] ?? 0;
-  // A crash, empty file or hard timeout can precede the node:test summary.
-  if (result.info.status === 'passed' || result.counts?.failed || result.counts?.cancelled) return;
-  counts.tests++;
-  counts.topLevel++;
-  counts.failed++;
+function addCounts(totals, result) {
+  const counts = { ...emptyCounts, ...result.counts };
+  for (const key of Object.keys(totals)) totals[key] += counts[key];
+  // Count a missing file failure once, without duplicating node:test's own counts.
+  if (result.info.status === 'passed') return;
+  if (counts.failed || counts.cancelled) return;
+  totals.tests++;
+  totals.topLevel++;
+  totals.failed++;
 }
 
 export function roundReport(results, history, wallMs) {
-  const counts = { tests: 0, failed: 0, passed: 0, cancelled: 0, skipped: 0, todo: 0, topLevel: 0, suites: 0 };
+  const counts = { ...emptyCounts };
   const slow = [];
-  const failures = [];
-  const files = results.map(r => r.info);
-  for (const result of results) {
-    addCounts(counts, result);
-    const previous = failures.length;
-    addCases(history, failures, slow, result.cases);
-    if (result.info.status !== 'passed' && previous === failures.length) failures.push(result.info.file);
-  }
+  for (const result of results) addCounts(counts, result);
+  const files = results.map(result => result.info);
+  const failures = results.flatMap(result => recordCases(result, history, slow));
+  const timings = Object.fromEntries(files.map(({ file, ms }) => [file, ms]));
+  const slowest = slow.sort((a, b) => b.ms - a.ms).slice(0, 20);
   return {
     ok: counts.tests > 0 && !failures.length, counts, wallMs, failures, files,
-    timings: Object.fromEntries(files.map(({ file, ms }) => [file, ms])),
-    fileProcessesMeasured: files.length, slowest: slow.sort((a, b) => b.ms - a.ms).slice(0, 20),
+    timings, fileProcessesMeasured: files.length, slowest,
   };
 }
 
+function averageTimings(files, runs) {
+  const timings = {};
+  for (const file of files) {
+    const sum = runs.reduce((total, run) => total + run.timings[file], 0);
+    timings[file] = Math.round(sum / runs.length);
+  }
+  return timings;
+}
+
 export function suiteReport(options, runs, history) {
-  const timings = Object.fromEntries(options.files.map(file => [
-    file, Math.round(runs.reduce((sum, r) => sum + r.timings[file], 0) / runs.length),
-  ]));
+  const timings = averageTimings(options.files, runs);
   const flakes = [...history].filter(([, x]) => x.fail && x.pass).map(([id, x]) => ({ id, ...x }));
   return {
     node: process.version, zone: Intl.DateTimeFormat().resolvedOptions().timeZone,

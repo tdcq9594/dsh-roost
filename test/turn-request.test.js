@@ -11,6 +11,26 @@ function fixture(t) {
   return { dir, f: controlledFixture(dir) };
 }
 
+test('pluginCall：滚动小时和日上限先允许最后一笔，命中上限时仍优先回放、判冲突或冷却', async t => {
+  for (const [limit, age] of [[12, 0], [96, 2 * 3_600_000]]) {
+    const { dir, f } = fixture(t);
+    const rows = Array.from({ length: limit - 1 }, (_, i) => ({
+      key: 'k' + i, room: 'r' + i, source: 's' + i, at: f.t - age, state: 'skipped', status: 200,
+    }));
+    writeFileSync(join(dir, 'turn.json'), JSON.stringify(rows));
+    f.model = () => ({ ok: true, text: '<<skip>>' });
+    assert.equal((await f.ask()).body.state, 'skipped');
+    assert.equal((await f.ask()).body.replay, true);
+    assert.equal((await f.ask({ reason: '不同原因' })).body.error, 'conflict');
+    const next = { requestId: 'next', context: '新背景' };
+    assert.equal((await f.ask(next)).body.error, 'cooldown');
+    f.t += 600_000;
+    assert.deepEqual(await f.ask(next), { status: 429, body: { ok: false, error: 'rate_limited' } });
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.sent.length, 0);
+  }
+});
+
 test('pluginCall：无工具单轮、主动发送、计入插话、同号同内容重启幂等', async t => {
   const { dir, f } = fixture(t);
   assert.deepEqual((await f.ask()).body, { ok: true, state: 'sent' });

@@ -24,6 +24,30 @@ function fixture() {
   return { speaker, create, tool, events, cfg: () => cfg, saves: () => saves, advance: () => { now += 61_000; } };
 }
 
+test('group_settings：拒绝越权先于验参和读盘，同一实例保存失败不占冷却', async () => {
+  const f = fixture();
+  let reads = 0, writes = 0;
+  const tool = f.create({
+    read: () => { reads++; return f.cfg(); },
+    save: next => {
+      if (++writes === 1) throw Error('write failed');
+      Object.assign(f.cfg(), next);
+    },
+  })('room', () => f.speaker);
+  f.speaker.bucket = 'member';
+  assert.equal((await tool.execute([])).code, 'forbidden');
+  f.speaker.bucket = 'owner';
+  assert.equal((await tool.execute([])).code, 'invalid');
+  assert.equal(reads, 0);
+  const update = () => tool.execute({ interjectChance: 0 });
+  assert.equal((await update()).code, 'storage_error');
+  assert.equal(resolvePolicy(f.cfg(), 'room').interjectChance, 1);
+  assert.equal((await update()).code, 'updated');
+  assert.equal(resolvePolicy(f.cfg(), 'room').interjectChance, 0);
+  assert.equal(writes, 2);
+  assert.equal(reads, 2);
+});
+
 test('group_settings：真判定器即时读新值，保留其他覆盖、pending、quiet 和 pace', async () => {
   const f = fixture();
   const chat = { kind: 'group', chatId: 'room' };

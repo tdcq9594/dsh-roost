@@ -1,5 +1,14 @@
 import { pickPersonaId } from './personas.js';
 
+/** 会话键的旧约定把空值、0 和 false 视为空键。人格值只在 null/undefined 时取空串。 */
+function sessionText(value: unknown) {
+  return String(value || '').trim();
+}
+
+function personaText(value: unknown) {
+  return String(value ?? '').trim();
+}
+
 /**
  * 009（002 ⑤-2）：换人格后是否需要清掉该会话的 DSH 会话映射（纯函数）。
  *
@@ -9,15 +18,13 @@ import { pickPersonaId } from './personas.js';
  *   · 前后人格相同（no-op）或新人格为空 → 不重置；
  *   · 否则返回 trim 后的 sessionKey（缺省兼容取 chatId），由调用方执行 `resetSessionFor`。
  */
-export function personaSwitchResetTarget({ enabled = false, chatId = '', sessionKey = '', prevPersona = '', nextPersona = '' }: any = {}) {
+export function personaSwitchResetTarget({ enabled, chatId, sessionKey, prevPersona, nextPersona }: any = {}) {
   if (enabled !== true) return '';
-  const cid = String(sessionKey || chatId || '').trim();
+  const cid = sessionText(sessionKey || chatId);
   if (!cid) return '';
-  const next = String(nextPersona ?? '').trim();
+  const next = personaText(nextPersona);
   if (!next) return '';
-  const prev = String(prevPersona ?? '').trim();
-  if (prev === next) return '';
-  return cid;
+  return personaText(prevPersona) === next ? '' : cid;
 }
 
 function mapGetOrEmptyStr(map, key) {
@@ -28,7 +35,7 @@ function mapGetOrEmptyStr(map, key) {
 export function runtimePickOf(pickMap, chatId, sessionKey) {
   const direct = mapGetOrEmptyStr(pickMap, chatId);
   if (direct) return direct;
-  const sk = String(sessionKey || '').trim();
+  const sk = sessionText(sessionKey);
   if (!sk) return '';
   if (sk === chatId) return '';
   return mapGetOrEmptyStr(pickMap, sk);
@@ -81,7 +88,7 @@ export function mergeSessionKeyEntry(out, key, rawOrigin, rawKind) {
   });
 }
 
-function extSwitchNote(label: any, cleared: boolean) {
+function switchNote(label: any, cleared: boolean) {
   return cleared
     ? '说话方式刚回到全局设定。回一句确认即可。'
     : `说话方式刚换成「${label}」，从这一轮起按新的来，别延续之前的语气。`;
@@ -95,13 +102,13 @@ function extSwitchNote(label: any, cleared: boolean) {
  */
 export function runExtPersonaSwitch(deps: any, chatId: any, label: any, opts: any = {}) {
   const { prevCfg, cfg, keywordPick, keywordNote, resolveKeys, switchEnabled, resetSession } = deps;
-  const cid = String(chatId || '').trim();
+  const cid = sessionText(chatId);
   if (!cid) return { target: '' };
   const sk = String(resolveKeys(cid).sessionKey || cid);
   const cleared = opts?.cleared === true;
   const prevId = pickSessionPersonaId(prevCfg?.persona || cfg.persona, keywordPick, cid, sk);
   deleteMapKeys(keywordPick, [cid, sk]);
-  keywordNote.set(cid, extSwitchNote(label, cleared));
+  keywordNote.set(cid, switchNote(label, cleared));
   const nextId = pickSessionPersonaId(cfg.persona, null, cid, sk);
   const target = personaSwitchResetTarget({
     enabled: switchEnabled === true, chatId: cid, sessionKey: sk, prevPersona: prevId, nextPersona: nextId,
@@ -112,26 +119,19 @@ export function runExtPersonaSwitch(deps: any, chatId: any, label: any, opts: an
 }
 
 /** 该发送者在指定会话/人格配置下的实际生效人格（bySender > byChat > current，临时选择最高） */
-function senderEffectiveId(job: any) {
-  return String(pickPersonaId({
-    persona: job.personaCfg || {}, chatId: job.chatId, sessionKey: job.sessionKey, senderId: job.senderId,
-    runtimePick: runtimePickOf(job.keywordPick, job.chatId, job.sessionKey),
-  }) || 'default');
+function senderEffectiveId(persona: any, keys: { chatId: string; sessionKey: string; senderId: string }, runtimePick: string) {
+  return String(pickPersonaId({ persona: persona || {}, ...keys, runtimePick }) || 'default');
 }
 
-function bySenderNoteOf(id: any): string {
-  return id
-    ? `说话方式刚换成「${id}」，从这一轮起按新的来，别延续之前的语气。`
-    : '说话方式刚回到全局设定。回一句确认即可。';
-}
-
-function resetBySenderChange(deps: any, item: any) {
+/** 已确认和延迟处理的会话共用重置顺序。只有实际人格变化才写提示。 */
+function applySenderChange(deps: any, item: any, noteKeys: string[], id: any) {
   const target = personaSwitchResetTarget({
     enabled: deps.switchEnabled === true,
     chatId: item.personaKey, sessionKey: item.sessionKey,
     prevPersona: item.prevId, nextPersona: item.nextId,
   });
   if (target) deps.resetSession(item.personaKey, target, [item.prevId, item.nextId]);
+  setNoteForKeys(deps.keywordNote, noteKeys, switchNote(id, !id));
 }
 
 function bySenderTargetKeys(base: any, explicit: any, resolveKeys: any, input: string) {
@@ -143,15 +143,16 @@ function bySenderTargetKeys(base: any, explicit: any, resolveKeys: any, input: s
 
 function bySenderAffectedOf(job: any) {
   const { deps, base, explicit, senderId, input, id } = job;
-  const { prevCfg, cfg, keywordPick, keywordNote, resolveKeys } = deps;
+  const { prevCfg, cfg, keywordPick, resolveKeys } = deps;
   const { personaKey, sessionKey, keyList } = bySenderTargetKeys(base, explicit, resolveKeys, input);
-  const prevId = senderEffectiveId({ personaCfg: prevCfg?.persona || cfg.persona, chatId: personaKey, sessionKey, senderId, keywordPick });
+  const keys = { chatId: personaKey, sessionKey, senderId };
+  const prevId = senderEffectiveId(prevCfg?.persona || cfg.persona, keys, runtimePickOf(keywordPick, personaKey, sessionKey));
+  // 显式指定会话才清理临时人格，之后必须重新读取实际选择。
   if (explicit) deleteMapKeys(keywordPick, keyList);
-  const nextId = senderEffectiveId({ personaCfg: cfg.persona, chatId: personaKey, sessionKey, senderId, keywordPick });
+  const nextId = senderEffectiveId(cfg.persona, keys, runtimePickOf(keywordPick, personaKey, sessionKey));
   if (prevId === nextId) return null;
   const item = { personaKey, sessionKey, prevId, nextId };
-  resetBySenderChange(deps, item);
-  setNoteForKeys(keywordNote, keyList, bySenderNoteOf(id));
+  applySenderChange(deps, item, keyList, id);
   return item;
 }
 
@@ -162,10 +163,6 @@ function normalizeSessionEntry(row: any) {
     : row;
 }
 
-function hasSessionEntryKey(row: any) {
-  return Boolean(row && (row.chatId || row.sessionKey));
-}
-
 function sessionRows(deps: any) {
   if (typeof deps.sessionEntries === 'function') return deps.sessionEntries() || [];
   if (typeof deps.sessionBases === 'function') return deps.sessionBases() || [];
@@ -173,38 +170,38 @@ function sessionRows(deps: any) {
 }
 
 function bySenderSessionEntries(deps: any) {
-  return sessionRows(deps).map(normalizeSessionEntry).filter(hasSessionEntryKey);
+  return sessionRows(deps).map(normalizeSessionEntry).filter(row => row?.chatId || row?.sessionKey);
 }
 
 function entryKindExcluded(entry: any) {
-  const kind = String(entry?.kind || '').trim().toLowerCase();
+  const kind = sessionText(entry?.kind).toLowerCase();
   return kind === 'group' || kind === 'guild';
 }
 
 function entrySenderIds(base: any, resolved: any, entry: any) {
   return [base, resolved?.chatId, resolved?.sessionKey, entry?.chatId, entry?.originChatId]
-    .map((x) => String(x || '').trim()).filter(Boolean);
+    .map(sessionText).filter(Boolean);
 }
 
 function entrySessionKey(base: any, resolved: any, entry: any) {
-  return String(resolved?.sessionKey || entry?.sessionKey || base || '').trim();
+  return sessionText(resolved?.sessionKey || entry?.sessionKey || base);
 }
 
 /**
  * 能否确认这个会话属于该发送者：只认私聊/私信这类可明确对应的键关系；
  * 群聊 / 频道 / 来源不明的会话一律不直接动（留待发送者下次真实发言再判）。
  */
-function senderOwnedSessionOf(senderId: any, base: any, resolved: any, entry: any) {
-  const sid = String(senderId || '').trim();
-  if (!sid || entryKindExcluded(entry)) return false;
+function senderOwnedSessionOf(sid: string, base: any, resolved: any, entry: any) {
+  if (entryKindExcluded(entry)) return false;
   const sk = entrySessionKey(base, resolved, entry);
   if (sk.startsWith('guild:')) return false;
   return entrySenderIds(base, resolved, entry).includes(sid) || sk === `dm:${sid}`;
 }
 
 function bySenderMapId(personaCfg: any, sid: string) {
-  const map = personaCfg?.bySender && typeof personaCfg.bySender === 'object' ? personaCfg.bySender : {};
-  return String(map[sid] || '').trim();
+  const map = personaCfg?.bySender;
+  if (!map || typeof map !== 'object') return '';
+  return sessionText(map[sid]);
 }
 
 function clonePersonaCfg(personaCfg: any) {
@@ -214,12 +211,12 @@ function clonePersonaCfg(personaCfg: any) {
 /** 未带 chatId 的按人改/清：登记待发送者下次真实发言时再按会话判定 */
 function registerPendingBySenderChange(deps: any, sid: string, id: any) {
   const pending = deps.pending;
-  if (!pending || typeof pending.set !== 'function') return;
+  if (typeof pending?.set !== 'function') return;
   if (bySenderMapId(deps.prevCfg?.persona, sid) === bySenderMapId(deps.cfg?.persona, sid)) return;
   pending.delete(sid);
   pending.set(sid, {
     prevPersona: clonePersonaCfg(deps.prevCfg?.persona || deps.cfg?.persona),
-    id: String(id || '').trim(),
+    id: sessionText(id),
     done: new Set(),
   });
   if (pending.size > 300) pending.delete(pending.keys().next().value);
@@ -239,7 +236,7 @@ function recordChange(batch: ChangeBatch, base: string, keys: any, input: string
   const explicit = input ? keys : null;
   const item = bySenderAffectedOf({ deps, base, explicit, senderId, input, id });
   if (item) batch.affected.push(item);
-  batch.processed.push(String(keys.chatId || base || '').trim(), String(keys.sessionKey || base || '').trim());
+  batch.processed.push(sessionText(keys.chatId || base), sessionText(keys.sessionKey || base));
 }
 
 function resolveSession(deps: any, base: string) {
@@ -250,7 +247,7 @@ function resolveSession(deps: any, base: string) {
 function processKnownSessions(batch: ChangeBatch) {
   const { deps, senderId, id } = batch;
   for (const entry of bySenderSessionEntries(deps)) {
-    const base = String(entry.sessionKey || entry.chatId || '').trim();
+    const base = sessionText(entry.sessionKey || entry.chatId);
     if (!base) continue;
     const keys = resolveSession(deps, base);
     if (senderOwnedSessionOf(senderId, base, keys, entry)) recordChange(batch, base, keys, '');
@@ -260,7 +257,7 @@ function processKnownSessions(batch: ChangeBatch) {
 }
 
 function markBySenderProcessed(deps: any, sid: string, keys: string[]) {
-  const rec = deps.pending && typeof deps.pending.get === 'function' ? deps.pending.get(sid) : null;
+  const rec = pendingRecordFor(deps, sid);
   if (!rec) return;
   if (!rec.done) rec.done = new Set();
   for (const k of keys.filter(Boolean)) rec.done.add(k);
@@ -273,11 +270,11 @@ function markBySenderProcessed(deps: any, sid: string, keys: string[]) {
  * `deps` = `{ prevCfg, cfg, keywordPick, keywordNote, resolveKeys, sessionEntries?, sessionBases?, switchEnabled, resetSession, pending? }`。
  */
 export function runBySenderPersonaChange(deps: any, senderId: any, chatIdInput: any, id: any) {
-  const sid = String(senderId || '').trim();
+  const sid = sessionText(senderId);
   if (!sid) return { changed: 0, affected: [], deferred: 0 };
-  const input = String(chatIdInput || '').trim();
+  const input = sessionText(chatIdInput);
   const explicit = input ? deps.resolveKeys(input) : null;
-const batch: ChangeBatch = { deps, senderId: sid, id, affected: [], processed: [], deferred: 0 };
+  const batch: ChangeBatch = { deps, senderId: sid, id, affected: [], processed: [], deferred: 0 };
   if (explicit) recordChange(batch, explicit.sessionKey || explicit.chatId, explicit, input);
   else processKnownSessions(batch);
   markBySenderProcessed(deps, sid, batch.processed);
@@ -286,12 +283,12 @@ const batch: ChangeBatch = { deps, senderId: sid, id, affected: [], processed: [
 
 function pendingRecordFor(deps: any, sid: string) {
   const pending = deps?.pending;
-  if (!sid || !pending || typeof pending.get !== 'function') return null;
+  if (!sid || typeof pending?.get !== 'function') return null;
   return pending.get(sid) || null;
 }
 
 function pendingTurnKeys(chatId: any, sessionKey: any) {
-  const cid = String(chatId || '').trim();
+  const cid = sessionText(chatId);
   const sk = String(sessionKey || cid).trim();
   if (!cid && !sk) return null;
   return { cid, sk, doneKey: sk || cid };
@@ -303,37 +300,31 @@ function pendingDoneAdd(rec: any, doneKey: string) {
   if (rec.done.size > 300) rec.done.delete(rec.done.values().next().value);
 }
 
-function pendingEffectiveId(personaCfg: any, sid: string, cid: string, sk: string, pick: string) {
-  return String(pickPersonaId({
-    persona: personaCfg || {}, chatId: cid, sessionKey: sk, senderId: sid, runtimePick: pick,
-  }) || 'default');
-}
-
 /**
  * 发送者下次在某个会话真实发言时，处理之前登记未确认的按人改/清：
  * 比较该会话在旧/新配置下的实际生效人格，确实变化才按开关重置旧/新人格键并只给该会话写提示，
  * 同时刷新人格缓存；同一发送者同一会话只处理一次（done 去重），未变化不动作。
  */
 export function runPendingBySenderPersonaForTurn(deps: any, senderId: any, chatId: any, sessionKey: any) {
-  const sid = String(senderId || '').trim();
+  const sid = sessionText(senderId);
   const rec = pendingRecordFor(deps, sid);
   if (!rec) return { changed: false };
   const keys = pendingTurnKeys(chatId, sessionKey);
   if (!keys) return { changed: false };
   if (rec.done && rec.done.has(keys.doneKey)) return { changed: false, skipped: true };
   pendingDoneAdd(rec, keys.doneKey);
-return applyPendingChange(deps, rec, keys, sid);
+  return applyPendingChange(deps, rec, keys, sid);
 }
 
 function applyPendingChange(deps: any, rec: any, keys: any, sid: string) {
   const { cid, sk } = keys;
   const pick = runtimePickOf(deps.keywordPick, cid, sk);
-  const prevId = pendingEffectiveId(rec.prevPersona, sid, cid, sk, pick);
-  const nextId = pendingEffectiveId(deps.cfg?.persona, sid, cid, sk, pick);
+  const sender = { chatId: cid, sessionKey: sk, senderId: sid };
+  const prevId = senderEffectiveId(rec.prevPersona, sender, pick);
+  const nextId = senderEffectiveId(deps.cfg?.persona, sender, pick);
   if (prevId === nextId) return { changed: false, prevId, nextId };
   const item = { personaKey: cid, sessionKey: sk, prevId, nextId };
-  resetBySenderChange(deps, item);
-  setNoteForKeys(deps.keywordNote, [cid, sk], bySenderNoteOf(rec.id));
+  applySenderChange(deps, item, [cid, sk], rec.id);
   if (typeof deps.remember === 'function') deps.remember(sk, nextId);
   return { changed: true, ...item };
 }

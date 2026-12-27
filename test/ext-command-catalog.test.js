@@ -97,3 +97,42 @@ test('无宿主时仍向框架完整提交 61 条，减至 60 条后重新注册
   const active = acceptCommandCatalog(restored, { commands: 60, rejected: [] });
   assert.deepEqual(active.resolve('ext:a', 'c59', ''), { name: 'c59', trigger: 'c59' });
 });
+
+test('同名主触发词及重复别名只领取一次，后声明者保留备选原名', () => {
+  const source = [ext('aa', command('reset', 'reset', '重开', '重开')), ext('bb', command('aa-重开'))];
+  const plan = planCommandCatalog(source, host);
+  assert.deepEqual(plan.extensions[0].commands, [command('aa-reset', 'aa-重开-2')]);
+  assert.deepEqual(plan.extensions[1].commands, [command('aa-重开')]);
+  assert.deepEqual(planCommandCatalog(source, host), plan);
+});
+
+test('拒绝按归属生效，无归属拒绝优先于改名，重复改名不能被后续回执修复', () => {
+  const plan = planCommandCatalog([ext('aa', command('reset', '重开', '再来'))], host);
+  const rename = { plugin: 'aa', from: 'aa-reset', to: 'next' };
+  const denied = [{ plugin: 'other', name: 'aa-reset' }, { name: 'aa-重开' }];
+  const active = acceptCommandCatalog(plan, {
+    renamed: [rename, { ...rename, from: 'aa-重开', to: 'new' }, { ...rename, from: '再来', to: 3 }],
+    rejected: denied,
+  });
+  assert.deepEqual(active.rejected, denied);
+  assert.deepEqual(active.renamed, [{ plugin: 'aa', from: 'reset', to: 'next' }]);
+  assert.deepEqual(active.resolve('ext:aa', 'aa-reset', 'NEXT'), { name: 'reset', trigger: 'reset' });
+  assert.equal(active.resolve('ext:aa', 'aa-reset', 'new'), null);
+  assert.equal(active.resolve('ext:aa', 'aa-reset', '3'), null);
+  const duplicate = acceptCommandCatalog(plan, { renamed: [rename, { ...rename, to: null }, rename] });
+  assert.equal(duplicate.resolve('ext:aa', 'aa-reset', 'next'), null);
+  assert.equal(duplicate.resolve('ext:aa', 'aa-reset', 'aa-reset'), null);
+});
+
+test('同一前缀的 99 个备选全部被声明时，只拒绝耗尽项，不抢占其它原名', () => {
+  const reserved = Array.from({ length: 99 }, (_, i) => i ? 'aa-reset-' + (i + 1) : 'aa-reset');
+  const rows = [];
+  for (let i = 0; i < reserved.length; i += 5) {
+    rows.push(command(reserved[i], ...reserved.slice(i + 1, i + 5)));
+  }
+  const plan = planCommandCatalog([ext('aa', command('reset'), command('ok')), ext('bb', ...rows)], host);
+  assert.deepEqual(plan.rejected, [{ plugin: 'aa', name: 'reset', reason: '可用名称已耗尽' }]);
+  assert.deepEqual(plan.extensions[0].commands, [command('ok')]);
+  assert.deepEqual(plan.extensions[1].commands, rows);
+  assert.deepEqual(plan.host, host);
+});

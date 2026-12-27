@@ -11,25 +11,26 @@
 export async function fetchOnlineMediaIds(ch, { maxPages = 20 } = {}) {
     if (typeof ch?.listImages !== 'function')
         return incomplete(0, '当前通道不支持查官方素材池');
+    const first = await readImagePage(ch, '');
+    if (!first.page)
+        return incomplete(0, first.error);
+    const remaining = firstPageQuota(first.page.remaining);
     const alive = new Set();
+    let cursor = collectPage(alive, first.page);
     const seen = new Set();
-    let cursor = '';
-    let remaining = null;
-    for (let pages = 0;; pages++) {
-        const { page, error } = await readImagePage(ch, cursor);
-        if (!page)
-            return incomplete(pages, error);
-        if (pages === 0)
-            remaining = firstPageQuota(page.remaining);
-        collectIds(alive, page.images);
-        cursor = String(page.nextCursor ?? '').trim();
-        if (!cursor)
-            return { ok: true, alive, remaining, pages: pages + 1, message: '' };
-        if (seen.has(cursor) || pages + 1 >= maxPages) {
-            return incomplete(pages + 1, '素材池分页异常（游标重复或页数过多）');
-        }
+    let pages = 1;
+    while (cursor) {
+        // 到达上限但末页没有后续游标时仍算完整。失败只统计已读成功的页数。
+        if (seen.has(cursor) || pages >= maxPages)
+            return incomplete(pages, '素材池分页异常（游标重复或页数过多）');
         seen.add(cursor);
+        const next = await readImagePage(ch, cursor);
+        if (!next.page)
+            return incomplete(pages, next.error);
+        cursor = collectPage(alive, next.page);
+        pages++;
     }
+    return { ok: true, alive, remaining, pages, message: '' };
 }
 function incomplete(pages, message) {
     return { ok: false, alive: null, remaining: null, pages, message };
@@ -51,14 +52,25 @@ function firstPageQuota(raw) {
     const quota = Number(raw);
     return Number.isFinite(quota) ? quota : null;
 }
-function collectIds(alive, images) {
-    if (!Array.isArray(images))
-        return;
-    for (const image of images) {
-        const id = String(image?.imageId ?? '').trim();
+// 零可以是有效编号，只有 null / undefined 表示缺值。
+function mediaText(value) {
+    return String(value ?? '');
+}
+function collectPage(alive, page) {
+    const { images } = page;
+    for (const image of Array.isArray(images) ? images : []) {
+        const id = mediaText(image?.imageId).trim();
         if (id)
             alive.add(id);
     }
+    return mediaText(page.nextCursor).trim();
+}
+function canReconcile(gallery, alive) {
+    if (typeof gallery?.onlineRows !== 'function')
+        return false;
+    if (typeof gallery.dropRemote !== 'function')
+        return false;
+    return alive instanceof Set;
 }
 /**
  * 用在线清单对账图库映射：线上已经没了的（被清空/过期回收）清掉 `remote`。
@@ -67,15 +79,14 @@ function collectIds(alive, images) {
  * `#N 的线上副本已不在（可能被清空/过期）`。返回清掉的条数。
  */
 export function reconcileOnlineMedia(galleryApi, alive, log = null) {
-    if (!galleryApi || typeof galleryApi.onlineRows !== 'function' || typeof galleryApi.dropRemote !== 'function')
-        return 0;
-    if (!(alive instanceof Set))
+    if (!canReconcile(galleryApi, alive))
         return 0;
     let dropped = 0;
     for (const row of galleryApi.onlineRows()) {
-        if (!row?.imageId || alive.has(row.imageId))
+        const id = row?.imageId;
+        if (!id || alive.has(id))
             continue;
-        galleryApi.dropRemote(row.imageId);
+        galleryApi.dropRemote(id);
         dropped += 1;
         log?.warn?.(`#${row.seq} 的线上副本已不在（可能被清空/过期），已清掉映射`);
     }
@@ -125,6 +136,12 @@ async function probeChannel(listImagesOf) {
         return incomplete(0, e?.message ?? String(e));
     }
 }
+// 权限错误优先于同一响应里的成功标志或 404 文案。
+function deleteDenied(code, message) {
+    if (code === 'NO_SCOPE')
+        return true;
+    return /拒绝删除非本进程|非本进程上传|NO_SCOPE|没有\s*manage|缺\s*manage/i.test(message);
+}
 /**
  * 面板删官方素材的结果该不该清本地映射：
  *   · 成功，或框架明确说「素材列表里没有」（已删/已过期/404）→ 该清；
@@ -133,11 +150,9 @@ async function probeChannel(listImagesOf) {
 export function mediaDeleteDropsRemote(r) {
     if (!r)
         return false;
-    const code = String(r.code ?? '').toUpperCase();
-    const msg = String(r.message ?? '');
-    if (/拒绝删除非本进程|非本进程上传|NO_SCOPE|没有\s*manage|缺\s*manage/i.test(msg))
-        return false;
-    if (code === 'NO_SCOPE')
+    const code = mediaText(r.code).toUpperCase();
+    const msg = mediaText(r.message);
+    if (deleteDenied(code, msg))
         return false;
     if (r.ok === true)
         return true;

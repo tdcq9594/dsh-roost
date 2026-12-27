@@ -14,28 +14,30 @@ function invalid(node, reason) {
   throw Error(file.fileName + ':' + (line + 1) + ' ' + reason)
 }
 
-function checkBindings(node, bindings, isNamed) {
-  if (!bindings || !isNamed(bindings) || bindings.elements.some(e => e.propertyName)) {
-    invalid(node, '只支持同名具名导入或导出')
-  }
+function checkBindings(node, bindings, kind) {
+  if (bindings?.kind !== kind) invalid(node, '只支持同名具名导入或导出')
+  if (bindings.elements.some(e => e.propertyName)) invalid(node, '只支持同名具名导入或导出，不允许别名')
 }
 
-function moduleName(node, entry) {
+function checkImport(node, entry) {
   const clause = node.importClause
   if (clause?.name || node.attributes) invalid(node, '不支持默认导入或导入属性')
-  if (clause || !entry) checkBindings(node, clause?.namedBindings, ts.isNamedImports)
-  const path = node.moduleSpecifier.text
-  const match = (entry ? /^\.\/modules\/([\w-]+)\.mjs$/ : /^\.\/([\w-]+)\.mjs$/).exec(path)
-  if (!match) invalid(node, '必须引用本地面板模块：' + path)
-  return match[1] + '.mts'
+  // 只有入口允许用无绑定导入登记初始化顺序。
+  if (entry && !clause) return
+  checkBindings(node, clause?.namedBindings, ts.SyntaxKind.NamedImports)
 }
 
 function importsOf(file, entry) {
+  const pattern = entry ? /^\.\/modules\/([\w-]+)\.mjs$/ : /^\.\/([\w-]+)\.mjs$/
   let start = 0
   const names = []
   for (const node of file.statements) {
     if (!ts.isImportDeclaration(node)) break
-    names.push(moduleName(node, entry))
+    checkImport(node, entry)
+    const path = node.moduleSpecifier.text
+    const match = pattern.exec(path)
+    if (!match) invalid(node, '必须引用本地面板模块：' + path)
+    names.push(match[1] + '.mts')
     start = node.end
   }
   return { start, names }
@@ -43,10 +45,13 @@ function importsOf(file, entry) {
 
 function checkInventory(dir, names) {
   const files = readdirSync(dir, { recursive: true }).filter(name => /\.m?ts$/.test(name))
-  const missing = files.filter(name => !names.includes(name))
-  const extra = names.filter((name, i) => !files.includes(name) || names.indexOf(name) !== i)
-  if (missing.length || extra.length) {
-    throw Error('面板入口与模块目录不一致，未登记：' + missing.join() + '，重复或不存在：' + extra.join())
+  const missing = new Set(files)
+  const extra = []
+  for (const name of names) {
+    if (!missing.delete(name)) extra.push(name)
+  }
+  if (missing.size || extra.length) {
+    throw Error('面板入口与模块目录不一致，未登记：' + [...missing].join() + '，重复或不存在：' + extra.join())
   }
 }
 
@@ -61,30 +66,38 @@ function checkDeclaration(node) {
   }
 }
 
-// 记录字面量内部的换行。装配不能缩进下一行，输出也不能清理上一行的尾空格。
+// 每个字面量只定位一次起止行。装配不能缩进下一行，输出也不能清理上一行的尾空格。
+function recordBreaks(file, node, lines) {
+  const first = file.getLineAndCharacterOfPosition(node.getStart(file)).line
+  const last = file.getLineAndCharacterOfPosition(node.end).line
+  for (let i = first; i < last; i++) lines.add(i)
+}
+
 export function literalBreaks(file, onCall) {
   const lines = new Set()
-  const line = pos => file.getLineAndCharacterOfPosition(pos).line
   function visit(node) {
-    if (ts.isTemplateLiteralToken(node) || ts.isStringLiteral(node)) {
-      for (let i = line(node.getStart(file)); i < line(node.end); i++) lines.add(i)
-    }
-    if (onCall && ts.isCallExpression(node)) onCall(node)
+    if (ts.isTemplateLiteralToken(node) || ts.isStringLiteral(node)) return recordBreaks(file, node, lines)
+    if (ts.isCallExpression(node)) onCall?.(node)
     ts.forEachChild(node, visit)
   }
   visit(file)
   return lines
 }
 
-function bodyOf(file) {
+function moduleRange(file) {
   const { start, names } = importsOf(file, false)
   const last = file.statements.at(-1)
-  if (!last || !ts.isExportDeclaration(last) || last.moduleSpecifier) invalid(file, '缺少末尾具名导出')
-  checkBindings(last, last.exportClause, ts.isNamedExports)
+  if (last?.kind !== ts.SyntaxKind.ExportDeclaration || last.moduleSpecifier) invalid(file, '缺少末尾具名导出')
+  checkBindings(last, last.exportClause, ts.SyntaxKind.NamedExports)
   file.statements.slice(names.length, -1).forEach(checkDeclaration)
+  return { start, end: last.pos }
+}
+
+function bodyOf(file) {
+  const { start, end } = moduleRange(file)
   const first = file.getLineAndCharacterOfPosition(start).line
   const literals = literalBreaks(file)
-  return file.text.slice(start, last.pos).split('\n')
+  return file.text.slice(start, end).split('\n')
     .map((text, i) => !text || literals.has(first + i - 1) ? text : '    ' + text)
     .join('\n').replace(/^\n+|\n+$/g, '')
 }

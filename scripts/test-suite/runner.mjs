@@ -8,6 +8,15 @@ import { processTrees } from './trees.mjs';
 const reporter = new URL('./reporter.mjs', import.meta.url).href;
 const elapsed = start => Math.max(1, Math.round(performance.now() - start));
 
+async function inSandbox(root, run) {
+  const box = sandbox(root);
+  try {
+    return await run(box);
+  } finally {
+    box.dispose();
+  }
+}
+
 function launch(ctx, env, file) {
   const { trees, root, timeout } = ctx;
   const args = [...trees.args, '--test', '--experimental-test-isolation=none',
@@ -16,16 +25,15 @@ function launch(ctx, env, file) {
   return spawn(process.execPath, args, { ...trees.options, cwd: root, env });
 }
 
-function watch(ctx, label, start) {
-  const { fileTimeout, signal } = ctx;
+function watch({ fileTimeout, signal }, { label, start }) {
   const { promise: interrupt, resolve } = Promise.withResolvers();
   const abort = () => resolve({ reason: 'interrupted' });
+  const log = event => console.error(`${label} ${event} elapsed=${elapsed(start)}ms limit=${fileTimeout}ms`);
+  const interval = Math.min(15000, Math.ceil(fileTimeout / 2));
   signal.addEventListener('abort', abort, { once: true });
-  const heartbeat = setInterval(() => {
-    console.error(`${label} running elapsed=${elapsed(start)}ms limit=${fileTimeout}ms`);
-  }, Math.min(15000, Math.ceil(fileTimeout / 2)));
+  const heartbeat = setInterval(log, interval, 'running');
   const timer = setTimeout(() => {
-    console.error(`${label} hard-timeout elapsed=${elapsed(start)}ms limit=${fileTimeout}ms`);
+    log('hard-timeout');
     resolve({ reason: 'timeout' });
   }, Math.max(1, fileTimeout - elapsed(start)));
   return {
@@ -39,12 +47,9 @@ function watch(ctx, label, start) {
 }
 
 async function waitForExit(exited, label) {
-  let timer;
-  const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      reject(Error(label + ' process tree did not exit after termination'));
-    }, 5000);
-  });
+  const { promise: deadline, reject } = Promise.withResolvers();
+  const error = Error(label + ' process tree did not exit after termination');
+  const timer = setTimeout(reject, 5000, error);
   try {
     return await Promise.race([exited, deadline]);
   } finally {
@@ -52,10 +57,10 @@ async function waitForExit(exited, label) {
   }
 }
 
-async function monitor(child, ctx, label, start, exited) {
-  const clock = watch(ctx, label, start);
+async function monitor(ctx, task, exited) {
+  const clock = watch(ctx, task);
   try {
-    const closeTree = await ctx.trees.attach(child);
+    const closeTree = await ctx.trees.attach(task.child);
     const result = await Promise.race([exited, clock.interrupt]);
     return { closeTree, result };
   } finally {
@@ -63,12 +68,13 @@ async function monitor(child, ctx, label, start, exited) {
   }
 }
 
-async function supervise(child, ctx, label, start) {
+async function supervise(ctx, task) {
+  const { child, label } = task;
   const exited = once(child, 'exit').then(([code, signal]) => ({ code, signal }),
     error => ({ reason: 'spawn-error', error: error.message }));
   if (!child.pid) return exited;
   try {
-    const { closeTree, result } = await monitor(child, ctx, label, start, exited);
+    const { closeTree, result } = await monitor(ctx, task, exited);
     // Even an already-exited root may have left descendants holding inherited pipes.
     await closeTree();
     return { ...await waitForExit(exited, label), ...result };
@@ -78,42 +84,46 @@ async function supervise(child, ctx, label, start) {
   }
 }
 
-async function runFile(ctx, file) {
+async function runFile(ctx, file, box) {
   const label = `[suite] shard=${ctx.shard} run=${ctx.round} file=${file}`;
-  const box = sandbox(ctx.root);
   const resultPath = join(box.root, 'result.json');
   const start = performance.now();
-  try {
-    console.log(label + ' start');
-    const child = launch(ctx, { ...box.env, SUITE_RESULT: resultPath }, file);
-    const exit = await supervise(child, ctx, label, start);
-    const result = fileResult(file, resultPath, exit, elapsed(start));
-    console.log(`${label} end status=${result.info.status} ms=${result.info.ms} code=${exit.code} signal=${exit.signal}`);
-    return result;
-  } finally {
-    box.dispose();
+  console.log(label + ' start');
+  const child = launch(ctx, { ...box.env, SUITE_RESULT: resultPath }, file);
+  const exit = await supervise(ctx, { child, label, start });
+  const result = fileResult(file, resultPath, exit, elapsed(start));
+  const { status, ms, code, signal } = result.info;
+  console.log(`${label} end status=${status} ms=${ms} code=${code} signal=${signal}`);
+  return result;
+}
+
+// Workers share one iterator. Store by plan index, regardless of completion order.
+async function worker(ctx, queue, results) {
+  for (const [index, file] of queue) {
+    ctx.signal.throwIfAborted();
+    results[index] = await inSandbox(ctx.root, box => runFile(ctx, file, box));
   }
 }
 
-async function runRound(ctx, history) {
-  const start = performance.now();
+async function runFiles(ctx) {
   const results = [];
   const queue = ctx.files.entries();
-  async function worker() {
-    for (const [index, file] of queue) {
-      ctx.signal.throwIfAborted();
-      results[index] = await runFile(ctx, file);
-    }
-  }
-  const workers = Array.from({ length: Math.min(ctx.jobs, ctx.files.length) }, worker);
+  const length = Math.min(ctx.jobs, ctx.files.length);
+  const workers = Array.from({ length }, () => worker(ctx, queue, results));
   try {
     await Promise.all(workers);
     ctx.signal.throwIfAborted();
+    return results;
   } catch (error) {
     ctx.controller.abort(error);
     await Promise.allSettled(workers);
     throw error;
   }
+}
+
+async function runRound(ctx, history) {
+  const start = performance.now();
+  const results = await runFiles(ctx);
   const report = roundReport(results, history, elapsed(start));
   printTotals(report);
   console.log(`[suite] shard=${ctx.shard} run=${ctx.round} wallMs=${report.wallMs}`, JSON.stringify(report.counts));
@@ -135,16 +145,16 @@ async function runRounds(ctx) {
   return suiteReport(ctx, runs, history);
 }
 
-export async function executeSuite(options, root, controller) {
-  const box = sandbox(root);
+async function runWithTrees(ctx, env) {
+  const trees = await processTrees(env);
   try {
-    const trees = await processTrees(box.env);
-    try {
-      return await runRounds({ ...options, root, controller, signal: controller.signal, trees });
-    } finally {
-      await trees.close();
-    }
+    return await runRounds({ ...ctx, trees });
   } finally {
-    box.dispose();
+    await trees.close();
   }
+}
+
+export function executeSuite(options, root, controller) {
+  const ctx = { ...options, root, controller, signal: controller.signal };
+  return inSandbox(root, box => runWithTrees(ctx, box.env));
 }

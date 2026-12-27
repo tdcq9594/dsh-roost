@@ -16,13 +16,13 @@ async function poll(check, interval, signal) {
 // Keep a referenced deadline even when check() hangs or only unref'd handles remain.
 export async function waitFor(check, timeoutMs = 3000, label = '条件', interval = 10) {
   const controller = new AbortController();
-  const { signal } = controller;
-  const deadline = delay(timeoutMs, undefined, { signal }).then(() => {
-    throw new Error(`等待超时：${label} (${timeoutMs}ms)`);
-  });
+  const { promise: deadline, reject } = Promise.withResolvers();
+  const timeout = new Error(`等待超时：${label} (${timeoutMs}ms)`);
+  const timer = setTimeout(reject, timeoutMs, timeout);
   try {
-    return await Promise.race([poll(check, interval, signal), deadline]);
+    return await Promise.race([poll(check, interval, controller.signal), deadline]);
   } finally {
+    clearTimeout(timer);
     controller.abort();
   }
 }
@@ -52,17 +52,16 @@ export async function listenLoopback(t, handler) {
 // Only use in sequential cases. Node isolates files in their own processes.
 export function fixedLocalTime(t, hour, minute, zone = 'Asia/Shanghai') {
   const saved = process.env.TZ;
-  t.after(() => {
-    if (saved === undefined) delete process.env.TZ;
-    else process.env.TZ = saved;
-  });
+  if (saved === undefined) t.after(() => { delete process.env.TZ; });
+  else t.after(() => { process.env.TZ = saved; });
   process.env.TZ = zone;
   const time = new Date(2026, 0, 1, hour, minute).getTime();
   return () => time;
 }
 
 export async function stopChild(child) {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (!child.pid) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
   const closed = once(child, 'close', { signal: AbortSignal.timeout(5000) });
   child.kill('SIGKILL');
   await closed;
