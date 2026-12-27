@@ -536,12 +536,17 @@ function readImportArgRange(text, openParen) {
   return { start: openParen + 1, end: st.argEnd < 0 ? text.length : st.argEnd, close: text.length };
 }
 
-/** 识别 import(...) 调用：返回参数原文与调用后的下标；不是调用返回 null。 */
+/** 识别 import(...) 调用：返回参数原文、参数区间与调用后的下标；不是调用返回 null。 */
 function readImportCall(src, afterWord) {
   const open = skipTrivia(src, afterWord);
   if (src[open] !== '(') return null;
   const range = readImportArgRange(src, open);
-  return { arg: src.slice(range.start, range.end), next: range.close };
+  return {
+    arg: src.slice(range.start, range.end),
+    start: range.start,
+    end: range.end,
+    next: range.close,
+  };
 }
 
 /** 词法扫描源码里真正的 `import(...)` 调用（跳过字符串/注释/模板/正则，排除 import.meta 与 obj.import）。 */
@@ -557,7 +562,12 @@ function findDynamicImportArgs(src) {
     const ident = readIdent(src, i);
     if (!ident) { prev = src[i]; i++; continue; }
     const call = ident.text === 'import' && prev !== '.' ? readImportCall(src, ident.end) : null;
-    if (call) { args.push(call.arg); prev = 'x'; i = call.next; continue; }
+    if (call) {
+      args.push({ arg: call.arg, start: call.start, end: call.end });
+      prev = 'x';
+      i = call.next;
+      continue;
+    }
     prev = 'x';
     i = ident.end;
   }
@@ -568,39 +578,218 @@ function clipArg(arg) {
   return String(arg ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
 }
 
-function analyzeStringImportArg(arg, ctx, out) {
-  const lit = readSimpleString(arg, 0);
-  const restRaw = arg.slice(lit.end);
-  const rest = restRaw.slice(skipTrivia(restRaw, 0)).trim();
-  if (!rest || rest.startsWith(',')) { matchStaticString(lit.value, ctx, out.hits); return; }
-  if (rest.startsWith('+') && looksPathLike(lit.value)) return;
+const MAX_EXPR_DEPTH = 12;
+const MAX_EXPR_LEN = 4096;
+const MAX_CONST_LEN = 4096;
+
+const isQuoteChar = (ch) => ch === "'" || ch === '"';
+
+function skipLiteralOrComment(text, pos) {
+  const ch = text[pos];
+  if (isQuoteChar(ch)) return readSimpleString(text, pos).end;
+  if (ch === '`') return readTemplateToken(text, pos).end;
+  if (isCommentStart(text, pos)) return skipComment(text, pos);
+  return -1;
+}
+
+/** 从 start 起按 openCh/closeCh 找配对闭合位置（跳过字符串/模板/注释）；找不到返回 -1。 */
+function scanBalancedClose(text, start, openCh, closeCh) {
+  let depth = 1;
+  let pos = start;
+  while (pos < text.length) {
+    const skipped = skipLiteralOrComment(text, pos);
+    if (skipped >= 0) { pos = skipped; continue; }
+    const ch = text[pos];
+    if (ch === openCh) depth++;
+    if (ch === closeCh) depth--;
+    if (depth === 0) return pos;
+    pos++;
+  }
+  return -1;
+}
+
+function isInterpStart(text, i) {
+  if (text[i] !== '$') return false;
+  return text[i + 1] === '{';
+}
+
+/** 读取模板字面量的完整分段（text / expr），保留插值表达式原文供常量折叠。 */
+function readTemplateParts(text, start) {
+  const segments = [];
+  let buf = '';
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') {
+      if (text[i + 1] !== undefined) buf += unescapeJsChar(text[i + 1]);
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      segments.push({ kind: 'text', value: buf });
+      return { end: i + 1, segments };
+    }
+    if (!isInterpStart(text, i)) {
+      buf += ch;
+      i++;
+      continue;
+    }
+    segments.push({ kind: 'text', value: buf });
+    buf = '';
+    const close = scanBalancedClose(text, i + 2, '{', '}');
+    if (close < 0) return null;
+    segments.push({ kind: 'expr', text: text.slice(i + 2, close) });
+    i = close + 1;
+  }
+  return null;
+}
+
+function skipTriviaState(st) {
+  st.pos = skipTrivia(st.src, st.pos);
+}
+
+function evalQuoted(st) {
+  const quote = st.src[st.pos];
+  const r = readSimpleString(st.src, st.pos);
+  if (r.end <= st.pos + 1 || st.src[r.end - 1] !== quote) return null;
+  st.pos = r.end;
+  return r.value;
+}
+
+function evalParenExpr(st) {
+  if (st.depth >= MAX_EXPR_DEPTH) return null;
+  st.pos++;
+  st.depth++;
+  const v = evalSumExpr(st);
+  st.depth--;
+  if (v === null) return null;
+  skipTriviaState(st);
+  if (st.src[st.pos] !== ')') return null;
+  st.pos++;
+  return v;
+}
+
+function evalTemplateExpr(st) {
+  const parts = readTemplateParts(st.src, st.pos);
+  if (!parts) return null;
+  st.pos = parts.end;
+  let out = '';
+  for (const seg of parts.segments) {
+    if (seg.kind === 'text') { out += seg.value; continue; }
+    const v = evalConstString(seg.text, st.depth + 1);
+    if (v === null) return null;
+    out += v;
+    if (out.length > MAX_CONST_LEN) return null;
+  }
+  return out;
+}
+
+function evalPrimary(st) {
+  skipTriviaState(st);
+  const ch = st.src[st.pos];
+  if (isQuoteChar(ch)) return evalQuoted(st);
+  if (ch === '`') return evalTemplateExpr(st);
+  if (ch === '(') return evalParenExpr(st);
+  return null;
+}
+
+function evalSumExpr(st) {
+  let left = evalPrimary(st);
+  if (left === null) return null;
+  for (;;) {
+    skipTriviaState(st);
+    if (st.src[st.pos] !== '+') return left;
+    st.pos++;
+    const right = evalPrimary(st);
+    if (right === null) return null;
+    left += right;
+    if (left.length > MAX_CONST_LEN) return null;
+  }
+}
+
+/** 常量字符串表达式求值：字符串/无插值模板/可折叠模板/`+` 链/简单括号；失败返回 null。 */
+function evalConstString(src, depth = 0) {
+  if (depth > MAX_EXPR_DEPTH || src.length > MAX_EXPR_LEN) return null;
+  const st = { src, pos: 0, depth };
+  const value = evalSumExpr(st);
+  if (value === null) return null;
+  skipTriviaState(st);
+  return st.pos >= src.length ? value : null;
+}
+
+/** 去掉包裹整个表达式的多余括号（只处理成对包住全串的简单括号）。 */
+function isWholeParenPair(t) {
+  if (!t.startsWith('(')) return false;
+  if (!t.endsWith(')')) return false;
+  return scanBalancedClose(t, 1, '(', ')') === t.length - 1;
+}
+
+function unwrapParens(s) {
+  let t = s.trim();
+  while (isWholeParenPair(t)) t = t.slice(1, -1).trim();
+  return t;
+}
+
+/** 静态前缀已经是完整文件名（插值只可能落在 query 等尾部）→ 可界定范围。 */
+function isCompleteFilenameHead(head) {
+  return /\.(js|ts)$/.test(cleanPathString(head));
+}
+
+/** 插值表达式是否为简单标识符/成员访问（复杂表达式无法确定时需回退全量）。 */
+function isSimpleInterpExpr(expr) {
+  return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(String(expr).trim());
+}
+
+function pushArgUnresolvable(out, arg) {
   out.unresolvable.push(`动态 import 参数无法静态确定：${clipArg(arg)}`);
 }
 
-function analyzeTemplateImportArg(arg, ctx, out) {
-  const tpl = readTemplateToken(arg, 0);
-  if (tpl.quasis.length === 1) { matchStaticString(tpl.quasis[0], ctx, out.hits); return; }
-  const head = tpl.quasis[0];
-  const last = tpl.quasis[tpl.quasis.length - 1];
-  if (!matchDynamicRef(head, last, ctx, out.hits)) {
-    out.unresolvable.push(`动态 import 模板插值无法静态确定：${clipArg(head)}\${…}`);
-  }
+function pushTemplateUnresolvable(out, head) {
+  out.unresolvable.push(`动态 import 模板插值无法静态确定：${clipArg(head)}\${…}`);
+}
+
+function analyzeDynamicTemplate(inner, arg, ctx, out) {
+  const parts = readTemplateParts(inner, 0);
+  if (!parts) { pushArgUnresolvable(out, arg); return; }
+  if (skipTrivia(inner, parts.end) < inner.length) { pushArgUnresolvable(out, arg); return; }
+  const segments = parts.segments;
+  const head = segments[0].kind === 'text' ? segments[0].value : '';
+  const lastSeg = segments[segments.length - 1];
+  const tail = lastSeg.kind === 'text' ? lastSeg.value : '';
+  const exprs = segments.filter((s) => s.kind === 'expr').map((s) => s.text);
+  if (!matchDynamicRef(head, tail, ctx, out.hits)) { pushTemplateUnresolvable(out, head); return; }
+  if (exprs.every(isSimpleInterpExpr)) return;
+  if (isCompleteFilenameHead(head)) return;
+  pushTemplateUnresolvable(out, head);
+}
+
+function matchLeadingStringHits(inner, ctx, out) {
+  const lit = readSimpleString(inner, 0);
+  if (lit.end > 1) matchDynamicRef(lit.value, '', ctx, out.hits);
+}
+
+function analyzeDynamicImportArg(arg, ctx, out) {
+  const inner = unwrapParens(arg);
+  if (inner[0] === '`') { analyzeDynamicTemplate(inner, arg, ctx, out); return; }
+  if (isQuoteChar(inner[0])) matchLeadingStringHits(inner, ctx, out);
+  pushArgUnresolvable(out, arg);
 }
 
 /**
  * 分析一个动态 import 参数：
- *  - 可静态解析的字符串字面量（含转义）→ 按静态路径规则计入依赖；
- *  - 模板插值 / 拼接 / 变量 / 动态表达式：能保守界定范围（目录前缀或完整文件名）沿用既有超集匹配，
- *    否则记入 unresolvable，由 selectTests 回退全量并写明原因。
+ *  - 常量表达式（字面量/无插值模板/可折叠模板与 `+` 链/括号）→ 求值后按静态路径计入依赖；
+ *  - 非恒定模板插值：能保守界定范围（目录前缀或完整文件名）沿用 037 超集匹配；
+ *    嵌套复杂插值（条件/拼接等）无法确定时记入 unresolvable；
+ *  - 非恒定拼接/变量/调用等无法静态确定路径 → 记入 unresolvable，由 selectTests 回退全量。
  */
 function analyzeImportArg(rawArg, ctx, out) {
   const raw = String(rawArg ?? '');
   const arg = raw.slice(skipTrivia(raw, 0)).trim();
   if (!arg) { out.unresolvable.push('动态 import 缺参数'); return; }
-  const first = arg[0];
-  if (first === "'" || first === '"') return analyzeStringImportArg(arg, ctx, out);
-  if (first === '`') return analyzeTemplateImportArg(arg, ctx, out);
-  out.unresolvable.push(`动态 import 参数无法静态确定：${clipArg(arg)}`);
+  if (arg.length > MAX_EXPR_LEN) { pushArgUnresolvable(out, arg); return; }
+  const folded = evalConstString(arg);
+  if (folded !== null) { matchStaticString(folded, ctx, out.hits); return; }
+  analyzeDynamicImportArg(arg, ctx, out);
 }
 
 /** 分析测试文本对变更源码的引用：返回命中集合与无法界定范围的动态路径引用。 */
@@ -609,14 +798,16 @@ export function analyzeTestRefs(testFile, text, pathIndex, basenameIndex) {
   const ctx = { dir: path.posix.dirname(normalizeRel(testFile)), pathIndex, basenameIndex };
   const out = { hits: new Set(), unresolvable: [] };
   if (!src) return out;
-  const tokens = extractLiterals(src);
+  const importArgs = findDynamicImportArgs(src);
+  const inImportArg = (t) => importArgs.some((r) => t.start >= r.start && t.end <= r.end);
+  const tokens = extractLiterals(src).filter((t) => !inImportArg(t));
   tokens.forEach((t, i) => {
     const next = tokens[i + 1];
     const pos = { next, gapAfter: src.slice(t.end, next ? next.start : src.length) };
     analyzeOneToken(t, pos, ctx, out);
   });
   for (const s of collectSegmentStrings(tokens, src)) matchStaticString(s, ctx, out.hits);
-  for (const arg of findDynamicImportArgs(src)) analyzeImportArg(arg, ctx, out);
+  for (const r of importArgs) analyzeImportArg(r.arg, ctx, out);
   return out;
 }
 

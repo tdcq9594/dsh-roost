@@ -27,6 +27,7 @@ import {
   normalizeChangedFiles,
   classifyChange,
   logicalUnit,
+  analyzeTestRefs,
   matchTestText,
   listChangedFiles,
   resolveBaseRef,
@@ -651,4 +652,80 @@ test('TA-24 CLI --list --files：动态 import 变量参数回退全量且摘要
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+/* ------------------------------------------------------------------ */
+/* 042 动态 import 常量表达式 / 嵌套 / 拼接扫描回归                       */
+/* ------------------------------------------------------------------ */
+
+test('TA-25 动态 import 常量表达式折叠：拼接/嵌套模板/括号精确命中对应源文件', () => {
+  const { pathIndex, basenameIndex } = makeIndexes(['ts-src/x.ts', 'ts-src/y.ts', 'ts-src/host.ts']);
+  const cases = [
+    ['字符串+字符串', "await import('../src/' + 'x.js');"],
+    ['模板插值字面量', "await import(`../src/${'x'}.js`);"],
+    ['字符串+无插值模板', "await import('../src/' + `x.js`);"],
+    ['模板内拼接', "await import(`../src/${'x' + '.js'}`);"],
+    ['括号表达式', "await import(('../src/' + 'x.js'));"],
+    ['模板内嵌套模板', "await import(`../src/${`x`}.js`);"],
+  ];
+  for (const [label, code] of cases) {
+    const r = analyzeTestRefs('test/sample.test.js', code, pathIndex, basenameIndex);
+    assert.deepEqual([...r.hits], ['ts-src/x.ts'], `${label} 应精确命中 x，实际 ${JSON.stringify([...r.hits])}`);
+    assert.equal(r.unresolvable.length, 0, `${label} 不应回退：${r.unresolvable}`);
+  }
+  const sel = selectTests({
+    changedFiles: ['ts-src/x.ts'],
+    tests: [...DEFAULT_SMOKE, 'test/const-fold.test.js'],
+    readText: (t) => (t === 'test/const-fold.test.js' ? "await import('../src/' + 'x.js');\n" : ''),
+  });
+  assert.equal(sel.mode, 'affected');
+  assert.ok(sel.selected.includes('test/const-fold.test.js'));
+});
+
+test('TA-26 动态 import 不可求值拼接/嵌套条件/未知函数一律 unresolvable 并回退全量', () => {
+  const { pathIndex, basenameIndex } = makeIndexes(['ts-src/x.ts', 'ts-src/y.ts']);
+  const cases = [
+    ['变量拼接', "await import('../src/' + name + '.js');", /动态 import 参数无法静态确定/],
+    ['模板嵌套条件', "await import(`../src/${cond ? 'a' : 'b'}.js`);", /动态 import 模板插值无法静态确定/],
+    ['括号嵌套条件模板', "await import((`../src/${cond ? 'a' : 'b'}.js`));", /动态 import 模板插值无法静态确定/],
+    ['顶层条件表达式', "await import(cond ? '../src/x.js' : '../src/y.js');", /动态 import 参数无法静态确定/],
+    ['未知函数调用', 'await import(getPath());', /动态 import 参数无法静态确定/],
+    ['数组 join 调用', "await import(['../src','x.js'].join('/'));", /动态 import 参数无法静态确定/],
+    ['深度超限括号', `await import(${'('.repeat(40)}'../src/x.js'${')'.repeat(40)});`, /动态 import 参数无法静态确定/],
+    ['长度超限表达式', `await import('../src/' + '${'a'.repeat(5000)}');`, /动态 import 参数无法静态确定/],
+  ];
+  for (const [label, code, re] of cases) {
+    const refs = analyzeTestRefs('test/sample.test.js', code, pathIndex, basenameIndex);
+    assert.ok(refs.unresolvable.length > 0, `${label} 应记 unresolvable`);
+    assert.match(refs.unresolvable[0], re, `${label} 原因应可 grep：${refs.unresolvable[0]}`);
+    const r = selectTests({
+      changedFiles: ['ts-src/x.ts'],
+      tests: [...DEFAULT_SMOKE, 'test/dyn.test.js'],
+      readText: (t) => (t === 'test/dyn.test.js' ? code : ''),
+    });
+    assert.equal(r.mode, 'full', `${label} 应回退全量`);
+    assert.equal(r.full, true);
+    assert.match(r.reason, /full fallback: unresolvable dynamic path ref/);
+  }
+});
+
+test('TA-27 字面量命中与不可求值拼接并存仍全量回退；简单标识符插值沿用保守超集', () => {
+  const mixed = selectTests({
+    changedFiles: ['ts-src/x.ts'],
+    tests: [...DEFAULT_SMOKE, 'test/lit.test.js', 'test/dyn-concat.test.js'],
+    readText: (t) => {
+      if (t === 'test/lit.test.js') return "await import('../src/x.js');\n";
+      if (t === 'test/dyn-concat.test.js') return "await import('../src/' + name + '.js');\n";
+      return '';
+    },
+  });
+  assert.equal(mixed.mode, 'full');
+  assert.equal(mixed.full, true);
+  assert.match(mixed.reason, /unresolvable dynamic path ref/);
+  assert.ok(mixed.reason.includes('test/dyn-concat.test.js'));
+
+  const { pathIndex, basenameIndex } = makeIndexes(['ts-src/x.ts', 'ts-src/y.ts']);
+  const simple = analyzeTestRefs('test/sample.test.js', 'await import(`../${dir}/x.js`);', pathIndex, basenameIndex);
+  assert.ok(simple.hits.has('ts-src/x.ts'));
+  assert.equal(simple.unresolvable.length, 0, '简单标识符插值沿用 037 保守超集，不触发全量回退');
 });

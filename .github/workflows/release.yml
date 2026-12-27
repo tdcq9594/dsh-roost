@@ -253,14 +253,14 @@ jobs:
           ver="${{ needs.check.outputs.version }}"
           pkg="dsh-roost"
           # registry 和 GitHub 都有传播延迟，轮询等它们追上。
-          # 32 次 × 15s ≈ 8 分钟：npm 传播实测可达 7 分钟（2026-11-16 记录），
-          # 原来 3 分钟会误判成「没发出去」。
+          # 48 次 × 15s ≈ 12 分钟：npm 传播实测可达 9 分 10 秒（2026-12-25 1.5.0 发版记录；
+          # 此前 2026-11-16 曾 7 分钟），太短会误判成「没发出去」。
           ok=0
-          for i in $(seq 1 32); do
+          for i in $(seq 1 48); do
             pub=$(npm view "$pkg" version 2>/dev/null || true)
             rel=$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name 2>/dev/null || true)
             if [ "$pub" = "$ver" ] && [ "$rel" = "v$ver" ]; then ok=1; break; fi
-            echo "等待传播（$i/32）：npm=$pub release=$rel"
+            echo "等待传播（$i/48）：npm=$pub release=$rel"
             sleep 15
           done
           if [ "$ok" != 1 ]; then
