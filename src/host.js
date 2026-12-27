@@ -1469,6 +1469,25 @@ export function buildBrokerReviewDeps(env) {
         log: e.log,
     };
 }
+/**
+ * 048（P2-10）：扩展当前是否可用（已安装 + 未停用 + 未撤回）。
+ * 纯函数导出便于单测；宿主内由 `extActiveOf(id)` 现读注册表 / 令牌记录 / forceDeny。
+ *   · 手写目录没有 `ext:<id>` 记录：按未停用处理（与 `scheduleExtWarm` 既有口径一致）；
+ *   · 记录存在且 `enabled` 判关（含字符串 'false'）：停用；
+ *   · `forceDeny` 含 `mcp__<id>__*`：市场撤回（与 `ext-market.revoke()` 同一规则）。
+ */
+export function extActiveNow({ id, installed = false, clientRec = null, forceDeny = [] } = {}) {
+    const key = String(id ?? '').trim();
+    if (!key || !EXT_ID_RE.test(key))
+        return false;
+    if (!installed)
+        return false;
+    if (clientRec && isOff(clientRec.enabled))
+        return false;
+    if (Array.isArray(forceDeny) && forceDeny.includes(`mcp__${key}__*`))
+        return false;
+    return true;
+}
 export function apply(ctx) {
     /**
      * **激活期异常要落盘。**
@@ -11687,6 +11706,8 @@ export function apply(ctx) {
                     runtime: 'inprocess',
                     /** 037：懒建动作表时同样交出钩子注册表（与预热同一份） */
                     hookRegistry: extHookRegistry,
+                    /** 048：懒建动作表同样受启用/撤回门控 */
+                    isActive: extActiveOf,
                     log: (m) => log.warn(`[ext:${extId}] ${m}`),
                 });
                 if (!run?.handled)
@@ -11956,6 +11977,8 @@ export function apply(ctx) {
                     runtime: 'inprocess',
                     /** 037：懒建动作表时同样交出钩子注册表（与预热同一份） */
                     hookRegistry: extHookRegistry,
+                    /** 048：懒建动作表同样受启用/撤回门控 */
+                    isActive: extActiveOf,
                     log: (m) => log.warn(`[ext:${extId}] ${m}`),
                 });
                 if (!run?.handled)
@@ -15034,7 +15057,24 @@ export function apply(ctx) {
             return { ok: true, action: name };
         }
         const joinExtContexts = createExtContextJoiner({
-            listOf: () => extRegistry.list(),
+            /** 048（P2-10）：停用 / 撤回 / 已卸载扩展不注入上下文、不踢预热（一次快照判据，避免逐条重读盘） */
+            listOf: () => {
+                const list = extRegistry.list();
+                const snap = { installedIds: new Set(list.map((x) => x.id)) };
+                try {
+                    if (typeof extClientStore.list === 'function') {
+                        snap.clientsById = new Map((extClientStore.list() || []).map((c) => [String(c?.id ?? ''), c]));
+                    }
+                }
+                catch { /* 快照失败回退逐条 get */ }
+                try {
+                    const fd = capStore?.get?.()?.forceDeny;
+                    if (Array.isArray(fd))
+                        snap.forceDeny = fd;
+                }
+                catch { /* 读不到按空 forceDeny */ }
+                return list.filter((x) => extActiveOf(x.id, snap));
+            },
             readContext: readInProcessContext,
             isWarm: isInProcessWarm,
             onCold: (ext) => scheduleExtWarm(ext),
@@ -15062,6 +15102,52 @@ export function apply(ctx) {
         /** 074：扩展装载 / 预热失败健康表（纯逻辑在 ext-health；host 闭包持有，无模块单例） */
         const extHealth = createExtHealth();
         /**
+         * 048（P2-10）：统一「扩展当前可用」判据。
+         * 每次现读注册表 / `ext:<id>` 令牌记录 / `capStore.forceDeny`，停用与撤回立即生效。
+         */
+        function extActiveOf(id, snap = null) {
+            const key = String(id ?? '').trim();
+            let installed = false;
+            if (snap?.installedIds && typeof snap.installedIds.has === 'function') {
+                installed = snap.installedIds.has(key);
+            }
+            else {
+                try {
+                    installed = extRegistry.list().some((x) => x.id === key);
+                }
+                catch {
+                    installed = false;
+                }
+            }
+            let rec = null;
+            if (snap?.clientsById && typeof snap.clientsById.get === 'function') {
+                rec = snap.clientsById.get(`ext:${key}`) ?? null;
+            }
+            else {
+                try {
+                    rec = extClientStore.get(`ext:${key}`);
+                }
+                catch {
+                    rec = null;
+                }
+            }
+            let forceDeny = [];
+            if (Array.isArray(snap?.forceDeny)) {
+                forceDeny = snap.forceDeny;
+            }
+            else {
+                try {
+                    const fd = capStore?.get?.()?.forceDeny;
+                    if (Array.isArray(fd))
+                        forceDeny = fd;
+                }
+                catch {
+                    forceDeny = [];
+                }
+            }
+            return extActiveNow({ id: key, installed, clientRec: rec, forceDeny });
+        }
+        /**
          * 踢一次异步预热。失败只记 debug 日志，绝不往上抛——
          * 一个扩展写坏不该让她的正常回话变成报错。
          */
@@ -15069,6 +15155,11 @@ export function apply(ctx) {
             const id = ext.id;
             if (warming.has(id))
                 return;
+            /** 048（P2-10）：停用 / 撤回 / 已卸载的扩展直接跳过（不写退避、不占 warming） */
+            if (!extActiveOf(id)) {
+                log.debug(`扩展 ${id} 已停用或撤回，跳过预热`);
+                return;
+            }
             /**
              * U52：先查扩展间依赖（纯逻辑在 `ext-requires`）。
              *
@@ -15134,6 +15225,8 @@ export function apply(ctx) {
                 cfg,
                 /** 037：扩展激活预热时把钩子注册表交给工厂，扩展可经 hooks.on 注册 group/decide */
                 hookRegistry: extHookRegistry,
+                /** 048（P2-10/P2-11）：初始化前与提交钩子前都检查启用/撤回状态 */
+                isActive: extActiveOf,
                 log: (m) => log.debug(`扩展 ${id} 预热：${m}`),
             })
                 .then((r) => {
@@ -21495,6 +21588,8 @@ export function apply(ctx) {
                                             runtime: 'inprocess',
                                             /** 037：面板动作懒建动作表时同样交出钩子注册表（与预热同一份） */
                                             hookRegistry: extHookRegistry,
+                                            /** 048：面板动作懒建动作表同样受启用/撤回门控 */
+                                            isActive: extActiveOf,
                                             /** 扩展侧按函数用；宿主内部是对象，这一层必须换掉 */
                                             log: (m) => log.warn?.(m),
                                         });

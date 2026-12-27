@@ -45,6 +45,49 @@ export { tuwenProblem };
 export const EXT_EVENT_HOOKS = Object.freeze(['group/decide']);
 /** 单个事件钩子的默认同步执行超时（毫秒）：超过就丢弃本次改写并记日志。导出供文档与测试复用。 */
 export const EXT_HOOK_TIMEOUT_MS = 300;
+/** 048（P2-12）：钩子入参隔离副本；优先 structuredClone，遇函数/循环等不可克隆值回落递归复制。 */
+function cloneDecideValue(v, seen = new WeakMap()) {
+    if (v === null || typeof v !== 'object')
+        return v;
+    if (typeof structuredClone === 'function') {
+        try {
+            return structuredClone(v);
+        }
+        catch { /* 含不可克隆值：走递归兜底 */ }
+    }
+    if (seen.has(v))
+        return seen.get(v);
+    if (Array.isArray(v)) {
+        const arr = [];
+        seen.set(v, arr);
+        for (const one of v)
+            arr.push(cloneDecideValue(one, seen));
+        return arr;
+    }
+    const out = {};
+    seen.set(v, out);
+    for (const k of Object.keys(v))
+        out[k] = cloneDecideValue(v[k], seen);
+    return out;
+}
+/** 048：钩子名校验集中一处，注册表与进程内扩展的暂存提交共用同一口径。 */
+function validateHookSpec(name, fn) {
+    const hookName = String(name ?? '');
+    if (!EXT_EVENT_HOOKS.includes(hookName))
+        return { ok: false, reason: `未知钩子：${hookName}` };
+    if (typeof fn !== 'function')
+        return { ok: false, reason: '钩子必须是函数' };
+    return { ok: true, name: hookName };
+}
+/** 048：预分配 token（正整数才认，否则 0 表示由注册表现场递增）。 */
+function preallocatedTokenOf(meta) {
+    const pre = Number(meta?.token);
+    return Number.isInteger(pre) && pre > 0 ? pre : 0;
+}
+/** 048：只有普通对象（非数组）才按既有规则合并进判定。 */
+function isHookResultObject(v) {
+    return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
 /**
  * 创建扩展事件钩子注册表（宿主一份）。
  *
@@ -53,13 +96,19 @@ export const EXT_HOOK_TIMEOUT_MS = 300;
 export function createExtHookRegistry({ log = () => { }, timeoutMs = EXT_HOOK_TIMEOUT_MS } = {}) {
     const hooks = new Map();
     let seq = 0;
+    /** 048：预分配稳定 token（进程内扩展的 hooks.on 需要立刻返回 token，提交时再落注册表）。 */
+    function allocateToken() {
+        return ++seq;
+    }
     function register(name, fn, meta = {}) {
-        const hookName = String(name ?? '');
-        if (!EXT_EVENT_HOOKS.includes(hookName))
-            return { ok: false, reason: `未知钩子：${hookName}` };
-        if (typeof fn !== 'function')
-            return { ok: false, reason: '钩子必须是函数' };
-        const token = ++seq;
+        const spec = validateHookSpec(name, fn);
+        if (!spec.ok)
+            return spec;
+        const hookName = spec.name;
+        const pre = preallocatedTokenOf(meta);
+        const token = pre || ++seq;
+        if (token > seq)
+            seq = token;
         const id = String(meta?.id ?? `hook-${token}`);
         const owner = String(meta?.owner ?? id);
         const list = hooks.get(hookName) || [];
@@ -105,12 +154,14 @@ export function createExtHookRegistry({ log = () => { }, timeoutMs = EXT_HOOK_TI
     }
     function runGroupDecide(decision, info) {
         const list = hooks.get('group/decide') || [];
-        let current = { ...decision };
+        /** 048（P2-12）：返回新对象，且不共享传入 decision 的嵌套引用 */
+        let current = cloneDecideValue(decision);
         for (const entry of list) {
-            const before = { ...current };
+            /** 每个钩子拿独立副本：直接改入参只影响副本，不能污染 current / decision / 其它钩子 */
+            const input = cloneDecideValue(current);
             const started = Date.now();
             try {
-                const out = entry.fn(current, info);
+                const out = entry.fn(input, info);
                 if (out && typeof out.then === 'function') {
                     Promise.resolve(out).catch((e) => {
                         log(`groupDecide 钩子（${entry.id}）异步失败，已忽略：${e?.message ?? e}`);
@@ -122,12 +173,11 @@ export function createExtHookRegistry({ log = () => { }, timeoutMs = EXT_HOOK_TI
                     log(`groupDecide 钩子（${entry.id}）超时（>${timeoutMs}ms），丢弃本次改写`);
                     continue;
                 }
-                if (out && typeof out === 'object') {
+                if (isHookResultObject(out)) {
                     current = { ...current, ...out, reply: out.reply === undefined ? current.reply : out.reply !== false };
                 }
             }
             catch (e) {
-                current = before;
                 log(`groupDecide 钩子（${entry.id}）出错，保持原判定：${e?.message ?? e}`);
             }
         }
@@ -138,6 +188,8 @@ export function createExtHookRegistry({ log = () => { }, timeoutMs = EXT_HOOK_TI
         unregister,
         unregisterOwner,
         runGroupDecide,
+        validate: validateHookSpec,
+        allocateToken,
         list() {
             const out = {};
             for (const [name, entries] of hooks)
