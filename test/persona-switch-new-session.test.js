@@ -270,13 +270,14 @@ test('接线：各切换入口区分 personaKey 与 sessionKey 并走会话重�
   assert.match(unuseBlock, /nextByChatWithKeys\(next\.persona\.byChat, \{ personaKey, sessionKey \}, ''\)/, 'unuse 同时清 personaKey 与 sessionKey 旧键');
   assert.match(unuseBlock, /resetSessionAfterPersonaSwitch\(personaKey, prevSessionPersona, nextSessionPersona, sessionKey\)/);
 
-  const extStart = src.indexOf('onSwitched: ({ id, chatId, senderId, label })');
+  const extStart = src.indexOf('onSwitched: ({ id, chatId, senderId, label, cleared })');
   const extEnd = src.indexOf('log: (m) => log.warn(m),', extStart);
   const extBlock = src.slice(extStart, extEnd);
   assert.match(src.slice(src.indexOf('const extPersonaHooks = createExtPersona('), extEnd), /extPersonaPrevCfg = cfg;/, '扩展切换前记录旧配置');
   assert.match(src.slice(src.indexOf('const extPersonaHooks = createExtPersona('), extEnd), /resolveKeys: \(k\) => resolveChatKeys\(k\)/, '扩展 configure 写映射前先做键解析');
   assert.match(extBlock, /runExtPersonaSwitch\(\{[\s\S]*?resolveKeys: resolveChatKeys, switchEnabled: cfg\.persona\?\.switchNewSession === true,[\s\S]*?resetSession: \(personaKey, sk, ids\) => resetSessionFor\(personaKey, sk, ids\)/, '带 chatId 才由 runExtPersonaSwitch 判定重置；全局/按人保持原行为');
-  assert.match(extBlock, /if \(senderId\)[\s\S]*?return;/, 'senderId 分支不重置');
+  assert.match(extBlock, /if \(senderId\)[\s\S]*?return;/, 'senderId 分支不重置全部会话（只按 P1 作用域处理/延迟）');
+  assert.match(extBlock, /runExtPersonaSwitch\(\{[\s\S]*?remember: \(sk, nextId\) => rememberPersonaForSession\(sk, nextId\)/, '扩展切/清人格后同步刷新会话人格缓存');
 
   const cmdAt = src.indexOf('const cmd = parseSwitchCommand(text, cfg.persona.command.prefix, names);');
   const cmdEnd = src.indexOf('由下一轮注入', cmdAt) > 0 ? src.indexOf('由下一轮注入', cmdAt) : cmdAt + 3000;

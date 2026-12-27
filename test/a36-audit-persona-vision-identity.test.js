@@ -256,10 +256,12 @@ test('036-2a /personas/by-sender 清除带 chatId：旧会话重置、最终人�
   } finally { await closeHost(h); }
 });
 
-test('036-2b /personas/by-sender 清除不带 chatId：只重置发送者最终人格确实变化的会话', async () => {
+test('036-2b /personas/by-sender 清除不带 chatId：只直接重置可确认归属的私聊会话，群会话延迟', async () => {
   const h = await bootHost({
     cfg: { persona: { current: 'default', bySender: { u1: 'teacher' }, byChat: { G2: 'teacher' }, switchNewSession: true } },
     sessions: {
+      u1: { sessionId: 'sess-u1', preset: 'roost-private', title: 'u1 私聊', kind: 'c2c', at: 1 },
+      u2: { sessionId: 'sess-u2', preset: 'roost-private', title: 'u2 私聊', kind: 'c2c', at: 1 },
       G1: { sessionId: 'sess-g1', preset: 'roost-social', title: 'G1', kind: 'group', at: 1 },
       G2: { sessionId: 'sess-g2', preset: 'roost-social', title: 'G2', kind: 'group', at: 1 },
     },
@@ -268,8 +270,29 @@ test('036-2b /personas/by-sender 清除不带 chatId：只重置发送者最终�
     const r = await h.call('/personas/by-sender', { method: 'POST', body: { senderId: 'u1', id: '' } });
     assert.equal(r.status, 200, JSON.stringify(r.json));
     const s = h.readSessions();
-    assert.equal(s.G1.sessionId, '', 'u1 在 G1 回落到全局 default：重置');
-    assert.equal(s.G2.sessionId, 'sess-g2', 'u1 在 G2 最终仍是 teacher（byChat 兜底）：不误清');
+    assert.equal(s.u1.sessionId, '', 'u1 可确认归属的私聊会话立即按旧/新人格键重置');
+    assert.equal(s.u2.sessionId, 'sess-u2', '无关发送者的私聊会话不动');
+    assert.equal(s.G1.sessionId, 'sess-g1', '群会话不直接动（等 u1 下次在该群发言再判）');
+    assert.equal(s.G2.sessionId, 'sess-g2', '群会话不直接动');
+  } finally { await closeHost(h); }
+});
+
+test('036-2b2 /personas/by-sender 指定不带 chatId：只重置 Alice 私聊，Bob 与群会话保留', async () => {
+  const h = await bootHost({
+    cfg: { persona: { current: 'default', bySender: {}, switchNewSession: true } },
+    sessions: {
+      alice: { sessionId: 'sess-alice', preset: 'roost-private', title: 'Alice', kind: 'c2c', at: 1 },
+      bob: { sessionId: 'sess-bob', preset: 'roost-private', title: 'Bob', kind: 'c2c', at: 1 },
+      G1: { sessionId: 'sess-g1', preset: 'roost-social', title: '群', kind: 'group', at: 1 },
+    },
+  });
+  try {
+    const r = await h.call('/personas/by-sender', { method: 'POST', body: { senderId: 'alice', id: 'teacher' } });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    const s = h.readSessions();
+    assert.equal(s.alice.sessionId, '', 'Alice 可确认私聊会话立即重置');
+    assert.equal(s.bob.sessionId, 'sess-bob', 'Bob 会话不受影响');
+    assert.equal(s.G1.sessionId, 'sess-g1', '群会话不直接动');
   } finally { await closeHost(h); }
 });
 

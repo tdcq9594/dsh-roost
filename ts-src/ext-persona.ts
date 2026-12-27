@@ -125,6 +125,27 @@ function applyClearChanges(next, clear, o) {
   return clear.map((w) => applyOneClearChange(next, w, o)).filter(Boolean);
 }
 
+function fallbackPersonaId(senderId, keyId, sessionKey, effectiveOf) {
+  if (senderId) return '';
+  if (keyId) return String(effectiveOf(keyId, '', sessionKey) || 'default');
+  return 'default';
+}
+
+function personaLabelOf(findPersona, id) {
+  return findPersona(id)?.label || id;
+}
+
+/** 切/清人格成功后要回调宿主的信息；clear 覆盖写入（按最终清除态回调一次） */
+function switchedInfoFor({ wantPersona, clear, senderId, keyId, sessionKey, effectiveOf, findPersona }) {
+  if (clear.includes('persona')) {
+    const finalId = fallbackPersonaId(senderId, keyId, sessionKey, effectiveOf);
+    const label = senderId ? '默认设定' : personaLabelOf(findPersona, finalId);
+    return { id: finalId, chatId: keyId, senderId, label, cleared: true };
+  }
+  if (!wantPersona) return null;
+  return { id: wantPersona, chatId: keyId, senderId, label: personaLabelOf(findPersona, wantPersona) };
+}
+
 function readChatId(raw, label = 'chatId') {
   const v = String(raw ?? '').trim();
   if (v.length > MAX_CHAT_ID) {
@@ -189,7 +210,7 @@ export function composePersonaText({ raw = '', label = '', selfName = '', tags =
  * @param {()=>object} p.loadDiskCfg       磁盘配置（整份写的基线）
  * @param {(next:object)=>object} p.saveCfg 整份保存并回写内存，返回新的 cfg
  * @param {(ids:string[])=>void} [p.clearRefs] 删人格后清 `byChat` 里的失效引用
- * @param {(info:{id:string,chatId:string,senderId:string,label:string})=>void} [p.onSwitched] `chatId` 为映射后的 canonical 原始 chatId（未提供 `resolveKeys` 时等于入参）
+ * @param {(info:{id:string,chatId:string,senderId:string,label:string,cleared?:boolean})=>void} [p.onSwitched] `chatId` 为映射后的 canonical 原始 chatId（未提供 `resolveKeys` 时等于入参）；`clear` 包含 `persona` 时也回调并带 `cleared:true`
  * @param {(chatId:string)=>({chatId:string,sessionKey:string})} [p.resolveKeys] 会话键解析：入参可为原始 chatId 或 sessionKey，返回人格映射键与存储/重置键
  * @param {(info:{kind:'save'|'create'|'remove',id:string,chars:number})=>void} [p.onWrite] 写成功后通知（默认 no-op，失败不调用）
  * @param {(m:string)=>void} [p.log]
@@ -499,10 +520,10 @@ export function createExtPersona({
 
       const saved = saveCfg(next);
 
-      if (wantPersona) {
-        const label = findPersona(wantPersona)?.label || wantPersona;
+      const info = switchedInfoFor({ wantPersona, clear, senderId, keyId, sessionKey, effectiveOf, findPersona });
+      if (info) {
         try {
-          onSwitched({ id: wantPersona, chatId: keyId, senderId, label });
+          onSwitched(info);
         } catch (e) {
           /** 提示写不进去不影响人格已经换了 */
           log(`[ext-persona] 切换提示没写上：${e?.message ?? e}`);
