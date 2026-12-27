@@ -39,7 +39,6 @@ function img(ch, extra = {}) {
     mediaType: 'image/png',
     name: `${ch}.png`,
     path: `/tmp/images/${ch}.png`,
-    index: 0,
     from: 'self',
     url: `http://img.local/${ch}.png`,
     ...extra,

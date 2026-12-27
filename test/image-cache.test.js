@@ -134,7 +134,16 @@ test('图片链路：下载失败/非图片都不影响这一轮，消息照样�
 
     const payload = await build(evtOf(3), { send: async () => ({}) });
     assert.equal(payload.text, '看图', '图片全挂也不能把正文弄丢');
-    assert.equal(payload.images.length, 1, '只有那张真图片进来');
+    assert.equal(payload.images.length, 3, '失败的两张也要留占位，原始序号不能前移');
+    assert.deepEqual(payload.images.map((x) => x.index), [0, 1, 2], '占位与成功图按原始顺序排列');
+    assert.equal(payload.images[0].failed, true, '404 首轮确定性失败要留 failed 占位');
+    assert.equal(payload.images[0].reason, 'error', '确定性失败不进「已重试」统计');
+    assert.equal(payload.images[0].data, undefined, '失败项不能被当图片喂给模型');
+    assert.equal(payload.images[1].failed, true, '非图片 MIME 要留 failed 占位');
+    assert.equal(payload.images[1].reason, 'error');
+    assert.equal(payload.images[1].data, undefined, '非图片项不能被当图片喂给模型');
+    assert.equal(payload.images[2].failed, undefined, '第三张是唯一成功图');
+    assert.ok(payload.images[2].data, '成功图照旧带 base64');
     assert.equal(readdirSync(join(dir, 'images')).filter((n) => n.startsWith('qq-')).length, 1);
   } finally {
     cleanup(dir);
@@ -218,7 +227,11 @@ test('连续失败到上限就停：不会无限重试拖住这一轮消息', as
   try {
     const p = await h.build(evtOf(1), { send: async () => ({}) });
     assert.equal(fetches, 3, '最多 3 次');
-    assert.deepEqual(p.images, []);
+    assert.equal(p.images.length, 1, '重试耗尽仍失败也要留占位');
+    assert.equal(p.images[0].index, 0);
+    assert.equal(p.images[0].failed, true);
+    assert.equal(p.images[0].reason, 'download', '经过重试仍失败记 download，仍计入「已重试 3 次」');
+    assert.equal(p.images[0].data, undefined, '失败项不能被当图片喂给模型');
     assert.match(describeAttachments(evtOf(1), p.images).join(''), /没取到/, '仍要给模型一句人话说明');
     assert.match(h.logs.join('\n'), /1\/1 张图没取到（其中 1 张已重试 3 次）/, '把失败张数写进日志，别甩锅给用户重发');
   } finally { cleanup(h.dir); }
@@ -233,7 +246,11 @@ test('确定性失败不重试：非图片格式 / 超大文件只请求一次',
   try {
     const p = await h1.build(evtOf(1), { send: async () => ({}) });
     assert.equal(html, 1);
-    assert.deepEqual(p.images, []);
+    assert.equal(p.images.length, 1, '非图片格式也要留 failed 占位');
+    assert.equal(p.images[0].failed, true);
+    assert.equal(p.images[0].reason, 'error', '确定性失败不进「已重试」统计');
+    assert.equal(p.images[0].data, undefined, '非图片项不能被当图片喂给模型');
+    assert.doesNotMatch(h1.logs.join('\n'), /已重试 3 次/, '确定性失败别误报成重试过');
   } finally { cleanup(h1.dir); }
 
   let big = 0;

@@ -278,7 +278,13 @@ test('T12 只缓存受控图片字节：HTML/空响应/随机字节/404/文本 d
   // BMP 仍按旧行为进 unsupported；PNG 与 data URL 图正常；HTML/空/随机/404 无图
   const kinds = p.images.map((x) => ({ unsupported: !!x.unsupported, mediaType: x.mediaType }));
   assert.equal(kinds.some((k) => k.unsupported && k.mediaType === 'image/bmp'), true, 'BMP 保持 unsupported');
-  assert.equal(p.images.filter((x) => !x.unsupported).length, 2, '只有 PNG 与 data URL 图被喂模型');
+  const fed = p.images.filter((x) => x.data);
+  assert.equal(fed.length, 2, '只有 PNG 与 data URL 图被喂模型');
+  /** HTML/空响应/随机字节/404 各留一条失败占位，原始序号不前移 */
+  const failed = p.images.filter((x) => x.failed);
+  assert.deepEqual(failed.map((x) => x.index), [0, 1, 2, 6], '失败项按原始 index 留占位');
+  assert.deepEqual(failed.map((x) => x.reason), ['error', 'error', 'error', 'error'], '确定性失败记 error');
+  assert.deepEqual(failed.map((x) => x.data), [undefined, undefined, undefined, undefined], '失败项不带图数据');
   const st = cache.stats();
   assert.equal(st.count, 1, '只缓存真实 PNG 一张');
   assert.equal(st.totalBytes, PNG.length);

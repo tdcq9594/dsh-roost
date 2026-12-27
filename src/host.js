@@ -739,7 +739,9 @@ function visionUnseenNotes(dropped) {
 }
 /** 把入站图片按原始位置分类编号，产出转述计划与未看汇总（失败/不支持的项也保留原始序号） */
 function planVisionEntries(all) {
-    const entries = all.map((x, i) => ({ x, no: i + 1, kind: visionEntryKind(x) }));
+    /** 优先用条目上的原始 index（引用图/自身图混排时数组顺序不等于原始顺序），缺省才退回顺序位 */
+    const noOf = (x, i) => (Number.isInteger(x?.index) && x.index >= 0 ? x.index + 1 : i + 1);
+    const entries = all.map((x, i) => ({ x, no: noOf(x, i), kind: visionEntryKind(x) }));
     const usableEntries = entries.filter((e) => e.kind === 'usable');
     const candidates = usableEntries.map((e) => ({ x: e.x, no: e.no, len: String(e.x.data).length }));
     const validVision = (c) => c.len > 100 && c.len <= MAX_B64;
@@ -751,14 +753,14 @@ function planVisionEntries(all) {
     const failed = entries.filter((e) => e.kind === 'failed');
     const unsupported = entries.filter((e) => e.kind === 'unsupported');
     const badData = entries.filter((e) => e.kind === 'invalid');
-    const indices = [
-        ...tooLarge.map((c) => c.no),
-        ...invalid.map((c) => c.no),
-        ...overLimit.map((c) => c.no),
-        ...failed.map((e) => e.no),
-        ...unsupported.map((e) => e.no),
-        ...badData.map((e) => e.no),
-    ].sort((a, b) => a - b);
+    const indices = [...new Set([
+            ...tooLarge.map((c) => c.no),
+            ...invalid.map((c) => c.no),
+            ...overLimit.map((c) => c.no),
+            ...failed.map((e) => e.no),
+            ...unsupported.map((e) => e.no),
+            ...badData.map((e) => e.no),
+        ])].sort((a, b) => a - b);
     const dropped = {
         overLimit: overLimit.length,
         tooLarge: tooLarge.length,
@@ -864,7 +866,7 @@ export async function transcribeChatImages({ visionModel, vision = true, images 
             mode: 'success',
             images: built.images,
             block: built.block,
-            viewed: sent.map((c) => c.no),
+            viewed: [...new Set(sent.map((c) => c.no))],
             dropped,
         };
     }
