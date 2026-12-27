@@ -36,6 +36,7 @@ export const DTS_DOC = 'extension.d.ts';
  */
 const ROUTE_NOTES = {
     'POST /v1/message': '把一条消息送进 QQ（复用现有入站链路，不另写一条）',
+    'POST /v1/turn-request': '请求一次无工具群回合（pluginCall），另需 `agent:write`、`message:write` 与主人指定扩展/群配对。仅收 `{requestId,chatId,reason,context}`，24 小时内同号不重发。详见 [接话判定](接话判定第二波.md)。',
     'POST /v1/send': '扩展直接把文本 / 文件 / 语音 / 官方图文卡片发进会话，不跑模型；`target` 可填 `owner` 由宿主解析主人，或 `recent` 挑最近说过话且有授权的群；`voice` 传扩展数据目录内的 .silk 绝对路径可主动发语音条（须绑 extId），响应体 `voice` 给出发送结果，无语音时为 null',
     'POST /v1/say': '让机器人主动说一句；`pending` 表示进审核，不是已发出',
     'GET /v1/roost.capabilities': '列框架直连协议（roost-host/1）里可扩展调用的能力：只读方法、框架插件注册的 `tool.*`、发消息；`?filter=` 可按名字筛',

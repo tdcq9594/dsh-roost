@@ -34,6 +34,7 @@ import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { writeJsonAtomic } from './atomic.js';
 import { normalizeObserveChatId } from './autotelic-observe.js';
+import { tryRevisit } from './autotelic-revisit.js';
 import { parseConstraintRules, check as constraintCheck } from './autotelic-constraint.js';
 import { appendLedger, readLedger, verifyChain, dayStats, localDayOf, ledgerPath, } from './autotelic-ledger.js';
 import { readDreamSeeds } from './dream.js';
@@ -551,54 +552,54 @@ export function constraintLines(rules = '') {
  * `run(prompt, { sessionId })` 由宿主注入：建/复用独立会话跑一轮，返回文本。
  * 不注入就没法推进（`think` 仍可用），这样单元测试不需要真会话。
  */
-export function createAutotelic({ dir = '', cfgOf = () => ({}), run = null, log = () => { }, now = () => Date.now(), 
+export function createAutotelic({ dir = '', cfgOf = () => ({}), run = null, log = () => { }, now = () => Date.now(),
 /**
  * 决策审计日志（阶段 4，可选注入）：{ append(phase, round, payload) }。
  * 不注入就不写——老调用方/测试零影响；宿主注入 createDecisionLog 后，
  * 立项/推进会各落一行，模型回包作为 payload 原样进哈希链。
  */
-decisionLog = null, 
+decisionLog = null,
 /**
  * 三段决策运行时（阶段 4，可选注入）：{ decideRound(opts) } = createPlanner()。
  * 不注入就没有 decide() 能力，老调用方零影响。
  */
-planner = null, 
+planner = null,
 /**
  * 按人遗忘（可选注入）：`hideText(text) === true` 的观察不进决策。
  * 闭包延迟取值——宿主里 `forgetFilter` 比 autotelic 建得晚。
  */
-hideText = null, 
+hideText = null,
 /**
  * 行动单执行器（阶段 4，可选注入）：{ execute(ticket) } = createExecV5 实例。
  * 不注入就没有 execute() 能力，老调用方零影响。
  */
-executor = null, 
+executor = null,
 /**
  * 反馈回路（阶段 4，可选注入）：createFeedback 实例。用于熔断静默、立项权重过滤、
  * 主人纠偏入表。不注入就不启用，老调用方零影响。
  */
-feedback = null, 
+feedback = null,
 /** 技能层（阶段 4，可选注入）：createSkillStore 实例，面板展示索引/各层条目 */
-skills = null, 
+skills = null,
 /**
  * 复盘回调（P0 修复）：`async (review) => artifact`。宿主注入后，
  * executor.run 终态会回调它 → reviewRound → skills.ingestReflection，
  * 「执行→复盘→沉淀」才真正闭环。不注入则执行器不回调（老行为）。
  */
-reviewer = null, 
+reviewer = null,
 /**
  * 观察层（P1 修复）：createObserve 实例。注入后 decide() 用**真实观察**
  * （她看到的/经历的）而不是账本行（她做过的）——立项依据才对。
  * 不注入退回老行为（账本行冒充观察），老调用方零影响。
  */
-observe = null, 
+observe = null,
 /**
  * 216 房间允许判定（宿主注入）：(chatId) => boolean | { allowed?:boolean, ok?:boolean, reason?:string }。
  * 未注入时默认放行（无法得知宿主群开关）；宿主接线后执行前重核房间是否仍允许。
  */
-isChatAllowed = null, 
+isChatAllowed = null,
 /** 216 等待名单路径（默认 dataDir/waiting-observations.json；测试可注入） */
-waitingFile = '', } = {}) {
+waitingFile = '', revisit = null, } = {}) {
     /** 决策阶段落账：写失败不阻断业务（审计是旁路，与主账本 appendLedger 的语义一致） */
     const noteDecision = async (phase, payload) => {
         if (!decisionLog || typeof decisionLog.append !== 'function')
@@ -871,6 +872,23 @@ waitingFile = '', } = {}) {
         const g = gate(t);
         if (!g.ok)
             return { ok: false, reason: g.reason };
+        if (revisit && state.project) {
+            try {
+                const result = await tryRevisit({
+                    revisit, cfg, now, state, saveState, noteDecision, file: file(), feedback, hideText,
+                    roomAllowed: id => !!isChatAllowed && roomAllowedNow(id).allowed,
+                    quiet: () => inQuietHours(cfg(), new Date(now()).getHours()),
+                    waiting: sig => readWaitingObservations(waitingPath()).some(r => r.signature === sig),
+                    windows: buildObservationWindows,
+                });
+                if (result)
+                    return result;
+            }
+            catch {
+                log('回访读取或校验失败，取消本轮');
+                return { ok: false, outcome: 'revisit_error' };
+            }
+        }
         return state.project ? step({ manual: false }) : think({ manual: false });
     }
     /** 每日复盘：把今天的账本收成一段人话（不调模型，纯统计）。「今天」按本地日期 */

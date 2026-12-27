@@ -173,6 +173,7 @@ dsh plugin --profile web add dsh-roost
 | [使用手册](docs/USER-MANUAL.md)                                             | 配置全文、十二种声音来源、权限页、面板明细、账号迁移、备份、表情包、目录结构、开发测试 |
 | [接入说明](docs/接入说明.md)                                                    | 接入链路与排障（旧版 `/inbound` 契约已废弃，见文首说明）                    |
 | [自驱引擎](docs/自驱引擎.md)                                                   | v1.4.5 起成链：目的引擎默认开、自驱子项默认关；面板入口、配置段、账本     |
+| [群接话设置与回访](docs/接话判定第二波.md) | 主人确认群设置、扩展请求无工具回合、自驱按计划回访原群 |
 | [聊天内切人格指令](docs/聊天内切人格指令.md)                                         | `persona.command`，默认关                       |
 | [面板样式约定](docs/面板样式约定.md)                                            | 面板样式与主题交接契约：令牌体系、外观设置边界、无障碍与验收                |
 | [参与贡献](https://github.com/roost-qq/dsh-roost/blob/main/CONTRIBUTING.md) | 本地跑起来、PR 前检查、代码约定                                   |
@@ -262,12 +263,15 @@ dsh plugin --profile web add dsh-roost
 | 源码（改这里） | 产物（构建生成） | 覆盖范围 |
 |---|---|---|
 | `ts-src/*.ts` | `src/*.js` | 服务端：宿主入口、会话投递、账本、TTS、面板接口 |
-| `client-src/*.ts` | `client/client.js` | 面板前端（浏览器端） |
+| `client-src/modules/*.mts` 与 `client-src/client.ts` 的入口、导出 | `client/client.js` | 面板前端（浏览器端） |
 
 ```bash
+node client-src/assemble.mts  # 修改面板模块后，先类型检查并更新 client.ts 生成区
 npm run build:ts       # 源码 → 产物
 npm run check:ts-sync  # 只校验「产物与源码是否同步」，不写文件（CI 跑这个）
 ```
+
+面板沿用宿主同步加载的单脚本。页面、通用控件、请求与导航在 `modules/` 中按领域维护，使用同名静态导入和末尾具名导出。新增模块时在 `assemble.mts` 的 `order` 登记初始化顺序。请勿手改 `client.ts` 的 `roost-modules` 区间。提交时包含生成区、清单与产物。用 `node client-src/assemble.mts --check` 单独核对模块与生成区，原有哈希检查只覆盖后一步。装配命令用 Node 22.18+ 或 24 及仓库已有的 TypeScript。
 
 三条要知道的：
 
@@ -360,7 +364,18 @@ QQ 侧依托自家的 [栖 Roost](https://github.com/roost-qq/qq-bot-roost)，�
 
 见 [使用手册 · 开发与测试](docs/USER-MANUAL.md#开发与测试) 与 [CONTRIBUTING.md](https://github.com/roost-qq/dsh-roost/blob/main/CONTRIBUTING.md)。
 
-日常改动用 `npm run test:affected` 按 `git diff`（默认基准 `origin/main` → `main`，均无或 git 查询失败时回退全量并注明）选测受影响测试 + 固定 smoke（可加 `--base <ref>` / `--list` / `--full` / `--files <a,b>`，`--files` 不能为空值或吞下一个 flag，显式 `--base` 不存在时退出码 2）；提 PR / 合并前用 `npm run test:parallel`（4 路并行、单测 120s 超时）或 `npm test`，串行复现用 `npm run test:serial`。选测是保守超集（含固定 smoke；无法界定的动态路径引用也会回退全量），合并前与 CI 仍跑全量。
+日常开发用 `npm run test:affected -- --list` 预览选测，去掉 `--list` 执行。默认基准依次为 `origin/main`、`main`，也可指定 `--base <ref>`、`--files <a,b>` 或 `--full`。显式坏基准或空参数会报错。选测包含固定 smoke，保留重命名两端，追踪运行时静态相对路径和测试中的动态导入、读盘引用。无法静态定位的读盘调用会让该测试随源码改动执行。未知配置、无法界定的动态导入、Git 查询失败、默认基准缺失等情况回退全量。静态扫描不能证明覆盖全部运行时依赖，合并前和 CI 仍须跑全量。
+
+全量用 `npm test` 或 `npm run test:parallel`，串行复现用 `npm run test:serial`。并行入口保留每项 120 秒超时，默认按可用 CPU 数减一调度，最少 1 路、最多 8 路。共享机器可以用 `--jobs 4` 限制并行度。重文件先启动，分片时依次放入预估总耗时最短的一片。
+
+```sh
+npm run test:parallel -- --report suite.json
+npm run test:shard -- 1/4 --timings suite.json --list
+npm run test:shard -- 1/4 --timings suite.json --report shard-1.json
+npm run test:parallel -- --repeat 10 --report stress.json test/ext-worker.test.js test/script-wire.test.js
+```
+
+各片须使用同一份测试树与同一份输入报告，按 1/4 到 4/4 分别执行，输出到不同路径。没有报告时用内置估值。报告的 `timings` 为文件平均毫秒数，`runs` 记录每轮用例数、最慢 20 项和失败，`flakes` 列出压力运行中同时有成功与失败的用例。任何一轮失败都会返回非零。报告留在仓库外可避免未跟踪的 JSON 触发全量回退。
 
 </details>
 

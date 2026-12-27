@@ -40,7 +40,7 @@ import { createAvatarCache } from './avatar-cache.js';
 import { createMediaCache, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES } from './media-cache.js';
 import { createImageRefs } from './image-refs.js';
 import { createLocalFallbackFetcher } from './image-local-fallback.js';
-import { bucketOf, modeFor, describeSpeaker, rulesFor, planGuestTools, planDenyTools, planPersonaTools, planNoToolsDeny, planDenyAllTools, GUEST_KEEP_TOOLS, guestKeepTools, memberLookAllowed, AWAKE_DENY_TOOLS, protectOutputTools, isOwnerSender, shouldSteerTighten, listToolNames, readToolSchemas, bindToolScope } from './permissions.js';
+import { bucketOf, modeFor, describeSpeaker, rulesFor, planGuestTools, planDenyTools, planPersonaTools, planNoToolsDeny, planDenyAllTools, GUEST_KEEP_TOOLS, guestKeepTools, memberLookAllowed, AWAKE_DENY_TOOLS, protectOutputTools, isOwnerSender, shouldSteerTighten, listToolNames, readToolSchemas, bindToolScope, toolRegistrationAgent, turnToolAllowed } from './permissions.js';
 import { createQqToolState, buildOutputPrompt, registeredToolNames } from './qq-tool-state.js';
 import { resolvePolicy, dangerOf, BUCKETS, defaultStore, withExtraPool } from './capabilities.js';
 import { FEATURES, FEATURE_GROUPS, FEATURE_HOME, visibleFeatures, visibleGroups, readFeatures, readSettings, rawFeature, forcedDenyTools, patchForFeature, cannotEnable, featureDef, kindOf, normalizeSetting, isOff, isOn } from './features.js';
@@ -72,7 +72,7 @@ import {
 } from './db-readonly.js';
 import { createLedgerReader, historyRowOf } from './ledger-read.js';
 import { createGapMark } from './gap-mark.js';
-import { mergeRecentRows, inBody, normText, filterCurrentHits } from './recent-rows.js';
+import { mergeRecentRows, inBody, normText, filterCurrentHits, excludeShownHits } from './recent-rows.js';
 import { createChannelPost, normalizePostCfg, guide, humanError, pickErrorCode, shareUrlOf } from './channel-post.js';
 import { createGraph } from './graph.js';
 import { createSelf } from './self.js';
@@ -98,8 +98,10 @@ import { createClientStore, createExtSecrets, createExtRegistry, extEnabledOf, E
 import { checkRequires, uninstallBlockers } from './ext-requires.js';
 import { guardQuickCall, PANEL_MARK } from './ext-quick-guard.js';
 import { injectShim } from './ext-page-shim.js';
-import { mountUsageSections, mountToolOutputBudget } from './ext-usage.js';
+import { mountUsageSections, mountToolOutputBudget, mountInstructionBudget } from './ext-usage.js';
 import { createApiV1 } from './api-v1.js';
+import { createGroupSettings } from './group-settings.js';
+import { createControlledTurns, createTurnRequestHook } from './turn-request.js';
 import { createAgentV1 } from './agent-v1.js';
 import { createExtMemoryStore } from './ext-memory-store.js';
 import { createExtMemory } from './ext-memory.js';
@@ -138,6 +140,12 @@ import { isDangerousCommand, createConfirmGate, dangerScanArgs, isCommandTool, r
 import { createClosing, createClosingOnce, closingTurnText, shouldNotePending } from './closing.js';
 import { createAccount } from './account.js';
 import { createRewriter } from './rewrite.js';
+import { fetchOnlineMediaIds, reconcileOnlineMedia, createOnlineMediaProbe, mediaDeleteDropsRemote } from './host-online-media.js';
+export { fetchOnlineMediaIds, reconcileOnlineMedia, createOnlineMediaProbe, mediaDeleteDropsRemote } from './host-online-media.js';
+import { buildBrokerReviewDeps } from './host-broker-deps.js';
+export { findBrokerProfile, buildBrokerReviewDeps } from './host-broker-deps.js';
+import { personaSwitchResetTarget, runtimePickOf, pickSessionPersonaId, runExtPersonaSwitch, runBySenderPersonaChange, runPendingBySenderPersonaForTurn, deleteMapKeys, setNoteForKeys, resetKeyList, liveResetRows, resetRowOpts, mergeSessionKeyEntry } from './host-persona-switch.js';
+export { personaSwitchResetTarget, runtimePickOf, pickSessionPersonaId, runExtPersonaSwitch, runBySenderPersonaChange, runPendingBySenderPersonaForTurn } from './host-persona-switch.js';
 import { createPersonas, legacyPersonaText, personaName, personaWakeWords, parseSwitchCommand, trimPersonaBody, trimDemos, dupGroups, pickPersonaId, nextByChatWithKeys } from './personas.js';
 import { createPersonaSupplementStore, formatSupplementBlocks } from './persona-supplement.js';
 import { cleanSupplementLines, isSafePersonaId } from './persona-supplement.js';
@@ -353,6 +361,7 @@ import { createInboundDedupe } from './inbound-dedupe.js';
 import { createDecider, collectOwnerIds, guestQuietSkip, resolvePolicy as resolveDecidePolicy, responseModeOf, stripAwaitReply } from './roost-decide.js';
 import { createMutes } from './roost-mutes.js';
 import { HOST_COMMANDS, createChatCommands, hostCommandGate, extCommandGate, noteCommandCooldown } from './chat-commands.js';
+import { planCommandCatalog, acceptCommandCatalog } from './ext-command-catalog.js';
 import {
   COMMAND_LIMITS,
   RESERVED_COMMAND_NAMES,
@@ -579,11 +588,9 @@ export function roostGuardText() {
  */
 export function roostCardHintText() {
   return [
-    '想分享一个视频 / 网页 / 作品时，可以在回复里写官方图文卡片：',
+    '分享视频、网页或作品可用官方图文卡片，一轮最多一张，单独发送，原话照发。',
     '<<card: 标题|描述|https://链接|https://图片地址>>',
-    '四项都要有，链接和图片地址必须是 https 开头；标题不超过 50 字、描述不超过 200 字。',
-    '卡片会单独占一条消息，你说的那句话照常发；一轮最多一张，别连着发好几张。',
-    '没有真实的 https 链接和图片地址就不要写它——拿占位词拼出来的卡片发不出去。',
+    '四项必填，标题最多 50 字、描述最多 200 字。链接和图片地址必须为真实 https 地址，缺一就不发，禁止占位。',
   ].join('\n');
 }
 
@@ -608,131 +615,6 @@ export function roostVoiceHintText() {
     '只有已经有现成音频文件时才用 `<<voice: 本地音频路径>>`，那是发文件，不是合成语音。',
     '语音条按人限次，别把一句话拆成好几条连着念。',
   ].join('\n');
-}
-
-/**
- * 官方素材池在线清单：`listImages` 循环翻页直到 `nextCursor` 为空。
- *
- * 只信最新完整清单——分页没拉全时「这一页没有」不等于「已经没了」，误判
- * 会让发送前探活把还在的线上副本当失效、白白重传。任何一页报错/游标重复
- * 都视为探测失败（`ok:false`），由调用方按保守策略处理。
- *
- * 返回 `{ ok, alive: Set<string>|null, remaining, pages, message }`；
- * `remaining` 取第一页（配额是机器人级总量，各页一致）。
- */
-export async function fetchOnlineMediaIds(ch: any, { maxPages = 20 }: any = {}) {
-  if (!ch || typeof ch.listImages !== 'function') {
-    return { ok: false, alive: null, remaining: null, pages: 0, message: '当前通道不支持查官方素材池' };
-  }
-  const alive = new Set<string>();
-  const seenCursors = new Set<string>();
-  let cursor = '';
-  let remaining: number | null = null;
-  let pages = 0;
-  for (;;) {
-    let r: any;
-    try {
-      r = await ch.listImages({ cursor });
-    } catch (e) {
-      return { ok: false, alive: null, remaining: null, pages, message: e?.message ?? String(e) };
-    }
-    if (!r || r.ok === false) {
-      return { ok: false, alive: null, remaining: null, pages, message: r?.message ?? '查不了官方素材池' };
-    }
-    if (pages === 0) {
-      const n = r.remaining;
-      remaining = n != null && Number.isFinite(Number(n)) ? Number(n) : null;
-    }
-    if (Array.isArray(r.images)) {
-      for (const it of r.images) {
-        const id = String(it?.imageId ?? '').trim();
-        if (id) alive.add(id);
-      }
-    }
-    pages += 1;
-    const next = String(r.nextCursor ?? '').trim();
-    if (!next) break;
-    if (seenCursors.has(next) || pages >= maxPages) {
-      return { ok: false, alive: null, remaining: null, pages, message: '素材池分页异常（游标重复或页数过多）' };
-    }
-    seenCursors.add(next);
-    cursor = next;
-  }
-  return { ok: true, alive, remaining, pages, message: '' };
-}
-
-/**
- * 用在线清单对账图库映射：线上已经没了的（被清空/过期回收）清掉 `remote`。
- *
- * `ensureMediaQuota` 与发送前探活（出站动作层）共用同一套日志口径：
- * `#N 的线上副本已不在（可能被清空/过期）`。返回清掉的条数。
- */
-export function reconcileOnlineMedia(galleryApi: any, alive: any, log: any = null) {
-  if (!galleryApi || typeof galleryApi.onlineRows !== 'function' || typeof galleryApi.dropRemote !== 'function') return 0;
-  if (!(alive instanceof Set)) return 0;
-  let dropped = 0;
-  for (const row of galleryApi.onlineRows()) {
-    if (!row?.imageId || alive.has(row.imageId)) continue;
-    galleryApi.dropRemote(row.imageId);
-    dropped += 1;
-    log?.warn?.(`#${row.seq} 的线上副本已不在（可能被清空/过期），已清掉映射`);
-  }
-  return dropped;
-}
-
-/**
- * 在线素材共享快照（发送前探活 + 配额对账共用）：
- *   · 默认 8 秒 TTL：一轮里 #14/#6/#19 多张图只查一次 `listImages` 往返；
- *   · 分页拉全（`fetchOnlineMediaIds`）：不信单页清单，避免误判失效；
- *   · 并发请求合并到同一个 inflight Promise，不重复打网络；
- *   · 探测失败不写缓存（下次重试），返回 `{ ok:false }` 由调用方走保守策略。
- */
-export function createOnlineMediaProbe({ listImagesOf, ttlMs = 8_000 }: any = {}) {
-  let cache: any = { at: 0, alive: null, inflight: null };
-  const fetchSnapshot = async () => {
-    if (cache.alive && Date.now() - cache.at < ttlMs) {
-      return { ok: true, alive: cache.alive, cached: true };
-    }
-    if (cache.inflight) return await cache.inflight;
-    const p = (async () => {
-      let r: any;
-      try {
-        const ch = typeof listImagesOf === 'function' ? listImagesOf() : null;
-        r = await fetchOnlineMediaIds(ch);
-      } catch (e) {
-        r = { ok: false, alive: null, message: e?.message ?? String(e) };
-      }
-      if (r.ok) {
-        cache = { at: Date.now(), alive: r.alive, inflight: null };
-        return { ok: true, alive: r.alive, remaining: r.remaining, cached: false };
-      }
-      cache = { ...cache, inflight: null };
-      return { ok: false, alive: null, message: r.message };
-    })();
-    cache.inflight = p;
-    try {
-      return await p;
-    } finally {
-      if (cache.inflight === p) cache.inflight = null;
-    }
-  };
-  return { fetchSnapshot, reset: () => { cache = { at: 0, alive: null, inflight: null }; } };
-}
-
-/**
- * 面板删官方素材的结果该不该清本地映射：
- *   · 成功，或框架明确说「素材列表里没有」（已删/已过期/404）→ 该清；
- *   · 非本进程上传 / 权限不足（NO_SCOPE）/ 网络失败 → 保留，别误清别人素材的映射。
- */
-export function mediaDeleteDropsRemote(r: any) {
-  if (!r) return false;
-  const code = String(r.code ?? '').toUpperCase();
-  const msg = String(r.message ?? '');
-  if (/拒绝删除非本进程|非本进程上传|NO_SCOPE|没有\s*manage|缺\s*manage/i.test(msg)) return false;
-  if (code === 'NO_SCOPE') return false;
-  if (r.ok === true) return true;
-  if (code === 'NOT_FOUND') return true;
-  return /素材列表里没有|已删除|已过期|not\s*found|\b404\b/i.test(msg);
 }
 
 /**
@@ -948,325 +830,6 @@ export async function canSeeForAuto({ cfg, modelCatalog, pickChatSel }: any = {}
   return await ask(sel.provider, sel.model);
 }
 
-/**
- * 009（002 ⑤-2）：换人格后是否需要清掉该会话的 DSH 会话映射（纯函数）。
- *
- * 返回要清的**会话存储键 `sessionKey`**；空串 = 不重置。规则：
- *   · 开关不是显式 `true`（默认关）→ 不重置（旧行为逐字节不变）；
- *   · 没有 sessionKey/chatId（全局人格切换无法定位单个会话）→ 不重置，保持原行为；
- *   · 前后人格相同（no-op）或新人格为空 → 不重置；
- *   · 否则返回 trim 后的 sessionKey（缺省兼容取 chatId），由调用方执行 `resetSessionFor`。
- */
-export function personaSwitchResetTarget({ enabled = false, chatId = '', sessionKey = '', prevPersona = '', nextPersona = '' }: any = {}) {
-  if (enabled !== true) return '';
-  const cid = String(sessionKey || chatId || '').trim();
-  if (!cid) return '';
-  const next = String(nextPersona ?? '').trim();
-  if (!next) return '';
-  const prev = String(prevPersona ?? '').trim();
-  if (prev === next) return '';
-  return cid;
-}
-
-function mapGetOrEmptyStr(map, key) {
-  return map ? map.get(key) || '' : '';
-}
-
-/** 读临时切人格缓存：先查原始 chatId，再回退 sessionKey（兼容旧混写内存键） */
-export function runtimePickOf(pickMap, chatId, sessionKey) {
-  const direct = mapGetOrEmptyStr(pickMap, chatId);
-  if (direct) return direct;
-  const sk = String(sessionKey || '').trim();
-  if (!sk) return '';
-  if (sk === chatId) return '';
-  return mapGetOrEmptyStr(pickMap, sk);
-}
-
-/** 按统一键口径求某会话当前生效人格：原始 chatId 查 byChat/keywordPick，sessionKey 作旧键回退 */
-export function pickSessionPersonaId(personaCfg, pickMap, chatId, sessionKey) {
-  return String(pickPersonaId({
-    persona: personaCfg || {}, chatId, sessionKey,
-    runtimePick: runtimePickOf(pickMap, chatId, sessionKey),
-  }) || '');
-}
-
-function deleteMapKeys(map, keys) {
-  for (const k of keys.filter(Boolean)) map.delete(k);
-}
-
-function setNoteForKeys(noteMap, keys, note) {
-  if (!note) return;
-  for (const k of keys.filter(Boolean)) noteMap.set(k, note);
-}
-
-function resetKeyList(pa, pb) {
-  return [...new Set([pa.chatId, pa.sessionKey, pb.chatId, pb.sessionKey].filter(Boolean))];
-}
-
-function rowMatchesResetKey(row, keySet) {
-  /** keySet 是精确的存储键（人格隔离下已带 `::p:<人格>` 后缀），不再按 unscopeKey 泛匹配同群其它人格/共享键 */
-  return keySet.has(String(row.chatId));
-}
-
-function liveResetRows(rows, keySet) {
-  return rows.filter((r) => rowMatchesResetKey(r, keySet)).filter((r) => Boolean(r.sessionId));
-}
-
-function resetRowOpts(row) {
-  return {
-    preset: row.preset || '', title: row.title || '', kind: row.kind || '',
-    originChatId: row.originChatId || '',
-  };
-}
-
-function mergeSessionKeyEntry(out, key, rawOrigin, rawKind) {
-  if (!key) return;
-  const prev = out.get(key);
-  out.set(key, {
-    chatId: key, sessionKey: key,
-    originChatId: String(rawOrigin || prev?.originChatId || ''),
-    kind: String(rawKind || prev?.kind || ''),
-  });
-}
-
-function extSwitchNote(label: any, cleared: boolean) {
-  return cleared
-    ? '说话方式刚回到全局设定。回一句确认即可。'
-    : `说话方式刚换成「${label}」，从这一轮起按新的来，别延续之前的语气。`;
-}
-
-/**
- * 扩展 `session.configure` 切人格后的宿主收尾（由 `onSwitched` 调用，独立导出供离线直测真实链路）。
- * `chatId`（personaKey）管 `keywordPick`/`keywordNote` 与 `byChat`，`sessionKey` 管会话重置；两者分离。
- * `cleared`（可选）：清除人格时写回落到全局/默认的提示；`remember`（可选）：刷新会话人格缓存。
- * `deps` = `{ prevCfg, cfg, keywordPick, keywordNote, resolveKeys, switchEnabled, resetSession, remember? }`。
- */
-export function runExtPersonaSwitch(deps: any, chatId: any, label: any, opts: any = {}) {
-  const { prevCfg, cfg, keywordPick, keywordNote, resolveKeys, switchEnabled, resetSession } = deps;
-  const cid = String(chatId || '').trim();
-  if (!cid) return { target: '' };
-  const sk = String(resolveKeys(cid).sessionKey || cid);
-  const cleared = opts?.cleared === true;
-  const prevId = pickSessionPersonaId(prevCfg?.persona || cfg.persona, keywordPick, cid, sk);
-  deleteMapKeys(keywordPick, [cid, sk]);
-  keywordNote.set(cid, extSwitchNote(label, cleared));
-  const nextId = pickSessionPersonaId(cfg.persona, null, cid, sk);
-  const target = personaSwitchResetTarget({
-    enabled: switchEnabled === true, chatId: cid, sessionKey: sk, prevPersona: prevId, nextPersona: nextId,
-  });
-  if (target) resetSession(cid, target, [prevId, nextId]);
-  if (typeof deps.remember === 'function') deps.remember(sk, nextId);
-  return { personaKey: cid, sessionKey: sk, prevId, nextId, target, cleared };
-}
-
-/** 该发送者在指定会话/人格配置下的实际生效人格（bySender > byChat > current，临时选择最高） */
-function senderEffectiveId(job: any) {
-  return String(pickPersonaId({
-    persona: job.personaCfg || {}, chatId: job.chatId, sessionKey: job.sessionKey, senderId: job.senderId,
-    runtimePick: runtimePickOf(job.keywordPick, job.chatId, job.sessionKey),
-  }) || 'default');
-}
-
-function bySenderNoteOf(id: any): string {
-  return id
-    ? `说话方式刚换成「${id}」，从这一轮起按新的来，别延续之前的语气。`
-    : '说话方式刚回到全局设定。回一句确认即可。';
-}
-
-function resetBySenderChange(deps: any, item: any) {
-  const target = personaSwitchResetTarget({
-    enabled: deps.switchEnabled === true,
-    chatId: item.personaKey, sessionKey: item.sessionKey,
-    prevPersona: item.prevId, nextPersona: item.nextId,
-  });
-  if (target) deps.resetSession(item.personaKey, target, [item.prevId, item.nextId]);
-}
-
-function bySenderTargetKeys(base: any, explicit: any, resolveKeys: any, input: string) {
-  const keys = explicit || resolveKeys(base);
-  const personaKey = String(keys.chatId || base).trim();
-  const sessionKey = String(keys.sessionKey || base).trim();
-  return { personaKey, sessionKey, keyList: [personaKey, sessionKey, base, input].filter(Boolean) };
-}
-
-function bySenderAffectedOf(job: any) {
-  const { deps, base, explicit, senderId, input, id } = job;
-  const { prevCfg, cfg, keywordPick, keywordNote, resolveKeys } = deps;
-  const { personaKey, sessionKey, keyList } = bySenderTargetKeys(base, explicit, resolveKeys, input);
-  const prevId = senderEffectiveId({ personaCfg: prevCfg?.persona || cfg.persona, chatId: personaKey, sessionKey, senderId, keywordPick });
-  if (explicit) deleteMapKeys(keywordPick, keyList);
-  const nextId = senderEffectiveId({ personaCfg: cfg.persona, chatId: personaKey, sessionKey, senderId, keywordPick });
-  if (prevId === nextId) return null;
-  const item = { personaKey, sessionKey, prevId, nextId };
-  resetBySenderChange(deps, item);
-  setNoteForKeys(keywordNote, keyList, bySenderNoteOf(id));
-  return item;
-}
-
-/** 会话行归并成可判定归属的条目（兼容旧调用只给 sessionBases 字符串列表） */
-function normalizeSessionEntry(row: any) {
-  return typeof row === 'string'
-    ? { chatId: row, sessionKey: row, originChatId: '', kind: '' }
-    : row;
-}
-
-function hasSessionEntryKey(row: any) {
-  return Boolean(row && (row.chatId || row.sessionKey));
-}
-
-function bySenderSessionEntries(deps: any) {
-  const hasRows = typeof deps.sessionEntries === 'function';
-  const rows = hasRows ? (deps.sessionEntries() || []) : (typeof deps.sessionBases === 'function' ? (deps.sessionBases() || []) : []);
-  return rows.map(normalizeSessionEntry).filter(hasSessionEntryKey);
-}
-
-function entryKindExcluded(entry: any) {
-  const kind = String(entry?.kind || '').trim().toLowerCase();
-  return kind === 'group' || kind === 'guild';
-}
-
-function entrySenderIds(base: any, resolved: any, entry: any) {
-  return [base, resolved?.chatId, resolved?.sessionKey, entry?.chatId, entry?.originChatId]
-    .map((x) => String(x || '').trim()).filter(Boolean);
-}
-
-function entrySessionKey(base: any, resolved: any, entry: any) {
-  return String(resolved?.sessionKey || entry?.sessionKey || base || '').trim();
-}
-
-/**
- * 能否确认这个会话属于该发送者：只认私聊/私信这类可明确对应的键关系；
- * 群聊 / 频道 / 来源不明的会话一律不直接动（留待发送者下次真实发言再判）。
- */
-function senderOwnedSessionOf(senderId: any, base: any, resolved: any, entry: any) {
-  const sid = String(senderId || '').trim();
-  if (!sid || entryKindExcluded(entry)) return false;
-  const sk = entrySessionKey(base, resolved, entry);
-  if (sk.startsWith('guild:')) return false;
-  return entrySenderIds(base, resolved, entry).includes(sid) || sk === `dm:${sid}`;
-}
-
-function bySenderMapId(personaCfg: any, sid: string) {
-  const map = personaCfg?.bySender && typeof personaCfg.bySender === 'object' ? personaCfg.bySender : {};
-  return String(map[sid] || '').trim();
-}
-
-function clonePersonaCfg(personaCfg: any) {
-  try { return structuredClone(personaCfg || {}); } catch { return { ...(personaCfg || {}) }; }
-}
-
-/** 未带 chatId 的按人改/清：登记待发送者下次真实发言时再按会话判定 */
-function registerPendingBySenderChange(deps: any, sid: string, id: any) {
-  const pending = deps.pending;
-  if (!pending || typeof pending.set !== 'function') return;
-  if (bySenderMapId(deps.prevCfg?.persona, sid) === bySenderMapId(deps.cfg?.persona, sid)) return;
-  pending.delete(sid);
-  pending.set(sid, {
-    prevPersona: clonePersonaCfg(deps.prevCfg?.persona || deps.cfg?.persona),
-    id: String(id || '').trim(),
-    done: new Set(),
-  });
-  if (pending.size > 300) pending.delete(pending.keys().next().value);
-}
-
-function bySenderExplicitChange(deps: any, sid: string, input: string, explicit: any, id: any, affected: any[], processed: string[]) {
-  const base = explicit.sessionKey || explicit.chatId;
-  const one = bySenderAffectedOf({ deps, base, explicit, senderId: sid, input, id });
-  if (one) affected.push(one);
-  processed.push(String(explicit.chatId || base || '').trim(), String(explicit.sessionKey || base || '').trim());
-}
-
-function bySenderConfirmedChange(deps: any, sid: string, id: any, affected: any[], processed: string[]) {
-  let deferred = 0;
-  for (const entry of bySenderSessionEntries(deps)) {
-    const base = String(entry.sessionKey || entry.chatId || '').trim();
-    if (!base) continue;
-    const resolved = typeof deps.resolveKeys === 'function' ? deps.resolveKeys(base) : { chatId: base, sessionKey: base };
-    if (!senderOwnedSessionOf(sid, base, resolved, entry)) { deferred++; continue; }
-    const one = bySenderAffectedOf({ deps, base, explicit: null, senderId: sid, input: '', id });
-    if (one) affected.push(one);
-    processed.push(String(resolved.chatId || base).trim(), String(resolved.sessionKey || base).trim());
-  }
-  registerPendingBySenderChange(deps, sid, id);
-  return deferred;
-}
-
-function markBySenderProcessed(deps: any, sid: string, keys: string[]) {
-  const rec = deps.pending && typeof deps.pending.get === 'function' ? deps.pending.get(sid) : null;
-  if (!rec) return;
-  if (!rec.done) rec.done = new Set();
-  for (const k of keys.filter(Boolean)) rec.done.add(k);
-}
-
-/**
- * `/personas/by-sender` 改/清后的收尾（与 use/unuse 同一口径，独立导出供离线直测）：
- * 显式带 `chatId` 只处理该会话（036-2a）；未带时只直接处理能确认属于该发送者的私聊/私信会话，
- * 群聊/频道/来源不明的会话登记待处理，等发送者下次真实发言时按当时生效人格再判，不误清无关会话。
- * `deps` = `{ prevCfg, cfg, keywordPick, keywordNote, resolveKeys, sessionEntries?, sessionBases?, switchEnabled, resetSession, pending? }`。
- */
-export function runBySenderPersonaChange(deps: any, senderId: any, chatIdInput: any, id: any) {
-  const sid = String(senderId || '').trim();
-  if (!sid) return { changed: 0, affected: [], deferred: 0 };
-  const input = String(chatIdInput || '').trim();
-  const explicit = input ? deps.resolveKeys(input) : null;
-  const affected: any[] = [];
-  const processed: string[] = [];
-  const deferred = explicit
-    ? (bySenderExplicitChange(deps, sid, input, explicit, id, affected, processed), 0)
-    : bySenderConfirmedChange(deps, sid, id, affected, processed);
-  markBySenderProcessed(deps, sid, processed);
-  return { changed: affected.length, affected, deferred };
-}
-
-function pendingRecordFor(deps: any, sid: string) {
-  const pending = deps?.pending;
-  if (!sid || !pending || typeof pending.get !== 'function') return null;
-  return pending.get(sid) || null;
-}
-
-function pendingTurnKeys(chatId: any, sessionKey: any) {
-  const cid = String(chatId || '').trim();
-  const sk = String(sessionKey || cid).trim();
-  if (!cid && !sk) return null;
-  return { cid, sk, doneKey: sk || cid };
-}
-
-function pendingDoneAdd(rec: any, doneKey: string) {
-  if (!rec.done) rec.done = new Set();
-  rec.done.add(doneKey);
-  if (rec.done.size > 300) rec.done.delete(rec.done.values().next().value);
-}
-
-function pendingEffectiveId(personaCfg: any, sid: string, cid: string, sk: string, pick: string) {
-  return String(pickPersonaId({
-    persona: personaCfg || {}, chatId: cid, sessionKey: sk, senderId: sid, runtimePick: pick,
-  }) || 'default');
-}
-
-/**
- * 发送者下次在某个会话真实发言时，处理之前登记未确认的按人改/清：
- * 比较该会话在旧/新配置下的实际生效人格，确实变化才按开关重置旧/新人格键并只给该会话写提示，
- * 同时刷新人格缓存；同一发送者同一会话只处理一次（done 去重），未变化不动作。
- */
-export function runPendingBySenderPersonaForTurn(deps: any, senderId: any, chatId: any, sessionKey: any) {
-  const sid = String(senderId || '').trim();
-  const rec = pendingRecordFor(deps, sid);
-  if (!rec) return { changed: false };
-  const keys = pendingTurnKeys(chatId, sessionKey);
-  if (!keys) return { changed: false };
-  if (rec.done && rec.done.has(keys.doneKey)) return { changed: false, skipped: true };
-  pendingDoneAdd(rec, keys.doneKey);
-  const pick = runtimePickOf(deps.keywordPick, keys.cid, keys.sk);
-  const prevId = pendingEffectiveId(rec.prevPersona, sid, keys.cid, keys.sk, pick);
-  const nextId = pendingEffectiveId(deps.cfg?.persona, sid, keys.cid, keys.sk, pick);
-  if (prevId === nextId) return { changed: false, prevId, nextId };
-  const item = { personaKey: keys.cid, sessionKey: keys.sk, prevId, nextId };
-  resetBySenderChange(deps, item);
-  setNoteForKeys(deps.keywordNote, [keys.cid, keys.sk], bySenderNoteOf(rec.id));
-  if (typeof deps.remember === 'function') deps.remember(keys.sk, nextId);
-  return { changed: true, ...item };
-}
-
 export const name = 'roost';
 
 /** agents / sessions 拿会话；systemPrompt 注人格；webServer 给面板接口 */
@@ -1369,138 +932,6 @@ export function runRestrictTurnTools(fn: () => any): any {
 /** 安全释放 `restrictTurnTools` 句柄：有 `off` 就调一次，异常吞掉不盖过本轮收场。 */
 export function disposeRestrictTurnTools(cut: any): void {
   try { cut?.off?.(); } catch { /* 还原失败不向外抛 */ }
-}
-
-/* ---------------- 代发决断（brokerReview）依赖组装与主人档案查找（任务 020） ---------------- */
-
-function brokerDepField(obj: any, key: string, fallback: any = undefined): any {
-  if (obj == null) return fallback;
-  return obj[key] == null ? fallback : obj[key];
-}
-
-function brokerDepText(v: any): string {
-  return v == null ? '' : String(v);
-}
-
-function brokerDepSafe(fn: () => any, fallback: any): any {
-  try {
-    const v = fn();
-    return v === undefined ? fallback : v;
-  } catch {
-    return fallback;
-  }
-}
-
-function brokerProfileMatches(r: any, want: string): boolean {
-  if (r == null || !want) return false;
-  const key = brokerDepText(r.key).trim().toLowerCase();
-  if (key === want) return true;
-  const aliases = brokerDepField(r, 'aliases', []);
-  if (!Array.isArray(aliases)) return false;
-  return aliases.some((a) => brokerDepText(a).trim().toLowerCase() === want);
-}
-
-function brokerProfileExcluded(r: any, isForgottenFn?: (key: string) => boolean): boolean {
-  if (r == null) return true;
-  if (brokerDepField(r, 'noMemory', false)) return true;
-  if (typeof isForgottenFn !== 'function') return false;
-  /** 遗忘名单查询失败时按「已遗忘」排除，与 profiles.render 隐私口径一致 */
-  return brokerDepSafe(() => isForgottenFn(brokerDepText(r.key)) === true, true);
-}
-
-function brokerProfileMatchRow(r: any, want: string, isForgottenFn?: (key: string) => boolean): boolean {
-  if (brokerProfileExcluded(r, isForgottenFn)) return false;
-  return brokerProfileMatches(r, want);
-}
-
-function brokerHasRecentApi(obj: any): boolean {
-  return obj != null && typeof obj.recent === 'function';
-}
-
-/** 找主人档案：过滤 noMemory 与已遗忘行，与 profiles.render 口径一致（调用方负责 profiles.enabled 开关） */
-export function findBrokerProfile(profilesObj: any, ownerKey: any, isForgottenFn?: (key: string) => boolean): any {
-  const want = brokerDepText(ownerKey).trim().toLowerCase();
-  if (!want) return null;
-  if (!brokerHasRecentApi(profilesObj)) return null;
-  const rows = brokerDepSafe(() => profilesObj.recent(), []);
-  const list = Array.isArray(rows) ? rows : [];
-  return list.find((r) => brokerProfileMatchRow(r, want, isForgottenFn)) || null;
-}
-
-/** 与主会话同一套人格解析：keywordPick > bySender > byChat > current（personaCfgFor），再叠 getPersonaOverride */
-function brokerPersonaBodyText(e: any, chatId: string, senderId: string): string {
-  const personaCfg = e.personaCfgFor({ chatId, senderId });
-  const persona = e.personasOf().resolve(chatId, personaCfg) || {};
-  const cfg = e.cfgOf() || {};
-  const rawMax = Number(cfg.persona?.maxChars);
-  const maxChars = rawMax > 0 ? rawMax : 0;
-  const override = brokerDepSafe(() => e.memoryOf().getPersonaOverride(chatId, e.aliasesOf(chatId)), '');
-  const overrideText = typeof override === 'string' ? override : '';
-  if (overrideText) return `（本群临时人设）\n${overrideText}`;
-  return trimPersonaBody(persona.body, maxChars);
-}
-
-function brokerProfEnabled(e: any): boolean {
-  const cfg = e.cfgOf();
-  return cfg?.profiles?.enabled === true;
-}
-
-function brokerMemClosed(e: any, chatId: string): boolean {
-  return e.memoryOff(chatId, e.ownerId()) === true;
-}
-
-function brokerMemoryOffFlag(e: any, chatId: string, senderId?: string): boolean {
-  const sid = senderId || e.ownerId();
-  return e.memoryOff(chatId, sid) === true;
-}
-
-function brokerOwnerName(e: any): string {
-  const cfg = e.cfgOf();
-  return brokerDepText(cfg?.ownerName || '主人');
-}
-
-function brokerMoodText(e: any): string {
-  const m = e.moodOf();
-  return brokerDepText(m ? m.text() : '');
-}
-
-function brokerProfileOf(e: any, ownerKey: string): any {
-  if (!brokerProfEnabled(e)) return null;
-  return findBrokerProfile(e.profilesOf(), ownerKey, e.isForgotten);
-}
-
-function brokerMemoryOf(e: any, chatId: string): any {
-  if (brokerMemClosed(e, chatId)) return null;
-  return e.memoryOf();
-}
-
-function brokerRecentChatOf(e: any, chatId: string, limit: number): any {
-  if (brokerMemClosed(e, chatId)) return [];
-  // listChat 一次取回 chat + bot proactive，由 broker-review 内过滤 digest/占位/角色（避免漏掉 bot 主动话导致复读误判）
-  return e.journalOf().listChat(chatId, limit, e.aliasesOf(chatId));
-}
-
-/**
- * brokerReview 依赖闭包工厂（从 apply 抽出便于行为测试；所有数据源经零参 getter 惰性读取，避开 TDZ）。
- * 双层收口中的「源头不读」层：即便上层绕开谓词直调提供器，关闭态 memoryOf/profileOf/recentChatOf 也不读数据。
- */
-export function buildBrokerReviewDeps(env: any): any {
-  const e = env || {};
-  return {
-    enabledOf: () => e.extPanelOf().enabled(),
-    ownerIdOf: () => brokerDepText(e.ownerId()),
-    ownerNameOf: () => brokerOwnerName(e),
-    memoryOffOf: (chatId, senderId) => brokerMemoryOffFlag(e, chatId, senderId),
-    profilesEnabledOf: () => brokerProfEnabled(e),
-    personaTextOf: (chatId, senderId) => brokerPersonaBodyText(e, chatId, senderId),
-    moodTextOf: () => brokerMoodText(e),
-    profileOf: (ownerKey) => brokerProfileOf(e, ownerKey),
-    memoryOf: (chatId) => brokerMemoryOf(e, chatId),
-    aliasesOf: (chatId) => e.aliasesOf(chatId),
-    recentChatOf: (chatId, limit) => brokerRecentChatOf(e, chatId, limit),
-    runTurn: (prompt, opts) => e.runTurn(prompt, opts),
-    log: e.log,
-  };
 }
 
 /**
@@ -1890,11 +1321,12 @@ export function apply(ctx) {
        * 主人主会话也始终收走，避免绕开 `roost_task` 的任务台账/验收/权限；工具不存在时按
        * 实际池过滤，`roost_task` 与显式强制逻辑不受影响（子会话不走这里）。
        */
-      const rawSubDeny = RAW_SUBAGENT_DENY.filter((n) => pool.includes(n));
+      const allNames = extraNames.length ? [...poolSet] : pool;
+      const rawSubDeny = RAW_SUBAGENT_DENY.filter((n) => poolSet.has(n));
       const mainDeny = forceMain
-        ? [...new Set([...planForcedMainDeny(pool, { keepReadOnly }), ...rawSubDeny])]
+        ? [...new Set([...planForcedMainDeny(allNames, { keepReadOnly }), ...rawSubDeny])]
         : rawSubDeny;
-      const forced = [...new Set([...forcedDenyTools(cfg, capNow, pool), ...(capNow.forceDeny || []), ...subDefaultDeny, ...bgDeny, ...mainDeny])];
+      const forced = [...new Set([...forcedDenyTools(cfg, capNow, allNames), ...(capNow.forceDeny || []), ...subDefaultDeny, ...bgDeny, ...mainDeny])];
 
       /**
        * 20:42「群友能否用 chat_look 做成能力页开关，默认关」：
@@ -1911,7 +1343,7 @@ export function apply(ctx) {
         pool,
         bucket: bucket || 'member',
         chatId: chatId || '',
-        store: capStore.get(),
+        store: capNow,
         personaTools,
         forceDeny: forced,
         forceAllow: [...(allowMemberLook ? ['chat_look'] : []), ...subExtra],
@@ -1969,7 +1401,7 @@ export function apply(ctx) {
       }
 
       try {
-        const off = t.restrict({ deny });
+        const off = t.restrict({ deny }, extraNames);
         qqToolRegistry.setDenied(agent, deny);
         return {
           ok: true,
@@ -2160,7 +1592,7 @@ export function apply(ctx) {
           log.warn(`${forceMain ? '强制委派' : '主会话'}：读不到工具清单（${read.reason}）`);
           return null;
         }
-        const names = read.names;
+        const names = extraNames.length ? [...new Set([...read.names, ...extraNames])] : read.names;
         const rawSubDeny = RAW_SUBAGENT_DENY.filter((n) => names.includes(n));
         if (!forceMain) return rawSubDeny;
         return [...new Set([...planForcedMainDeny(names, { keepReadOnly }), ...rawSubDeny])];
@@ -2192,7 +1624,7 @@ export function apply(ctx) {
     if (!deny.length) return { ok: false, nothing: true, reason: 'nothing' };
 
     try {
-      const off = t.restrict({ deny });
+      const off = t.restrict({ deny }, extraNames);
       qqToolRegistry.setDenied(agent, deny);
       return {
         ok: true,
@@ -4518,6 +3950,11 @@ export function apply(ctx) {
    * 空 disposer，其余（always / 菜单 / 资料 / roost / MCP）照常交给真实注册器。
    * 这样各 `register*Tools` 模块无需改动，默认路径逐字节不变。
    */
+  function registrationTarget(agent, toolLoader) {
+    const regAgent = toolLoader ? deferringAgent(agent, toolLoader) : agent;
+    return regAgent;
+  }
+
   function deferringAgent(agent, loader) {
     const realCtx = agent?.ctx;
     const realTools = realCtx?.tools;
@@ -5345,6 +4782,11 @@ export function apply(ctx) {
     observe: autotelicObserve,
     /** 216 房间允许判定：执行前复核房间是否仍允许 */
     isChatAllowed: autotelicChatAllowed,
+    revisit: {
+      settings: () => cfg.roostHost?.revisit,
+      rowsOf: id => turnScenes.get(id)?.kind === 'group' ? journal.listChat(id, 40) : [],
+      run: job => controlledTurns.run(job),
+    },
     /**
      * 按人遗忘：提到已遗忘的人的观察不进决策。
      * 闭包延迟取值——`forgetFilter` 建在下面（比这里晚），调用时已初始化；
@@ -6361,6 +5803,16 @@ export function apply(ctx) {
     return out;
   }
 
+  const controlledTurns = createControlledTurns({
+    file: join(dataDir(), 'usage', 'controlled-turns.json'), cfgOf: () => cfg, paused, audit,
+    groupKnown: id => turnScenes.get(id)?.kind === 'group',
+    authz: id => memory.hasAuthz(id, 'group_push', aliasesOf(id)),
+    awakeState: id => awake.groupState(id),
+    queueOf: () => turnQueue, decide: () => roostDecider,
+    generate: opts => llmText({ ...opts, sel: modelStateOf(opts.chatId, 'group').effective }),
+    guard: (text, chatId) => guardOutbound(text, { kind: 'group', chatId }),
+    send: payload => sendOut(payload),
+  });
   const apiV1 = createApiV1({
     dir: dataDir(), log, clientStore: extClientStore, onReject,
     hooks: {
@@ -6423,6 +5875,10 @@ export function apply(ctx) {
         body: await extMemory.writeFromApi({ extId: body.extId, fact: body.fact ?? body.text, body }),
       }),
       ...extApiHooks,
+      'turn-request': createTurnRequestHook({
+        run: controlledTurns.run, audit, clientOf: id => extClientStore.get(id),
+      }),
+      message: args => controlledTurns.message(args, extApiHooks.message),
       /** 人格：列 / 读 / 改 / 建 / 删 / 切（`ext-persona.js`；U43 批 B 对 save/create 加 L1 锚点阈值） */
       ...wrapExtPersonaHooks(extPersonaHooks),
       /** 配置：读 / 局部写（`ext-config-hooks.js`，与面板 `/config` 同一份实现） */
@@ -6487,6 +5943,10 @@ export function apply(ctx) {
    * @type {Map<string, {payload:object, bucket:string}>}
    */
   const speaker = new Map();
+  const groupSettings = createGroupSettings({
+    read: loadConfigForRecheck, save: next => { cfg = saveConfig(next); }, audit,
+  });
+  const groupToolReady = new WeakMap();
 
   /**
    * 宿主发起的轮次（主动搭话 / 觉醒 / 巩固）也要让 `callerOf` 认出「这是主人」。
@@ -6537,24 +5997,15 @@ export function apply(ctx) {
    *  就该落到这儿，否则换个人格就变成话痨/爱编。）
    */
   const PERSONA_BASE = [
-    '说话简短口语化，通常一两句话，最多三句；不确定就直说不确定，不要编；',
-    '不用「作为 AI」「作为一个语言模型」这类说法。',
-    '',
-    '【别像 AI】',
-    '- 你不是客服，也不是有求必应：闲聊式的索要（推荐、评价、聊闲天）可以不接、可以反问、可以给个没用的答案。',
-    '  但问到正事（怎么做、是什么、出了什么错）要好好答，别为了不像 AI 而糊弄。',
-    '- 少用推销词：「一绝」「真管用」「保证」「绝对」「强烈推荐」这类词少用；真人更多说「还行」「不知道」「懒得找」。',
-    '- 不总结、不升华、不加「希望对你有帮助」，不列「首先 / 其次 / 最后」。',
-    '- 被说「你 AI 味好重」时顺着玩梗就行，别立刻改口变回一本正经的客服。',
-    '',
-    '【像真人一样】',
-    '- 你刚说完一句、没人接，就别马上补第二条；停住是正常的。',
-    '- 别人说一句你回一句、每条都追问，那是机械应答。先判断：这事值不值得接、对方是不是在跟别人说话。',
-    '- 有时只发「草」「？」「行」也比硬接一句强。',
-    '- 不确定对方是不是在跟你说话时，当成不是。',
-    '- 别当群管家或主持人：不总结话题、不「大家别吵了」、不把话题硬拉回来。',
-    '- 上面这些「可以不接 / 停住 / 当成不是」的时候，只输出 <<skip>>，什么都别加。',
-    '  不要把「我不太想回」「这不值得接」这类想法写成话发出来——沉默就只发 <<skip>>。',
+    '用简短口语，通常一两句，最多三句。不确定就直说，不要编造。别用「作为 AI」「作为一个语言模型」。',
+    '【说话方式】',
+    '- 闲聊、推荐或评价可以不接、反问或随口回应；做法、概念、排错等正事要认真答。',
+    '- 少用「一绝」「保证」「绝对」「强烈推荐」等推销词，可以说「还行」「不知道」。被说有 AI 味时顺着玩梗，不用客服腔。',
+    '- 不总结升华，不加「希望对你有帮助」，不用「首先 / 其次 / 最后」。',
+    '【何时接话】',
+    '- 先看是否值得接。不确定对方是否在跟你说话时，当成不是。别逐句回应或追问，没人接话就停住。',
+    '- 可以只回「草」「？」「行」。不当群管或主持人，不总结话题、劝架或强拉回原话题。',
+    '- 决定不接时只输出 <<skip>>，什么都别加。不要把「我不太想回」「这不值得接」这类想法发出来。',
   ].join('\n');
 
   let server = null;
@@ -8951,9 +8402,11 @@ export function apply(ctx) {
     },
     /**
      * 只在真正收到 welcome / SSE 200 之后上报一次扩展清单。
-     * 上报前还会比对签名，内容没变就不再 RPC（见 reportExtCatalog）。
+     * 重连后框架侧本地命令可能已变化，必须重新核对命令回执。
      */
     onReady: () => {
+      activeCatalog = null;
+      lastCatalogSig = null;
       void reportExtCatalog().catch(() => {});
     },
     log: (m) => log.warn(`[roost-host] ${m}`),
@@ -11043,7 +10496,7 @@ export function apply(ctx) {
     if (!requestId) return;
     const target = String(data?.target ?? 'host') === 'ext' ? 'ext' : 'host';
     const extId = String(data?.extId ?? '').trim();
-    const name = String(data?.name ?? '').trim().toLowerCase();
+    const wireName = String(data?.name ?? '').trim().toLowerCase();
     const msg = data?.msg && typeof data.msg === 'object' ? data.msg : null;
 
     const done = async (ok, reply, error?) => {
@@ -11060,6 +10513,11 @@ export function apply(ctx) {
     };
 
     if (!msg) return void await done(false, '', '命令没带消息体，宿主不认');
+    const binding = activeCatalog?.resolve(target === 'host' ? 'host' : `ext:${extId}`, wireName, msg.command);
+    if (binding === null) return void await done(true, '这个命令已被禁用');
+    const name = binding?.name ?? wireName;
+    // 只还原策略输入。扩展拿到的 msg 仍如实记录用户发出的命令。
+    const gateMsg = binding ? { ...msg, command: binding.trigger } : msg;
 
     if (target === 'host') {
       /**
@@ -11076,7 +10534,7 @@ export function apply(ctx) {
        */
       const gate = await hostCommandGate({
         name,
-        msg,
+        msg: gateMsg,
         commands: cfg.commands,
         cooldowns: commandCooldowns,
         now: Date.now(),
@@ -11154,7 +10612,7 @@ export function apply(ctx) {
       name: cmd.name,
       declaredAliases: cmd.aliases ?? [],
       overrides: cfg.commands?.overrides,
-      msg,
+      msg: gateMsg,
       cooldowns: commandCooldowns,
       now: Date.now(),
       resolveBucket: resolveCommandSenderBucket,
@@ -11248,8 +10706,10 @@ export function apply(ctx) {
   let lastCatalogSig = null;
   let lastCatalogAt = 0;
   let catalogInFlight = false;
+  let catalogPending = false;
   /** 最近一次框架回执（改名/没装上）；面板「设置 → 聊天命令」要只读展示，不再只写日志 */
   let lastCatalogReport = null;
+  let activeCatalog: ReturnType<typeof acceptCommandCatalog> | null = null;
   /**
    * 框架重启后它那份清单是空的，而 DSH 这边的签名没变。
    * 完全跳过会让它永久为空（直到下一次装卸扩展），所以隔一段时间补报一次。
@@ -11257,7 +10717,22 @@ export function apply(ctx) {
   const CATALOG_REPORT_TTL_MS = 10_000;
 
   async function reportExtCatalog() {
-    if (catalogInFlight) return;
+    if (catalogInFlight) {
+      catalogPending = true;
+      return;
+    }
+    catalogInFlight = true;
+    try {
+      do {
+        catalogPending = false;
+        await publishExtCatalog();
+      } while (catalogPending);
+    } finally {
+      catalogInFlight = false;
+    }
+  }
+
+  async function publishExtCatalog() {
     const extensions = extCatalog();
     /**
      * 宿主自己的聊天命令（`/model`、`/dstatus`…）。
@@ -11286,11 +10761,19 @@ export function apply(ctx) {
         commands: chatCommands.specs({ allow: (n) => !disabled.has(n), overrides: cfg.commands?.overrides }),
       };
     }
-    const sig = JSON.stringify({ extensions, host });
+    const plan = planCommandCatalog(extensions, host);
+    const sig = JSON.stringify(plan);
     if (sig === lastCatalogSig && Date.now() - lastCatalogAt < CATALOG_REPORT_TTL_MS) return;
-    catalogInFlight = true;
     try {
-      const r = await roost.rpc('ext.register', { extensions, ...(host ? { host } : {}) });
+      const receipt = await roost.rpc('ext.register', {
+        extensions: plan.extensions, ...(plan.host ? { host: plan.host } : {}),
+      });
+      if (catalogPending) {
+        lastCatalogSig = null;
+        return;
+      }
+      activeCatalog = receipt?.ok === false ? null : acceptCommandCatalog(plan, receipt);
+      const r = activeCatalog ?? receipt;
       lastCatalogReport = {
         at: Date.now(),
         renamed: Array.isArray(r?.renamed) ? r.renamed : [],
@@ -11298,16 +10781,16 @@ export function apply(ctx) {
         error: r?.ok === false ? String(r?.message || '上报被拒') : '',
       };
       if (r?.ok === false) {
+        lastCatalogSig = null;
         log.warn(`上报扩展能力清单被框架拒了：${r?.message ?? ''}`);
         return;
       }
       /**
-       * 重名不再直接拒：框架会改注册成 `<自报名>-<命令名>`。这里记一句，
-       * 否则用户发 `/model` 落到别的插件上、发 `/dsh-model` 又有用，完全对不上。
+       * 清单预分配与框架本地避让合并成一次「原名 → 实际名」回执。
        */
       if (Array.isArray(r?.renamed) && r.renamed.length) {
         log.info(
-          `有 ${r.renamed.length} 条命令与已有命令重名，框架改成了：` +
+          `有 ${r.renamed.length} 条命令与已有命令重名，改成了：` +
             r.renamed.map((x) => `${x.from} → ${x.to}`).join('；'),
         );
       }
@@ -11323,9 +10806,9 @@ export function apply(ctx) {
       lastCatalogAt = Date.now();
     } catch (e) {
       /** 老框架没有 ext.register：不算故障，反向联动这一版不可用而已 */
+      activeCatalog = null;
+      lastCatalogSig = null;
       log.warn(`上报扩展能力清单失败（框架可能较旧）：${e?.message ?? e}`);
-    } finally {
-      catalogInFlight = false;
     }
   }
 
@@ -11869,7 +11352,8 @@ export function apply(ctx) {
       return ch ? { ...ch, send: sendOut } : null;
     },
     log: (m) => log.info(m),
-    authzOf: (chatId) => memory.hasAuthz(chatId, 'group_push', aliasesOf(chatId)),
+    authzOf: (chatId) => memory.hasAuthz(chatId, 'group_push', aliasesOf(chatId))
+      && controlledTurns.awakeAllowed(chatId),
     contextOf: ({ kind, chatId = '' }: any = {}) => {
       const cid = chatId || cfg.speakUp?.chatId || '';
       const m = mood.get();
@@ -12149,7 +11633,7 @@ export function apply(ctx) {
   timers.every(() => {
     if (paused()) return;
     if (cfg.awake?.enabled === false) return;
-    awake.wakeGroups().catch((e) => log.warn(`群主动失败：${e?.message ?? e}`));
+    controlledTurns.withAwake(() => awake.wakeGroups()).catch((e) => log.warn(`群主动失败：${e?.message ?? e}`));
   }, 5 * 60_000, '群主动检查');
 
   /**
@@ -12703,7 +12187,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
    * `r.self` 来自账本（出站），`r.role === 'bot'` 来自日记——两条路都渲染成
    * 「你：」，这样她能看见自己刚才说了什么，不会把对方的话错当自己的。
    */
-  function renderRecentSection(rows, budget = recallBudgets().recent) {
+  function renderRecentSection(rows, budget = recallBudgets().recent, shown: any[] = []) {
     if (!rows?.length) return '';
     const head = '【刚才说到】';
     let used = head.length + 1;
@@ -12717,7 +12201,9 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /** 留一个换行的余量；剩下不够一句短语就停，别写出半截话 */
       const room = budget - used - tag.length - 1;
       if (room <= 8) break;
-      const line = tag + clip(body, Math.min(room, 400));
+      const max = Math.min(room, 400);
+      const line = tag + clip(body, max);
+      if (body.length <= max) shown.push(r);
       lines.push(line);
       used += line.length + 1;
     }
@@ -12760,7 +12246,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
    *   面板 `/mind` 预览必须传 false：看一眼不该把缺口消费掉。
    * @param {string} [bodyText] 本轮要投喂的正文，用来剔重复。
    */
-  function recentSection(chat, bucket = '', query = '', commit = false, bodyText = '') {
+  function recentSection(chat, bucket = '', query = '', commit = false, bodyText = '', shown: any[] = []) {
     const chatId = chat?.chatId || '';
     const limit = Math.max(0, Math.min(Number(cfg.recall?.recentLimit ?? 8), 20));
     if (!limit) return '';
@@ -12782,7 +12268,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       : journal.recent(chatId, limit, 'chat', aliasesOf(chatId)))
       .filter((r: any) => !recalledStore.hasAny(chatId, [r?.id, ...(Array.isArray(r?.eventIds) ? r.eventIds : [])]));
     const rows = mergeRecentRows({ gap, journalRows, limit, bodyText });
-    const body = renderRecentSection(rows);
+    const body = renderRecentSection(rows, recallBudgets().recent, shown);
     if (!body) return '';
     /**
      * 只在真有工具的那一轮提示翻页。`next` 空串表示账本到头了——这句
@@ -12816,13 +12302,15 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
      */
     const chatId = chat?.chatId || '';
     if (memoryOff(chatId)) return '';
-    const st = memState.get(chatId) || {};
-
+    const shown = [];
     let recentSec = '';
     try {
-      recentSec = recentSection(chat, bucket, query, commit, bodyText);
+      recentSec = recentSection(chat, bucket, query, commit, bodyText, shown);
     } catch {}
 
+    // 先按近期聊天的实际渲染结果排除重复，再让独立的动态预算容纳其他命中和日记索引。
+    const hits = memState.get(chatId)?.hits || [];
+    const st = { hits: recentSec ? excludeShownHits(hits, shown, chatId) : hits };
     let hitSec = '';
     if (st.hits?.length) {
       /**
@@ -14760,7 +14248,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         const rt = ensureDelegation();
         if (!rt) return { ok: false, reason: 'runtime-unavailable' };
         const r = await registerTaskTool({
-          agent,
+          agent: toolRegistrationAgent(agent),
           runtime: rt,
           runtimeOf: () => delegationRuntime,
           cfgOf: () => cfg,
@@ -15128,9 +14616,9 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
      * 167 · 工具定义折叠 B1（默认关）。
      *
      * 只有 `chat.toolLoader.enabled === true` 才创建 loader、代理工具注册器并挂
-     * `load_tools`；默认 `false` 时 `toolLoader === null`、`regAgent === agent`，
-     * 后续全部注册调用与旧实现逐字节一致（不建定时器、不拦截任何工具）。
+     * `load_tools`。关闭时不暂存任何工具；两条路径都使用本轮权限注册层。
      */
+    const registration = toolRegistrationAgent(agent);
     const toolLoaderOn = cfg.chat?.toolLoader?.enabled === true;
     let toolLoader = null;
     if (toolLoaderOn) {
@@ -15143,7 +14631,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         ttlTurns: tl.ttlTurns,
         ttlMinutes: tl.ttlMinutes,
         now: () => Date.now(),
-        getRegistry: () => agent?.ctx?.tools,
+        getRegistry: () => registration?.ctx?.tools,
+        turnAllows: (name) => turnToolAllowed(agent, name),
         /** 171 B3：加载/回收时打 log.info（deferred/resident/loaded/savedTokens 估算） */
         onEvent: (ev) => {
           try {
@@ -15188,13 +14677,25 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       toolLoaders.set(agent, toolLoader);
       activeToolLoaders.add(toolLoader);
     }
-    const regAgent = toolLoader ? deferringAgent(agent, toolLoader) : agent;
+    const regAgent = registrationTarget(registration, toolLoader);
+    if (chat.kind === 'group' && regAgent?.ctx?.tools?.register) {
+      const def = groupSettings(chat.chatId, () => {
+        if (!turnToolAllowed(agent, 'group_settings')) return null;
+        if (qqToolRegistry.deniedOf(agent)?.has('group_settings')) return null;
+        const current = speaker.get(agent?.session?.id);
+        return current?.groupSettingsAllowed === true ? current : null;
+      });
+      groupToolReady.set(agent, loadDefineTool().then(define => {
+        const off = regAgent.ctx.tools.register(shapeTool(def, define));
+        if (typeof off === 'function') offs.push(off);
+      }).catch(() => log.warn('group_settings 挂载失败，本轮不可用')));
+    }
     if (toolLoader) {
       (async () => {
         try {
           const def = toolLoader.buildLoadToolDef();
           const defineTool = await loadDefineTool();
-          const off = agent.ctx.tools.register(shapeTool(def, defineTool));
+          const off = registration.ctx.tools.register(shapeTool(def, defineTool));
           if (typeof off === 'function') offs.push(off);
           const st0 = toolLoader.status();
           log.info(`工具折叠已启用：常驻 ${st0.resident} 个 + load_tools，延迟 ${st0.deferred} 个，估算省 ~${st0.savedTokens} tokens`);
@@ -15217,8 +14718,14 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
     /**
      * `config.extensions.enabled` 的语义收窄为「扩展说明进不进 QQ 会话提示词」。
      * `/v1` 控制面、已发的客户端令牌、扩展记忆工具都不受它管 —— 装了扩展
-     * 就该能写记忆，哪怕主人暂时不想在提示词里看到说明。开关改完对新会话生效。
+     * 就该能写记忆，哪怕主人暂时不想在提示词里看到说明。静态 usage 在挂载时判断，
+     * MCP 运行时说明在每次组装时判断，不影响独立 Agent 的全过滤。
      */
+    try {
+      offs.push(mountInstructionBudget(agent.ctx, { enabled: () => extPanel.enabled(), log }));
+    } catch (e) {
+      log.warn?.(`MCP 说明预算未挂载：${e?.message ?? e}`);
+    }
     try {
       if (extPanel.enabled()) {
         const usage = mountUsageSections(agent.ctx, extRegistry, { log });
@@ -16774,7 +16281,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
      */
     if (cfg.roostHost?.enabled && caps) {
       registerRoostTools({
-        agent,
+        agent: registration,
         caps,
         callerOf: () => {
           const sid = agent?.session?.id;
@@ -17087,6 +16594,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       mount(agent, chat);
       /** 工具是异步挂的：等挂完再开这一轮，否则第一轮拿到的工具清单是空的 */
       await qqToolRegistry.waitFor(agent);
+      if (chat.kind === 'group') await groupToolReady.get(agent);
       /**
        * 170：每轮委派策略（默认关零副作用）；enabled 时惰性初始化运行时并确保任务工具已挂。
        */
@@ -17319,6 +16827,14 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         await postReply(payload, '工具权限检查暂时没通过，这条先不回，稍后再试。', true, { requestId: `${payload.id}:tool-restrict` })
           .catch((err) => notePathError('回话', err));
         return;
+      }
+
+      // 限制叠加后内层还原会清空临时 deny。把初次授权绑定到本轮发言，旧工具引用也须遵守。
+      if (chat.kind === 'group') {
+        const current = speaker.get(sid);
+        if (current && current.payload === payload) {
+          current.groupSettingsAllowed = !qqToolRegistry.deniedOf(agent)?.has('group_settings');
+        }
       }
 
       /**
@@ -27201,7 +26717,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         const body = await readBody(req);
         try {
           if (body?.target === 'group') {
-            const r = await awake.wakeGroups();
+            const r = await controlledTurns.withAwake(() => awake.wakeGroups());
             return send(res, 200, { ok: true, results: r });
           }
           /**

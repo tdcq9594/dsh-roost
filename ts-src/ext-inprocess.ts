@@ -1102,9 +1102,10 @@ export function readInProcessContext(id, { chatId = '', userText = '' }: any = {
     else stats.cold++;
     return '';
   }
-  const fn = rec?.actions?.__context;
-  if (typeof fn !== 'function') return '';
   try {
+    // 读取访问器本身也会进入扩展代码。
+    const fn = rec?.actions?.__context;
+    if (typeof fn !== 'function') return '';
     const out = fn({ chatId: String(chatId ?? ''), userText: String(userText ?? '') });
     /**
      * 返回 thenable 说明扩展把 `__context` 写成了 async —— 这里**必须接住它的
@@ -1122,6 +1123,24 @@ export function readInProcessContext(id, { chatId = '', userText = '' }: any = {
   } catch {
     return '';
   }
+}
+
+/**
+ * Promise.race 只停止等待。按动作表实例隔离超时后仍在执行的动作，直至所有
+ * 已超时调用结算；不把超时误作「没实现」再投递给 MCP。重建动作表自然换代。
+ */
+const overdues = new WeakMap<object, Map<string, number>>();
+
+function trackOverdue(actions, action, pending) {
+  const counts = overdues.get(actions) ?? new Map<string, number>();
+  overdues.set(actions, counts);
+  counts.set(action, (counts.get(action) ?? 0) + 1);
+  const release = () => {
+    const remaining = counts.get(action) - 1;
+    if (remaining) counts.set(action, remaining);
+    else counts.delete(action);
+  };
+  void pending.then(release, release);
 }
 
 /**
@@ -1186,16 +1205,24 @@ export async function runInProcessAction({
     return { handled: false, reason: '扩展资源作用域已释放（E_SCOPE_DISPOSED）' };
   }
 
+  if (overdues.get(loaded.actions)?.has(action)) {
+    throw Object.assign(new Error(`动作 ${action} 上次超时后仍在执行`), { code: 'E_ACTION_STILL_RUNNING' });
+  }
   const fn = loaded.actions[action];
   if (typeof fn !== 'function') return { handled: false };
 
   const waitMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
+  const pending = Promise.resolve().then(() => fn(payload ?? {}));
   let timer = null;
   try {
     const out = await Promise.race([
-      Promise.resolve().then(() => fn(payload ?? {})),
+      pending,
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`动作 ${action} 超过 ${Math.round(waitMs / 1000)} 秒没返回`)), waitMs);
+        timer = setTimeout(() => {
+          trackOverdue(loaded.actions, action, pending);
+          const error = new Error(`动作 ${action} 超过 ${Math.round(waitMs / 1000)} 秒没返回`);
+          reject(Object.assign(error, { code: 'E_ACTION_TIMEOUT' }));
+        }, waitMs);
       }),
     ]);
     return { handled: true, result: out };

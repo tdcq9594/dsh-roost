@@ -332,7 +332,8 @@ test('接线：进安全防护页要先拉 config，否则开关和输入框全�
    * 而状态字仍按默认值写着「已开启」——像是页面坏了。
    */
   assert.ok(
-    src.includes("if (tab === 'security' && !config) once('config', loadConfig)"),
+    /const CONFIG_TABS = new Set\(\[[^\]]*'security'/.test(src)
+    && src.includes("if (CONFIG_TABS.has(tab) && !config) once('config', loadConfig)"),
     'security 页必须在按需拉配置的列表里',
   )
   /** 顶到页首的提示：说清为什么点不动，而不是只在第 03 段提一句 */

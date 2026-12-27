@@ -8,6 +8,7 @@
  */
 
 import test from 'node:test';
+import { waitFor } from './fixtures.js';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -35,11 +36,11 @@ function makeScript(source, { perms = [], dataDir = '' } = {}) {
 
 async function stopExt(ext, lines) {
   forgetInProcess(ext.id);
-  if (lines) {
-    const deadline = Date.now() + 800;
-    while (Date.now() < deadline && !lines.some((l) => /退出/.test(l))) await sleep(10);
+  try {
+    if (lines) await waitFor(() => lines.some((l) => /退出/.test(l)), 800, 'worker 退出');
+  } finally {
+    rmSync(ext.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
-  try { rmSync(ext.root, { recursive: true, force: true }); } catch { /* Windows 偶发 EBUSY */ }
 }
 
 const logsOf = () => {
@@ -216,8 +217,7 @@ export function createActions() {
     assert.equal(r.handled, false);
     assert.equal(r.reason, '动作超时被终止');
     assert.ok(elapsed >= 250 && elapsed <= 1500, `超时返回应在 300–1500ms 内（实际 ${elapsed}ms）`);
-    const deadline = Date.now() + 300;
-    while (Date.now() < deadline && !lines.some((l) => /退出/.test(l))) await sleep(10);
+    await waitFor(() => lines.some((l) => /退出/.test(l)), 300, 'worker exit');
     assert.ok(lines.some((l) => /退出/.test(l)), 'worker 必须已退出并留痕');
     assert.equal(isInProcessWarm(ext.id), false);
   } finally {
@@ -274,8 +274,7 @@ export function createActions() {
     assert.equal(isInProcessWarm(ext.id), true);
 
     forgetInProcess(ext.id);
-    const deadline = Date.now() + 300;
-    while (Date.now() < deadline && !lines.some((l) => /退出/.test(l))) await sleep(10);
+    await waitFor(() => lines.some((l) => /退出/.test(l)), 300, 'worker exit');
     assert.ok(lines.some((l) => /退出/.test(l)), '300ms 内 worker 必须 exit');
     assert.equal(isInProcessWarm(ext.id), false);
 
@@ -443,7 +442,7 @@ export function createActions() {
 }
 `, { perms: ['panel:action'] });
   const { lines, log } = logsOf();
-  const { lines: linesIn, log: logIn } = logsOf();
+  const { log: logIn } = logsOf();
   try {
     const ri = await runInProcessAction({ ...inExt, action: 'where', log: logIn });
     assert.equal(ri.handled, true);
@@ -463,7 +462,7 @@ export function createActions() {
     assert.equal(hang.handled, false);
     assert.ok(elapsed >= 250 && elapsed <= 1500, `actionMs=300 应在 300–1500ms 内超时（实际 ${elapsed}ms）`);
   } finally {
-    await stopExt(inExt, linesIn);
+    await stopExt(inExt); // 主线程没有 worker，不会产生退出日志。
     await stopExt(ext, lines);
   }
 });
@@ -533,8 +532,7 @@ export function createActions() {
     assert.equal(warm.ok, true);
     const r = await runInProcessAction({ ...ext, action: 'arm', runtime: 'worker', log, cfg });
     assert.equal(r.handled, true);
-    const deadline = Date.now() + 4000;
-    while (Date.now() < deadline && !crashes.length) await sleep(20);
+    await waitFor(() => crashes.length, 4000, 'onCrash');
     const elapsed = Date.now() - t0;
     assert.ok(crashes.length >= 1, `心跳超时必须回调 onCrash（实际 ${elapsed}ms 无回调）`);
     assert.equal(crashes[0].kind, 'heartbeat');
@@ -578,8 +576,7 @@ export function createActions() {
     assert.equal(r.handled, false);
     assert.equal(r.reason, '动作超时被终止');
     assert.ok(elapsed >= 200, `必须等 actionMs 到点而不是被心跳提前杀（实际 ${elapsed}ms）`);
-    const deadline = Date.now() + 1500;
-    while (Date.now() < deadline && !crashes.length) await sleep(20);
+    await waitFor(() => crashes.length, 1500, 'onCrash');
     assert.ok(crashes.length >= 1, '动作超时必须回调 onCrash');
     assert.equal(crashes[0].kind, 'action-timeout', '动作超时必须归 action-timeout，不能是 heartbeat / crash');
 
@@ -611,8 +608,7 @@ export function createActions() {
     assert.equal(warm.ok, true);
     const r = await runInProcessAction({ ...ext, action: 'die', runtime: 'worker', log });
     assert.equal(r.handled, false);
-    const deadline = Date.now() + 1500;
-    while (Date.now() < deadline && !crashes.length) await sleep(20);
+    await waitFor(() => crashes.length, 1500, 'onCrash');
     assert.ok(crashes.length >= 1, '非预期退出必须回调 onCrash');
     assert.equal(crashes[0].kind, 'crash', '非预期退出必须归 crash（exit code 不断言）');
 
@@ -638,10 +634,11 @@ export function createActions() {
 `, { perms: ['panel:action'] });
   const { lines, log } = logsOf();
   const crashes = [];
+  let h1, h2;
   setWorkerCrashHandler((info) => { crashes.push(info); });
   try {
     /** 1) 直接 host.stop('test')：300ms 内不许回调 */
-    const h1 = createWorkerHost({
+    h1 = createWorkerHost({
       id: ext.id, root: ext.root, entry: ext.entry, dataDir: '', log,
       onCrash: (info) => crashes.push(info),
     });
@@ -659,7 +656,7 @@ export function createActions() {
     assert.equal(crashes.length, 0, 'forgetInProcess 后 300ms 内 crash 回调计数必须为 0');
 
     /** 3) kill() 必须先置 killing 再 terminate：主动击杀只回调一次且 kind 不是 crash */
-    const h2 = createWorkerHost({
+    h2 = createWorkerHost({
       id: ext.id, root: ext.root, entry: ext.entry, dataDir: '', log,
       limits: { actionMs: 250 },
       onCrash: (info) => crashes.push(info),
@@ -668,7 +665,8 @@ export function createActions() {
     assert.equal(st2.ok, true);
     const r = await h2.runAction('hang', {});
     assert.equal(r.handled, false);
-    await sleep(150);
+    // runAction 的 promise 先结算，terminate() 完成后才有 onCrash。
+    await waitFor(() => crashes.length && lines.filter((l) => /退出/.test(l)).length >= 3, 1500, '三代 worker 全部退出');
     assert.deepEqual(
       crashes.map((x) => x.kind),
       ['action-timeout'],
@@ -676,6 +674,7 @@ export function createActions() {
     );
   } finally {
     setWorkerCrashHandler(null);
+    await Promise.all([h1?.stop(), h2?.stop()]);
     await stopExt(ext, lines);
   }
 });

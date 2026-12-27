@@ -246,6 +246,7 @@ export function createFakeFramework({ token = SANDBOX_MOCK_TOKEN, ownerId = 'san
   };
   const waitUntil = (pred, timeoutMs = 8000, label = '条件') => new Promise((resolve, reject) => {
     if (pred()) return resolve(true);
+    if (stopped) return reject(new Error(`假框架已停止：${label}`));
     let done = false;
     const timer = setTimeout(() => {
       if (done) return;
@@ -253,17 +254,17 @@ export function createFakeFramework({ token = SANDBOX_MOCK_TOKEN, ownerId = 'san
       waiters.delete(check);
       reject(new Error(`假框架等待超时：${label}`));
     }, timeoutMs);
-    timer.unref?.();
+    // 等待本身持有超时句柄。Node 22 在只剩 unref 定时器时会取消尚未结束的用例。
     const check = () => {
-      if (done) return false;
-      let ok = false;
-      try { ok = Boolean(pred()); } catch {}
-      if (ok) {
-        done = true;
-        clearTimeout(timer);
-        resolve(true);
-      }
-      return ok;
+      if (done) return true;
+      try {
+        if (pred()) resolve(true);
+        else if (stopped) reject(new Error(`假框架已停止：${label}`));
+        else return false;
+      } catch (error) { reject(error); }
+      done = true;
+      clearTimeout(timer);
+      return true;
     };
     waiters.add(check);
   });
@@ -297,7 +298,6 @@ export function createFakeFramework({ token = SANDBOX_MOCK_TOKEN, ownerId = 'san
           content: String(params?.content ?? params?.markdown?.content ?? ''),
         };
         outbox.push(rec);
-        notifyWaiters();
         return { id: rec.id, pending: false, requestId: String(params?.requestId || '') };
       }
       case 'msg.typing':
@@ -428,6 +428,8 @@ export function createFakeFramework({ token = SANDBOX_MOCK_TOKEN, ownerId = 'san
       }
       try {
         const data = handleRpc(body.method, body.params && typeof body.params === 'object' ? body.params : {});
+        // 所有 RPC 都会改变 rpcCalls，必须在相应的 outbox / catalogs 更新后再通知。
+        notifyWaiters();
         return void sendJson(res, 200, { ok: true, data });
       } catch (e) {
         return void sendJson(res, 500, { ok: false, error: { code: String(e?.code || 'MOCK_ERROR'), message: String(e?.message || e) } });
@@ -507,12 +509,9 @@ export function createFakeFramework({ token = SANDBOX_MOCK_TOKEN, ownerId = 'san
         clients.delete(c);
       }
       if (server) {
-        await new Promise((resolve) => {
-          try {
-            server.close(() => resolve());
-            server.closeAllConnections?.();
-            setTimeout(resolve, 1500).unref?.();
-          } catch { resolve(); }
+        await new Promise((resolve, reject) => {
+          server.close((err) => err ? reject(err) : resolve());
+          server.closeAllConnections();
         });
         server = null;
       }

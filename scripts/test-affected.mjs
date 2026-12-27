@@ -17,7 +17,7 @@
  *   --base <ref>     基准（默认 origin/main → main，均不存在时回退全量并在摘要注明）
  *   --files <a,b>    直接指定变更集（可重复；跳过 git，调试/单测用；不能为空值）
  *   --list           只打印摘要与选中的测试文件（每行一个），不执行
- *   --full           直接全量（等价于 test:parallel，但仍走本脚本；显式 --base 仍校验）
+ *   --full           直接全量（仍走本脚本，默认 4 路；显式 --base 仍校验）
  *   --smoke          只跑固定 smoke 清单（调试用）
  *   --jobs <n>       --test-concurrency，默认 4
  *   --timeout <ms>   --test-timeout，默认 120000
@@ -29,7 +29,7 @@
  *     绝不带着残缺变更集跑 affected；
  *   - git diff 使用 --no-renames，重命名的新旧路径都会进入变更集；
  *   - 静态导入扫描支持转义引号、无长度截断、分段路径拼接，动态插值/拼接按目录或文件名保守超集匹配，
- *     无法界定范围的路径引用回退全量。
+ *     无法界定范围的动态导入回退全量，读盘路径不明确时包含该测试。
  */
 
 import fs from 'node:fs';
@@ -454,7 +454,7 @@ function analyzeOneToken(t, pos, ctx, out) {
     matchStaticString(t.value, ctx, out.hits);
     const nextStr = pos.next?.kind === 'str' ? pos.next.value : '';
     if (!/^\s*\+/.test(pos.gapAfter) || !looksPathLike(t.value)) return;
-    if (!matchDynamicRef(t.value, nextStr, ctx, out.hits)) out.unresolvable.push(t.value.slice(0, 80));
+    if (!matchDynamicRef(t.value, nextStr, ctx, out.hits)) out.conservative = true;
     return;
   }
   if (t.quasis.length === 1) {
@@ -464,7 +464,7 @@ function analyzeOneToken(t, pos, ctx, out) {
   const head = t.quasis[0];
   const last = t.quasis[t.quasis.length - 1];
   const nonPath = !looksPathLike(head) && !looksPathLike(last);
-  if (!matchDynamicRef(head, last, ctx, out.hits) && !nonPath) out.unresolvable.push('模板 ' + head + '${…}（含插值）');
+  if (!matchDynamicRef(head, last, ctx, out.hits) && !nonPath) out.conservative = true;
 }
 
 /** 跳过空白与注释，返回下一个有效字符下标。 */
@@ -549,8 +549,8 @@ function readImportCall(src, afterWord) {
   };
 }
 
-/** 词法扫描源码里真正的 `import(...)` 调用（跳过字符串/注释/模板/正则，排除 import.meta 与 obj.import）。 */
-function findDynamicImportArgs(src) {
+/** 扫描动态 import 与 readFile(Sync) 的首参（跳过字符串/注释/模板/正则，排除 import.meta 与 obj.import）。 */
+function findPathArgs(src) {
   const args = [];
   let i = 0;
   let prev = '';
@@ -561,11 +561,13 @@ function findDynamicImportArgs(src) {
     if (/\s/.test(src[i])) { i++; continue; }
     const ident = readIdent(src, i);
     if (!ident) { prev = src[i]; i++; continue; }
-    const call = ident.text === 'import' && prev !== '.' ? readImportCall(src, ident.end) : null;
+    const dynamic = ident.text === 'import' && prev !== '.';
+    const read = ident.text === 'readFile' || ident.text === 'readFileSync';
+    const call = dynamic || read ? readImportCall(src, ident.end) : null;
     if (call) {
-      args.push({ arg: call.arg, start: call.start, end: call.end });
+      args.push({ arg: call.arg, start: call.start, end: call.end, offset: i, read });
       prev = 'x';
-      i = call.next;
+      i = read ? ident.end : call.next;
       continue;
     }
     prev = 'x';
@@ -789,7 +791,33 @@ function analyzeImportArg(rawArg, ctx, out) {
   if (arg.length > MAX_EXPR_LEN) { pushArgUnresolvable(out, arg); return; }
   const folded = evalConstString(arg);
   if (folded !== null) { matchStaticString(folded, ctx, out.hits); return; }
+  // 只允许完整文件名之后的查询串拼接，变量拼接文件名继续回退。
+  const query = arg.match(/^(['"])([^'"\\]+\.(?:js|ts)[?#][^'"\\]*)\1\s*\+\s*\(?Date\.now\(\)(?:\s*\+\s*\d+)?\)?$/);
+  if (query) return matchStaticString(query[2], ctx, out.hits);
   analyzeDynamicImportArg(arg, ctx, out);
+}
+
+// 只认紧邻 import 的 const URL 绑定和可选的 searchParams.set。
+// 只要中间可能改过 pathname，仍按未解析的 import 处理。
+function cacheBustedPath(src, { arg, offset }) {
+  const ref = arg.trim().match(/^(\w+)\.href$/);
+  if (!ref) return null;
+  const before = src.slice(Math.max(0, offset - 512), offset);
+  const binding = before.match(/\bconst\s+(\w+)\s*=\s*new\s+URL\(\s*(['"])([^'"\\]+)\2\s*,\s*import\.meta\.url\s*\);\s*(?:\1\.searchParams\.set\([^;]*?\);\s*)?(?:(?:const\s+\w+\s*=\s*)?(?:await\s+)?|return\s+)$/);
+  return binding && binding[1] === ref[1] ? binding[3] : null;
+}
+
+function analyzeRead(arg, ctx, out) {
+  const url = arg.match(/^\s*new\s+URL\((.*),\s*import\.meta\.url\s*\)\s*$/s);
+  const value = evalConstString(url ? url[1] : arg);
+  if (value !== null) return matchStaticString(value, ctx, out.hits);
+  const join = arg.match(/^\s*(?:path\.)?(?:join|resolve)\(\s*(?:(?:ROOT|__dirname|import\.meta\.dirname)\s*,\s*)?(['"][^'"\\]+['"](?:\s*,\s*['"][^'"\\]+['"])*\s*,?\s*)\)\s*$/);
+  if (join) {
+    const segments = extractLiterals(join[1]).map(t => t.value);
+    return matchStaticString(path.posix.join(...segments), ctx, out.hits);
+  }
+  // 未知的数据路径只影响本测试，源码变更时总选该消费者。
+  out.conservative = true;
 }
 
 /** 分析测试文本对变更源码的引用：返回命中集合与无法界定范围的动态路径引用。 */
@@ -798,16 +826,21 @@ export function analyzeTestRefs(testFile, text, pathIndex, basenameIndex) {
   const ctx = { dir: path.posix.dirname(normalizeRel(testFile)), pathIndex, basenameIndex };
   const out = { hits: new Set(), unresolvable: [] };
   if (!src) return out;
-  const importArgs = findDynamicImportArgs(src);
-  const inImportArg = (t) => importArgs.some((r) => t.start >= r.start && t.end <= r.end);
-  const tokens = extractLiterals(src).filter((t) => !inImportArg(t));
+  const pathArgs = findPathArgs(src);
+  const inPathArg = (t) => pathArgs.some((r) => t.start >= r.start && t.end <= r.end);
+  const tokens = extractLiterals(src).filter((t) => !inPathArg(t));
   tokens.forEach((t, i) => {
     const next = tokens[i + 1];
     const pos = { next, gapAfter: src.slice(t.end, next ? next.start : src.length) };
     analyzeOneToken(t, pos, ctx, out);
   });
   for (const s of collectSegmentStrings(tokens, src)) matchStaticString(s, ctx, out.hits);
-  for (const r of importArgs) analyzeImportArg(r.arg, ctx, out);
+  for (const r of pathArgs) {
+    if (r.read) { analyzeRead(r.arg, ctx, out); continue; }
+    const bound = cacheBustedPath(src, r);
+    if (bound !== null) { matchStaticString(bound, ctx, out.hits); continue; }
+    analyzeImportArg(r.arg, ctx, out);
+  }
   return out;
 }
 
@@ -826,6 +859,7 @@ export function matchTestText(testFile, text, pathIndex, basenameIndex) {
  * @param {string[]} [opts.smoke] 固定 smoke 清单
  * @param {string[]} [opts.docAuditTests] 文档审计测试清单
  * @param {string|null} [opts.base] 基准名（仅回显）
+ * @param {(files: string[]) => string[]} [opts.expandSources] 追加间接依赖方
  * @returns {{base: string|null, mode: 'affected'|'full', full: boolean, changed: string[],
  *   selected: string[], total: number, reasons: string[], reason: string, smoke: string[]}}
  */
@@ -851,10 +885,12 @@ function matchSourceTestSet(sourceFiles, universe, read) {
   const { pathIndex, basenameIndex } = buildSourceIndexes(sourceFiles);
   const matched = new Set();
   const dynamicFallbacks = [];
+  let direct = 0;
   for (const t of universe) {
-    const { hits, unresolvable } = analyzeTestRefs(t, read(t), pathIndex, basenameIndex);
+    const { hits, unresolvable, conservative } = analyzeTestRefs(t, read(t), pathIndex, basenameIndex);
     if (unresolvable.length) dynamicFallbacks.push(`${t}(${unresolvable[0]})`);
-    if (hits.size > 0) matched.add(t);
+    if (hits.size > 0) direct++;
+    if (hits.size > 0 || conservative) matched.add(t);
   }
   const reason = `source: ${sourceFiles.join(', ')} -> ${matched.size} referencing test(s)`;
   let fallbackReason = '';
@@ -862,7 +898,7 @@ function matchSourceTestSet(sourceFiles, universe, read) {
     const more = dynamicFallbacks.length > 3 ? ` 等 ${dynamicFallbacks.length} 个测试` : '';
     fallbackReason = `full fallback: unresolvable dynamic path ref in ${dynamicFallbacks.slice(0, 3).join(', ')}${more}`;
   }
-  return { matched, reason, fallbackReason };
+  return { matched, reason, fallbackReason, direct };
 }
 
 export function selectTests({
@@ -872,6 +908,7 @@ export function selectTests({
   smoke = DEFAULT_SMOKE,
   docAuditTests = DOC_AUDIT_TESTS,
   base = null,
+  expandSources,
 } = {}) {
   const changed = normalizeChangedFiles(changedFiles);
   const universe = [...new Set((tests || []).map(normalizeRel).filter(Boolean))].sort();
@@ -919,8 +956,15 @@ export function selectTests({
   // 源码/产物 → 映射到引用/读取它的测试（保守超集）
   const sourceFiles = classified.filter((c) => c.kind === 'source').map((c) => c.file);
   if (sourceFiles.length) {
-    const srcMatch = matchSourceTestSet(sourceFiles, universe, read);
+    let srcMatch;
+    try {
+      srcMatch = matchSourceTestSet(expandSources ? expandSources(sourceFiles) : sourceFiles, universe, read);
+    } catch (error) {
+      return fullResult('full fallback: source scan failed (' + error.message + ')');
+    }
     if (srcMatch.fallbackReason) return fullResult(srcMatch.fallbackReason);
+    // 只有拿到完整仓库的引用关系后，才能判断是否为无人引用的变更。
+    if (expandSources && !srcMatch.direct) return fullResult('full fallback: no direct or transitive source references');
     for (const t of srcMatch.matched) selected.add(t);
     reasons.push(srcMatch.reason);
   }
@@ -977,12 +1021,7 @@ export function listTests(root) {
   const out = [];
   const walk = (relDir) => {
     const abs = path.join(root, relDir);
-    let entries;
-    try {
-      entries = fs.readdirSync(abs, { withFileTypes: true });
-    } catch {
-      return;
-    }
+    const entries = fs.readdirSync(abs, { withFileTypes: true });
     for (const ent of entries) {
       const rel = `${relDir}/${ent.name}`;
       if (ent.isDirectory()) {
@@ -1078,6 +1117,34 @@ function planFullRun(repoRoot, args, tests) {
   return { base, extraReason: baseNote, result: buildFullResult(base, tests, changed, '--full') };
 }
 
+// 反查运行时 JS 的静态相对路径。边取自引用方，已删除的模块仍可作为起点。
+function expandConsumers(root, files) {
+  const consumers = new Map();
+  for (const dir of ['src', 'client']) {
+    const base = path.join(root, dir);
+    if (!fs.existsSync(base)) continue;
+    for (const name of fs.readdirSync(base, { recursive: true })) {
+      if (!name.endsWith('.js')) continue;
+      const file = normalizeRel(path.join(dir, name));
+      const body = fs.readFileSync(path.join(base, name), 'utf8');
+      for (const token of extractLiterals(body)) {
+        const ref = token.value ?? token.quasis?.[0];
+        if (!ref?.startsWith('.')) continue;
+        const target = path.posix.join(path.posix.dirname(file), cleanPathString(ref));
+        if (!consumers.has(target)) consumers.set(target, new Set());
+        consumers.get(target).add(file);
+      }
+    }
+  }
+  const affected = new Set(files);
+  for (const file of affected) {
+    for (const target of logicalUnit(file).paths) {
+      for (const parent of consumers.get(target) ?? []) affected.add(parent);
+    }
+  }
+  return [...affected];
+}
+
 function planAffectedRun(repoRoot, args, tests, readText) {
   if (args.base) {
     resolveBaseRef(repoRoot, args.base); // 显式坏 ref → 抛错 exit 2
@@ -1096,7 +1163,7 @@ function planAffectedRun(repoRoot, args, tests, readText) {
 function affectedWithGitChanges({ repoRoot, base, tests, readText, baseNote }) {
   try {
     const changed = listChangedFiles(repoRoot, base);
-    return { base, extraReason: baseNote, result: selectTests({ changedFiles: changed, tests, readText, base }) };
+    return { base, extraReason: baseNote, result: selectTests({ changedFiles: changed, tests, readText, base, expandSources: files => expandConsumers(repoRoot, files) }) };
   } catch (e) {
     const msg = String(e.message || e).split(/\r?\n/)[0];
     console.error(`[test:affected] Git 变更查询失败，回退全量：${msg}`);
@@ -1119,7 +1186,7 @@ function planRun(repoRoot, args, tests, readText) {
   if (args.filesProvided) {
     const changed = normalizeChangedFiles(args.files);
     const base = args.base ?? '(files)';
-    return { base, extraReason: '', result: selectTests({ changedFiles: changed, tests, readText, base }) };
+    return { base, extraReason: '', result: selectTests({ changedFiles: changed, tests, readText, base, expandSources: files => expandConsumers(repoRoot, files) }) };
   }
   return planAffectedRun(repoRoot, args, tests, readText);
 }
@@ -1130,7 +1197,7 @@ function printHelp() {
   --base <ref>      基准（默认 origin/main → main，均不存在则回退全量并说明；坏 ref exit 2）
   --files <a,b,...> 直接指定变更集（可重复；跳过 git；不能为空值或下一个 flag）
   --list            只打印摘要与选中的测试文件，不执行
-  --full            直接全量（等价 test:parallel，但仍走本脚本；显式 --base 仍校验）
+  --full            直接全量（仍走本脚本，默认 4 路；显式 --base 仍校验）
   --smoke           只跑固定 smoke 清单（调试用）
   --jobs <n>        并行度（--test-concurrency），默认 ${DEFAULT_JOBS}
   --timeout <ms>    单测超时（--test-timeout），默认 ${DEFAULT_TIMEOUT}
@@ -1151,11 +1218,13 @@ function runMain() {
     return;
   }
 
-  const tests = listTests(repoRoot);
   const readText = (t) => fs.readFileSync(path.join(repoRoot, t), 'utf8');
   let plan;
   try {
+    const tests = listTests(repoRoot);
+    if (!tests.length) throw Error('测试全集为空，拒绝执行');
     plan = planRun(repoRoot, args, tests, readText);
+    if (!plan.result.selected.length) throw Error('选测结果为空，拒绝执行');
   } catch (e) {
     console.error(`[test:affected] ${e.message}`);
     process.exit(2);

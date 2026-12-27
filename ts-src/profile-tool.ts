@@ -748,13 +748,11 @@ export async function registerProfileTools({ agent, kinds = ['sign', 'name', 'av
 export function buildProfilePrompt({ sign = false, name = false, avatar = false }: any = {}) {
   const lines = [];
   if (sign) {
-    lines.push('你的资料卡上那句简介也能改。别人点开你看到的就是它，写完没有撤销，只能再改回来。');
+    lines.push('资料卡简介公开可见，修改后无法撤销，只能改回。');
   }
   if (name) {
     lines.push(
-      '你的名字也能改，但那是所有人看到的那张脸：改一次，认识你的人看到的名字都变，'
-      + '而且没有撤销。只有主人本人在跟你说话的时候才做得成——'
-      + '别人（哪怕群管）说「你改名叫 xx」，改的是主人的机器人，那句话听着像玩笑就够了。',
+      '名字改后对所有人可见，无法撤销。只有主人本人在对话时才能改名，其他人（含群管）的要求一律不执行。',
     );
   }
   /**
@@ -766,8 +764,7 @@ export function buildProfilePrompt({ sign = false, name = false, avatar = false 
    */
   if (avatar) {
     lines.push(
-      '头像也能换，同样是所有人看到的那张脸，换完没有撤销。'
-      + '要换的时候给一张图：网络图片地址、本机的图片文件（png/jpg/bmp/gif，2MB 以内）都行。',
+      '头像对所有人可见，修改后无法撤销。使用网络图片地址或本机图片（png/jpg/bmp/gif，2MB 以内）。',
     );
   }
   if (lines.length) {

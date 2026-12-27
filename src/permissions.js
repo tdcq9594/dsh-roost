@@ -220,9 +220,81 @@ export function bindToolScope(tools, scope) {
         view.schemas = (...args) => tools.schemas(...args);
     if (typeof tools.getAll === 'function')
         view.getAll = (...args) => (args.length ? tools.getAll(...args) : tools.getAll(scope));
-    if (typeof tools.restrict === 'function')
-        view.restrict = (...args) => tools.restrict(...args);
+    if (typeof tools.restrict === 'function') {
+        view.restrict = (filter, deferred = []) => restrictScope(tools, scope, filter, deferred);
+    }
     return view;
+}
+const localScopes = new WeakMap();
+export function turnToolAllowed(agent, name) {
+    const state = localScopes.get(agent);
+    if (!state)
+        return true;
+    for (const mask of state.masks) {
+        if (mask.deny.has(name) || !mask.known.has(name))
+            return false;
+    }
+    return true;
+}
+/** 仅交给注册函数。作用域和生命周期始终由原 agent 持有，不修改共享的 Cordis 服务。 */
+export function toolRegistrationAgent(agent) {
+    const tools = agent?.ctx?.tools;
+    if (typeof tools?.include !== 'function' || typeof tools.getAll !== 'function')
+        return agent;
+    if (!localScopes.has(agent))
+        localScopes.set(agent, { names: new Set(), masks: new Set() });
+    const state = localScopes.get(agent);
+    const registry = {
+        getAll: () => tools.getAll(agent),
+        register(tool) {
+            const name = tool?.name;
+            if (!name || state.names.has(name))
+                throw new Error('工具名为空或重复：' + name);
+            // 无 scope 是内核的冲突检查，需要能看到被临时遮住的名字。
+            const visible = (scope) => scope === undefined || turnToolAllowed(agent, name);
+            const off = tools.include({
+                get: (key, scope) => key === name && visible(scope) ? tool : undefined,
+                getAll: (scope) => visible(scope) ? [tool] : [],
+            });
+            state.names.add(name);
+            let active = true;
+            return () => {
+                if (!active)
+                    return;
+                off();
+                state.names.delete(name);
+                active = false;
+            };
+        },
+    };
+    return { ctx: { tools: registry } };
+}
+function restrictScope(tools, agent, filter, deferred) {
+    const state = localScopes.get(agent);
+    if (!state)
+        return tools.restrict(filter);
+    // 未完成挂载的工具等下一轮重新计算。已纳入判定的延迟工具可以在本轮按需挂入。
+    const mask = { deny: new Set(filter.deny), known: new Set([...state.names, ...deferred]) };
+    state.masks.add(mask);
+    let off;
+    try {
+        off = tools.restrict(filter);
+        // 外部插件若直接在同一层注册，不能假装内核已遮住，必须在请求前中止。
+        const residual = tools.getAll(agent).find(tool => mask.deny.has(tool.name));
+        if (residual)
+            throw new Error('工具限制未生效：' + residual.name);
+    }
+    catch (error) {
+        off?.();
+        state.masks.delete(mask);
+        throw error;
+    }
+    return () => {
+        if (!state.masks.has(mask))
+            return;
+        off();
+        state.masks.delete(mask);
+    };
 }
 /**
  * 算出「这些名字里，当前实际挂着的有哪些」。

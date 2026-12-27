@@ -134,6 +134,7 @@ export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const V1_ROUTES = {
   'GET /v1/whoami': { scope: null, hook: null },
   'POST /v1/message': { scope: 'message:write', hook: 'message' },
+  'POST /v1/turn-request': { scope: 'proactive:write', hook: 'turn-request' },
   /**
    * 扩展**直接往会话发东西**：文本 / 文件 / 官方图文卡片，不跑模型。
    *
@@ -398,6 +399,7 @@ export const V1_ROUTES = {
  * 并同步 `test/api-v1.test.js` 的 501 清单快照 —— 漏一处测试会红。
  */
 export const V1_IMPLEMENTED_HOOKS = Object.freeze([
+  'turn-request',
   'agent', 'memory.ext.add', 'llm.vision', 'llm.text',
   'message', 'send', 'say', 'state', 'mood', 'mood.nudge', 'context',
   'memory.read', 'memory.write', 'proactive', 'proactive.submit', 'proactive.status', 'session.ensure',
@@ -466,7 +468,7 @@ export function createApiV1({
 }: any = {}) {
   const store = clientStore ?? createClientStore({ dir });
   const hits = new Map();      // clientId -> number[]（滑动窗口时间戳）
-  const seen = new Map();      // `${clientId}:${requestId}` -> {status, body, at}
+  const seen = new Map();      // [clientId, extId, METHOD + path, requestId] -> {status, body, at}
 
   /**
    * 声明与实参对账：`V1_IMPLEMENTED_HOOKS` 是对外承诺（文档按它标「可用」），
@@ -567,7 +569,7 @@ export function createApiV1({
      * 安装时看着人话风险点头的，不该再由平台偷偷封一层。
      * 分级与告知见 `ext-tier.js` / `ext-market.js`。
      */
-    if (route.scope && !client.scopes?.includes(route.scope)) {
+    if (route.scope && (!Array.isArray(client.scopes) || !client.scopes.includes(route.scope))) {
       note('forbidden', key);
       reject({ tool: key, bucket: client.id, rule: `缺少 scope：${route.scope}（403）` });
       return send(403, { ok: false, error: 'forbidden', message: `缺少 scope：${route.scope}` });
@@ -583,7 +585,9 @@ export function createApiV1({
     const requestId = typeof body.requestId === 'string' && body.requestId
       ? body.requestId
       : (typeof req.headers?.['x-request-id'] === 'string' ? req.headers['x-request-id'] : '');
-    const idemKey = requestId ? `${client.id}:${requestId}` : '';
+    // turn-request 持久化自己的回执并在重放时复核权限。其余请求按客户端、扩展和路由隔离。
+    const idemKey = requestId && route.hook !== 'turn-request'
+      ? JSON.stringify([client.id, client.extId ?? null, key, requestId]) : '';
     // 幂等短路排在限频之前：重复投递不该再占一次 120/min 配额。
     if (idemKey) {
       const cached = cacheGet(idemKey, t);

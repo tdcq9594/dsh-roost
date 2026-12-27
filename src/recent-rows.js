@@ -99,6 +99,21 @@ export function mergeRecentRows({ gap = [], journalRows = [], limit = 8, bodyTex
     return picked.sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
 }
 /**
+ * 仅合并日记中同一条已完整呈现的原文。缺口行可能来自账本，不能只按正文、
+ * 时间或消息编号猜测重复。带摘要的命中仍留给 memoryLine 渲染。
+ */
+export function excludeShownHits(hits, shown, chatId) {
+    if (!chatId || !shown.length || !Array.isArray(hits))
+        return hits;
+    const sameEntry = (row, hit) => row.kind === 'chat' && row.chatId === chatId && row.id === hit.id
+        && row.at === hit.at && row.role === hit.role && row.sender === hit.sender && row.text === hit.text;
+    return hits.filter(hit => {
+        if (!hit?.id || !hit.at || hit.kind !== 'chat' || hit.chatId !== chatId || hit.digest)
+            return true;
+        return !shown.some(row => sameEntry(row, hit));
+    });
+}
+/**
  * 从「可能有关的旧事」召回命中里剔除本轮消息自身（消除自我回声）。
  *
  * 写日记在检索之前，本轮刚入库的原话会被 `recallFor` 原样搜回来，注入成

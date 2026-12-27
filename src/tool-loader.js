@@ -195,29 +195,30 @@ export function manifestForCfg(cfg) {
  * 基础项取自 160 §2.4 明细表；`bg_list` / `bg_cancel`（168 新增）、
  * `qq_menu` / `qq_sign` / `qq_name` / `qq_avatar`（B2 核对的菜单/资料工具）与
  * `memory_review` / `roost_task`（183 补入）按同一公式对真实定义（`buildToolDefs` /
- * `createTaskTool`）现场测得。仅用于面板展示与日志估算，不参与权限判定。
+ * `createTaskTool`）现场测得。D5 调整的工具按默认关闭语音时的原生参数表重测，
+ * 见 context-cost-tools.test.js。仅用于面板展示与日志估算，不参与权限判定。
  */
 export const TOOL_LOADER_TOKEN_ESTIMATES = Object.freeze({
     // always 8（常驻，不计入 savedTokens）
-    qq_send: 228, qq_close: 110, qq_send_file: 134, qq_retract: 122,
-    chat_look: 421, memory_search: 150, memory_note: 118, roost_task: 381,
+    qq_send: 211, qq_close: 78, qq_send_file: 71, qq_retract: 77,
+    chat_look: 313, memory_search: 102, memory_note: 99, roost_task: 381,
     // group（8）
     qq_group_info: 102, qq_mute: 169, qq_group_members: 108, qq_mute_status: 76,
     qq_retract_other: 126, qq_ban_all: 150, qq_join_request: 173, qq_group_brief: 142,
     // group 聚合（U64；按 buildGroupAggregateToolDefs 真实描述 estimateToolTokens 实测）
     qq_group: 179, qq_group_admin: 478,
     // sticker-gallery（6）
-    sticker_pick: 241, gallery_list: 293, gallery_show: 124, gallery_save: 222,
-    gallery_edit: 268, gallery_remove: 80,
+    sticker_pick: 126, gallery_list: 133, gallery_show: 71, gallery_save: 153,
+    gallery_edit: 191, gallery_remove: 72,
     // autotelic（6）
     autotelic_propose: 81, autotelic_run_python: 73, autotelic_write_module: 95,
     autotelic_propose_say: 84, autotelic_note: 79, autotelic_modules: 42,
     // subscribe（3）
     subscription_records: 165, subscription_cancel: 109, subscription_deduplicate: 105,
     // qq-extra（5）
-    qq_who: 115, qq_search: 443, qq_set_reminder: 309, qq_close_reminder: 63, qq_post_thread: 176,
+    qq_who: 64, qq_search: 407, qq_set_reminder: 202, qq_close_reminder: 54, qq_post_thread: 121,
     // memory-extra（6）
-    lookup_meme: 109, persona_supplement: 158, persona_view_reference_images: 90,
+    lookup_meme: 109, persona_supplement: 113, persona_view_reference_images: 90,
     ext_memory_search: 117, ext_memory_note: 72, memory_review: 67,
     // background（2）
     bg_list: 89, bg_cancel: 58,
@@ -604,6 +605,9 @@ export function createToolLoader(opts = {}) {
             })();
             const isAllowed = (name) => {
                 try {
+                    // 当前轮限制（包括临时收紧、审核轮、强制委派）只能再收窄，不能被缓存覆盖。
+                    if (typeof opts.turnAllows === 'function' && !opts.turnAllows(name))
+                        return false;
                     if (typeof opts.resolveAllowed === 'function')
                         return Boolean(opts.resolveAllowed(name, pol));
                     if (typeof pol === 'function')
@@ -619,14 +623,14 @@ export function createToolLoader(opts = {}) {
             const deniedGroups = [];
             const plan = [];
             for (const gid of v.groups) {
-                if (current.includes(gid)) {
-                    alreadyLoaded.push(gid);
-                    continue;
-                }
                 const g = manifest.groups.find((x) => x.id === gid);
                 const allowedNames = (g?.tools || []).filter((n) => isAllowed(n));
                 if (!allowedNames.length) {
                     deniedGroups.push(gid);
+                    continue;
+                }
+                if (current.includes(gid) && allowedNames.every((n) => registrations.has(n))) {
+                    alreadyLoaded.push(gid);
                     continue;
                 }
                 newGroups.push(gid);
@@ -708,7 +712,8 @@ export function createToolLoader(opts = {}) {
         },
         buildLoadToolDef() {
             const def = buildLoadToolDef({ manifest, maxGroups, onLoad: (groups, toolCtx = null) => {
-                    const ctx = toolCtx?.tools || toolCtx?.ctx?.tools || (typeof opts.getRegistry === 'function' ? opts.getRegistry() : null);
+                    // 优先使用宿主提供的受限注册器，避免执行上下文绕开当前 agent 的注册层。
+                    const ctx = typeof opts.getRegistry === 'function' ? opts.getRegistry() : (toolCtx?.tools || toolCtx?.ctx?.tools);
                     return loader.loadGroups({ groups, ctx });
                 } });
             // 描述里补上当前实际上限（buildLoadToolDef 的默认参数也可能来自外部 manifest）

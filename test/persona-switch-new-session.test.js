@@ -249,7 +249,7 @@ test('bySender 优先级与配置不受路由切换影响（只改 byChat/curren
   } finally { h.off?.(); }
 });
 
-test('接线：各切换入口区分 personaKey 与 sessionKey 并走会话重置，且 resetSessionFor 清模型套用状态', () => {
+test('接线：各切换入口区分 personaKey 与 sessionKey 并走会话重置，且 resetSessionFor 清模型套用状态', async () => {
   const src = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
   /** 扩展 onSwitched 改由 runExtPersonaSwitch 收尾后调 resetSessionFor，面板与聊天仍走 resetSessionAfterPersonaSwitch */
   const calls = src.split('resetSessionAfterPersonaSwitch(').length - 1;
@@ -298,7 +298,10 @@ test('接线：各切换入口区分 personaKey 与 sessionKey 并走会话重�
   assert.match(src, /const target = personaSwitchResetTarget\(\{[\s\S]*?enabled: cfg\.persona\?\.switchNewSession === true[\s\S]*?if \(!target\) return '';[\s\S]*?resetSessionFor\(personaKey, target, \[prevPersona, nextPersona\]\)/);
 
   const built = readFileSync(new URL('../src/host.js', import.meta.url), 'utf8');
-  assert.ok(built.includes('function personaSwitchResetTarget'), '产物同步');
+  const moved = readFileSync(new URL('../src/host-persona-switch.js', import.meta.url), 'utf8');
+  assert.ok(moved.includes('export function personaSwitchResetTarget('), '人格模块产物同步');
+  assert.match(built, /export \{[^}]*\bpersonaSwitchResetTarget\b[^}]*\} from '\.\/host-persona-switch\.js'/, '宿主必须保留公开导出');
+  assert.equal((await import('../src/host-persona-switch.js')).personaSwitchResetTarget, personaSwitchResetTarget, '同一函数，不复制实现');
   assert.ok(built.includes('resetSessionAfterPersonaSwitch('), '产物同步');
 
   /** 面板人格页有同一个开关（默认关） */

@@ -28,7 +28,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
+import { once } from 'node:events';
+import { freePort } from './free-port-helper.js';
+import { tempDir, waitFor } from './fixtures.js';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
@@ -44,19 +46,7 @@ const sqlite = process.getBuiltinModule?.('node:sqlite');
 const DAY = 24 * 3600 * 1000;
 /** 种子数据的基准时间：固定值，避免「今天跑的用例明天红」 */
 const BASE = Date.UTC(2026, 11, 1, 0, 0, 0);
-const HOMES = [];
-
-test.after(() => {
-  for (const d of HOMES) {
-    try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* 忽略 */ }
-  }
-});
-
-function tmpDir(tag = 'roost-hist-') {
-  const d = fs.mkdtempSync(join(os.tmpdir(), tag));
-  HOMES.push(d);
-  return d;
-}
+const tmpDir = (tag = 'roost-hist-') => tempDir(test, tag);
 
 /**
  * 造一份真账本。
@@ -69,46 +59,52 @@ function seedLedger(dir, rows) {
   fs.mkdirSync(bots, { recursive: true });
   const file = join(bots, 'events.db');
   const db = new sqlite.DatabaseSync(file);
-  db.exec(`
-    CREATE TABLE events (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      id TEXT NOT NULL UNIQUE,
-      bot_id TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      chat_id TEXT NOT NULL,
-      msg_id TEXT,
-      user_id TEXT,
-      user_name TEXT,
-      content TEXT NOT NULL DEFAULT '',
-      at INTEGER NOT NULL,
-      observed_at INTEGER NOT NULL,
-      time_basis TEXT NOT NULL,
-      dedupe TEXT NOT NULL UNIQUE,
-      msg_idx TEXT,
-      ref_msg_idx TEXT,
-      union_openid TEXT,
-      quoted TEXT,
-      payload TEXT NOT NULL,
-      plugin TEXT NOT NULL DEFAULT '',
-      source TEXT NOT NULL DEFAULT '',
-      reply_to TEXT,
-      content_raw TEXT NOT NULL DEFAULT '',
-      media TEXT NOT NULL DEFAULT ''
+  try {
+    // 每套独立账本一次提交整批种子，保留真实落盘、唯一约束与全部查询。
+    db.exec('BEGIN');
+    db.exec(`
+      CREATE TABLE events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        bot_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        msg_id TEXT,
+        user_id TEXT,
+        user_name TEXT,
+        content TEXT NOT NULL DEFAULT '',
+        at INTEGER NOT NULL,
+        observed_at INTEGER NOT NULL,
+        time_basis TEXT NOT NULL,
+        dedupe TEXT NOT NULL UNIQUE,
+        msg_idx TEXT,
+        ref_msg_idx TEXT,
+        union_openid TEXT,
+        quoted TEXT,
+        payload TEXT NOT NULL,
+        plugin TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT '',
+        reply_to TEXT,
+        content_raw TEXT NOT NULL DEFAULT '',
+        media TEXT NOT NULL DEFAULT ''
+      );
+    `);
+    const cols = ['id', 'bot_id', 'kind', 'chat_id', 'msg_id', 'user_id', 'user_name',
+      'content', 'at', 'observed_at', 'time_basis', 'dedupe', 'payload', 'media', 'plugin', 'source'];
+    const ins = db.prepare(
+      `INSERT INTO events (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
     );
-  `);
-  const cols = ['id', 'bot_id', 'kind', 'chat_id', 'msg_id', 'user_id', 'user_name',
-    'content', 'at', 'observed_at', 'time_basis', 'dedupe', 'payload', 'media', 'plugin', 'source'];
-  const ins = db.prepare(
-    `INSERT INTO events (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
-  );
-  for (const r of rows) {
-    ins.run(
-      r.id, 'main', r.kind ?? 'group', r.chatId, r.msgId ?? r.id, r.userId ?? '',
-      r.userName ?? '', r.content ?? '', r.at, r.at, r.timeBasis ?? 'server', r.id,
-      r.payload ?? '{}', r.media ?? '', r.plugin ?? '', r.source ?? '',
-    );
+    for (const r of rows) {
+      ins.run(
+        r.id, 'main', r.kind ?? 'group', r.chatId, r.msgId ?? r.id, r.userId ?? '',
+        r.userName ?? '', r.content ?? '', r.at, r.at, r.timeBasis ?? 'server', r.id,
+        r.payload ?? '{}', r.media ?? '', r.plugin ?? '', r.source ?? '',
+      );
+    }
+    db.exec('COMMIT');
+  } finally {
+    db.close(); // 未提交的事务随连接关闭回滚
   }
-  db.close();
   return file;
 }
 
@@ -203,19 +199,25 @@ async function boot({
   });
   const api = createApiV1({ dir, clientStore: store, auditFn: () => {}, hooks });
 
-  /**
-   * 045：端口不许落进 Linux ephemeral 区间（32768–60999）。原来的 38000+random(1500)
-   * 正好踩在里面，两个用例并行就撞 → EADDRINUSE 后 `fetch failed`（PR #174 的 Node 22
-   * 上真发生一次）。18000–20000 在区间之外，且 `ports: [p, p+1, p+2]` 的退避仍在。
-   * 注意不能写 `port: 0`：`ts-src/server.ts:185` 的 `tries = ports.filter(Boolean)` 会把 0 过滤掉。
-   */
-  const port = 18000 + Math.floor(Math.random() * 2000);
+  // 产品端会过滤 0，使用系统分配的候选端口并保留监听冲突时的退避。
+  const ports = await Promise.all([freePort(), freePort(), freePort()]);
   const inst = createInboundServer({
-    port, ports: [port, port + 1, port + 2], token: '',
+    port: ports[0], ports, token: '',
     onInbound: () => {}, onV1: (req, res, url, h) => api.handle(req, res, url, h), log: () => {},
   });
-  await new Promise((r) => { if (inst.server.listening) return r(); inst.server.once('listening', r); });
-  const at = inst.actualPort();
+  const close = async () => {
+    const closed = inst.server.listening ? once(inst.server, 'close') : null;
+    inst.close();
+    inst.server.closeAllConnections();
+    try { await closed; } finally { ledger.close(); }
+  };
+  let at;
+  try {
+    at = await waitFor(() => inst.actualPort(), 3000, '历史服务监听');
+  } catch (error) {
+    await close();
+    throw error;
+  }
 
   /**
    * 164（H10 偶发 `fetch failed` 稳定化）：原 `fetch` 走全局 undici 连接池并默认
@@ -248,19 +250,7 @@ async function boot({
     req.end(data);
   });
 
-  return {
-    dir, call, at,
-    close: async () => {
-      await new Promise((resolve) => {
-        let done = false;
-        const finish = () => { if (!done) { done = true; resolve(); } };
-        try { inst.server.close(finish); } catch { finish(); }
-        try { inst.server.closeAllConnections?.(); } catch { /* 忽略 */ }
-        try { ledger.close(); } catch { /* 忽略 */ }
-        if (!inst.server.listening) finish();
-      });
-    },
-  };
+  return { dir, call, at, close };
 }
 
 /** 每个用例自己起一套，跑完关掉（端口与临时目录都不共享） */

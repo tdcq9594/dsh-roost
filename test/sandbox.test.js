@@ -1178,7 +1178,14 @@ test('T13 回归：node --check、check-lifecycle、check:ts-sync、pack 不含 
   assert.ok(start >= 0 && end > start, `无法解析 npm pack 输出：${text.slice(0, 400)}`);
   const data = JSON.parse(text.slice(start, end + 1));
   const files = data[0].files.map((f) => f.path);
-  assert.equal(files.length, 364, `打包文件数应为 364（028 增 src/group-scene.js、src/roost-mutes.js；030 增 src/debouncer-small.js、src/debouncer-tokenizer.js），实际 ${files.length}`);
+  const addedFiles = [
+    'src/host-online-media.js', 'src/host-broker-deps.js', 'src/host-persona-switch.js',
+    'src/group-settings.js', 'src/turn-request.js', 'src/autotelic-revisit.js',
+    'docs/接话判定第二波.md', 'src/ext-command-catalog.js',
+  ];
+  assert.equal(files.length, 372, '基线 364 项与 D1、D4、D7 新增的 8 项必须同时入包');
+  for (const name of addedFiles) assert.ok(files.includes(name), '缺少 ' + name);
+  assert.equal(files.filter(f => !addedFiles.includes(f)).length, 364);
   assert.ok(files.includes('icon.svg'), '品牌图标 icon.svg 应进包');
   assert.ok(files.includes('src/turn-context.js'), '当轮动态上下文模块 src/turn-context.js 应进包');
   assert.ok(!files.some((f) => f.startsWith('scripts/sandbox')), 'scripts/sandbox* 不应进包');

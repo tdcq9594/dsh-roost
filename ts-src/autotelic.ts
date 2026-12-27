@@ -36,6 +36,7 @@ import { randomUUID, createHash } from 'node:crypto';
 
 import { writeJsonAtomic } from './atomic.js';
 import { normalizeObserveChatId } from './autotelic-observe.js';
+import { tryRevisit } from './autotelic-revisit.js';
 import { parseConstraintRules, check as constraintCheck } from './autotelic-constraint.js';
 
 import {
@@ -590,6 +591,7 @@ export function createAutotelic({
   isChatAllowed = null,
   /** 216 等待名单路径（默认 dataDir/waiting-observations.json；测试可注入） */
   waitingFile = '',
+  revisit = null,
 }: any = {}) {
   /** 决策阶段落账：写失败不阻断业务（审计是旁路，与主账本 appendLedger 的语义一致） */
   const noteDecision = async (phase, payload) => {
@@ -858,6 +860,21 @@ export function createAutotelic({
     }
     const g = gate(t);
     if (!g.ok) return { ok: false, reason: g.reason };
+    if (revisit && state.project) {
+      try {
+        const result = await tryRevisit({
+          revisit, cfg, now, state, saveState, noteDecision, file: file(), feedback, hideText,
+          roomAllowed: id => !!isChatAllowed && roomAllowedNow(id).allowed,
+          quiet: () => inQuietHours(cfg(), new Date(now()).getHours()),
+          waiting: sig => readWaitingObservations(waitingPath()).some(r => r.signature === sig),
+          windows: buildObservationWindows,
+        });
+        if (result) return result;
+      } catch {
+        log('回访读取或校验失败，取消本轮');
+        return { ok: false, outcome: 'revisit_error' };
+      }
+    }
     return state.project ? step({ manual: false }) : think({ manual: false });
   }
 

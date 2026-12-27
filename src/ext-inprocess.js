@@ -846,7 +846,7 @@ function startFactoryBuild(opts) {
  *
  * @returns {Promise<{ok:true, actions:object}|{ok:false, reason:string}>}
  */
-async function ensureActions({ id, root, entry, config = {}, secrets = {}, env = {}, log = () => { }, systemTurn = null, 
+async function ensureActions({ id, root, entry, config = {}, secrets = {}, env = {}, log = () => { }, systemTurn = null,
 /**
  * 单文件脚本（任务 032）才传这三项：
  *   · `script` —— 这个 id 是脚本形态，受 `scripts.enabled` 总闸；
@@ -854,9 +854,9 @@ async function ensureActions({ id, root, entry, config = {}, secrets = {}, env =
  *   · `dataDir` —— 给 `fs:data` 拼 `<dataDir>/scripts-data/<id>/`；
  *   · `host`   —— 宿主窄接口（`llm` / `action` / `memory`），没给就不挂键。
  */
-script = false, perms = null, dataDir = '', host = {}, cfg = null, 
+script = false, perms = null, dataDir = '', host = {}, cfg = null,
 /** 执行形态（C1b PR1）：默认 'inprocess'；不传时下面的现有路径逐字不变 */
-runtime = 'inprocess', 
+runtime = 'inprocess',
 /** B2：仅显式预热 / 重载路径（warmInProcess）比较 worker 入口指纹，普通动作不自动重启 */
 checkStamp = false,
 /** 037：宿主扩展事件钩子注册表（仅进程内扩展传；不传则工厂参数与旧版完全一致） */
@@ -1150,10 +1150,11 @@ export function readInProcessContext(id, { chatId = '', userText = '' } = {}) {
             stats.cold++;
         return '';
     }
-    const fn = rec?.actions?.__context;
-    if (typeof fn !== 'function')
-        return '';
     try {
+        // 读取访问器本身也会进入扩展代码。
+        const fn = rec?.actions?.__context;
+        if (typeof fn !== 'function')
+            return '';
         const out = fn({ chatId: String(chatId ?? ''), userText: String(userText ?? '') });
         /**
          * 返回 thenable 说明扩展把 `__context` 写成了 async —— 这里**必须接住它的
@@ -1178,17 +1179,35 @@ export function readInProcessContext(id, { chatId = '', userText = '' } = {}) {
     }
 }
 /**
+ * Promise.race 只停止等待。按动作表实例隔离超时后仍在执行的动作，直至所有
+ * 已超时调用结算；不把超时误作「没实现」再投递给 MCP。重建动作表自然换代。
+ */
+const overdues = new WeakMap();
+function trackOverdue(actions, action, pending) {
+    const counts = overdues.get(actions) ?? new Map();
+    overdues.set(actions, counts);
+    counts.set(action, (counts.get(action) ?? 0) + 1);
+    const release = () => {
+        const remaining = counts.get(action) - 1;
+        if (remaining)
+            counts.set(action, remaining);
+        else
+            counts.delete(action);
+    };
+    void pending.then(release, release);
+}
+/**
  * 跑一个动作。
  *
  * @returns {Promise<{handled:boolean, result?:any, reason?:string}>}
  *   `handled:false` 表示这个动作模块没实现（或没导出 createActions），
  *   调用方应当回落到 MCP 队列 —— 两种形态可以混着用。
  */
-export async function runInProcessAction({ id, root, entry, action, payload = null, config = {}, secrets = {}, env = {}, log = () => { }, timeoutMs = 0, 
+export async function runInProcessAction({ id, root, entry, action, payload = null, config = {}, secrets = {}, env = {}, log = () => { }, timeoutMs = 0,
 /** 宿主内部「系统会话轮次」：让进程内扩展像 aurabot 那样直接跑一轮模型 */
-systemTurn = null, 
+systemTurn = null,
 /** 单文件脚本（任务 032）：见 `ensureActions` 的同名参数 */
-script = false, perms = null, dataDir = '', host = {}, cfg = null, 
+script = false, perms = null, dataDir = '', host = {}, cfg = null,
 /** 执行形态（C1b PR1）：默认 'inprocess'；不传时下面现有路径逐字不变 */
 runtime = 'inprocess',
 /** 037：扩展事件钩子注册表（宿主对进程内扩展传入；脚本不传） */
@@ -1240,16 +1259,24 @@ isActive = null, factoryTimeoutMs = 10_000, } = {}) {
     if (rec?.scope && rec.scope.state !== 'active') {
         return { handled: false, reason: '扩展资源作用域已释放（E_SCOPE_DISPOSED）' };
     }
+    if (overdues.get(loaded.actions)?.has(action)) {
+        throw Object.assign(new Error(`动作 ${action} 上次超时后仍在执行`), { code: 'E_ACTION_STILL_RUNNING' });
+    }
     const fn = loaded.actions[action];
     if (typeof fn !== 'function')
         return { handled: false };
     const waitMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
+    const pending = Promise.resolve().then(() => fn(payload ?? {}));
     let timer = null;
     try {
         const out = await Promise.race([
-            Promise.resolve().then(() => fn(payload ?? {})),
+            pending,
             new Promise((_, reject) => {
-                timer = setTimeout(() => reject(new Error(`动作 ${action} 超过 ${Math.round(waitMs / 1000)} 秒没返回`)), waitMs);
+                timer = setTimeout(() => {
+                    trackOverdue(loaded.actions, action, pending);
+                    const error = new Error(`动作 ${action} 超过 ${Math.round(waitMs / 1000)} 秒没返回`);
+                    reject(Object.assign(error, { code: 'E_ACTION_TIMEOUT' }));
+                }, waitMs);
             }),
         ]);
         return { handled: true, result: out };

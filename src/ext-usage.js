@@ -42,7 +42,7 @@ export function truncateChars(raw, max = USAGE_CHAR_LIMIT) {
 function takeBytes(raw, budget) {
     let out = '';
     let used = 0;
-    for (const ch of Array.from(String(raw ?? ''))) {
+    for (const ch of String(raw ?? '')) {
         const n = bytesOf(ch);
         if (used + n > budget)
             break;
@@ -175,6 +175,53 @@ export function mountInstructionFilter(agentCtx, { prefix = 'mcp:', log = () => 
         if (removed)
             log.info?.(`独立会话已过滤 ${removed} 条第三方 instructions section`);
         return { ...out, sections };
+    });
+    return () => invokeDisposer(off);
+}
+/** QQ 会话只在组装完成后限制运行时说明，不修改握手、工具注册或独立 Agent 的全过滤。 */
+const INSTRUCTION_BYTES = 4096;
+const TOTAL_INSTRUCTION_BYTES = 8192;
+function limitInstructions(sections, enabled) {
+    let original = 0;
+    let kept = 0;
+    let dropped = 0;
+    const limited = [];
+    for (const section of sections) {
+        if (typeof section?.name !== 'string' || !section.name.startsWith('mcp:')) {
+            limited.push(section);
+            continue;
+        }
+        // waterfall 拿到的应为渲染后的文本，不调用不明来源的函数。
+        const text = section.text;
+        const bytes = typeof text === 'string' ? bytesOf(text) : 0;
+        original += bytes;
+        const room = Math.min(INSTRUCTION_BYTES, TOTAL_INSTRUCTION_BYTES - kept);
+        if (!enabled || typeof text !== 'string' || room <= 0) {
+            dropped++;
+            continue;
+        }
+        const value = bytes > room ? takeBytes(text, room) : text;
+        kept += bytesOf(value);
+        limited.push(value === text ? section : { ...section, text: value });
+    }
+    return { limited, original, kept, dropped };
+}
+export function mountInstructionBudget(agentCtx, { enabled = () => true, log = {} } = {}) {
+    let lastWarning = '';
+    const off = agentCtx.on('system-prompt/assemble', async (_asm, _context, next) => {
+        const out = await next();
+        if (!Array.isArray(out?.sections))
+            return out;
+        const { limited, original, kept, dropped } = limitInstructions(out.sections, enabled());
+        if (original === kept && !dropped) {
+            lastWarning = '';
+            return out;
+        }
+        const summary = `MCP instructions：${original} → ${kept} 字节，移除 ${dropped} 段`;
+        if (summary !== lastWarning)
+            log.warn?.(summary);
+        lastWarning = summary;
+        return { ...out, sections: limited };
     });
     return () => invokeDisposer(off);
 }

@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, existsSync, readFileSync, readdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { once } from 'node:events';
+import { stopChild } from './fixtures.js';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
@@ -130,19 +132,6 @@ test('detect: 回探活身份校验的生效值（默认关，配成 true 才是
  * 机器人连不上」的半死进程。
  */
 
-const waitPid = async (pid, ms = 5000) => {
-  const until = Date.now() + ms;
-  while (Date.now() < until) {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      await new Promise((r) => setTimeout(r, 50));
-    }
-  }
-  return false;
-};
-
 test('启动: 探活走 /healthz（配了访问密钥也不会误判成没在跑）', async () => {
   const dir = makeRoost();
   const setup = makeSetup(dir);
@@ -175,9 +164,9 @@ test('启动: 实例表里还有活着的 Roost 就不 spawn 第二个', async (
   const dir = makeRoost();
   // 起一个真进程冒充「已经在跑的 Roost」，写进它自己的实例表
   const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
-  const alive = child.pid ? await waitPid(child.pid) : false;
   try {
-    if (!alive) return; // 环境起不来子进程，跳过（CI 上极少见）
+    await once(child, 'spawn');
+    assert.ok(child.pid && process.kill(child.pid, 0), '子进程必须已启动并可探测');
     mkdirSync(join(dir, 'data'), { recursive: true });
     writeFileSync(
       join(dir, 'data', 'instances.json'),
@@ -204,9 +193,7 @@ test('启动: 实例表里还有活着的 Roost 就不 spawn 第二个', async (
       },
     );
   } finally {
-    try {
-      child.kill();
-    } catch {}
+    await stopChild(child);
   }
 });
 

@@ -1648,6 +1648,10 @@ export const DEFAULTS = {
    */
   roostHost: {
     enabled: false,
+    /** 可请求受控群回合的 { extId, chatId } 配对，空表禁用。仅主人配置。 */
+    turnRequests: [],
+    /** 只回访已立项且在目标群出现过的种子。pauseUntil 是毫秒时间戳，0 表示未暂停。 */
+    revisit: { enabled: false, groups: [], pauseUntil: 0 },
     url: '',
     /** 外接页里配的那个 token；两边必须一致，否则 401 */
     token: '',

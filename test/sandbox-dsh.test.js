@@ -281,7 +281,7 @@ test('⑥ 清理：cleanup 逆序、临时根删除、端口释放、客户端�
 /* ⑦ 不进包                                                             */
 /* ------------------------------------------------------------------ */
 
-test('⑦ npm pack --dry-run 仍 364 files 且不含 scripts/sandbox-dsh*；package.json 有 sandbox:dsh 且 files 不带脚本', () => {
+test('⑦ npm pack --dry-run 共 372 files 且不含 scripts/sandbox-dsh*；package.json 有 sandbox:dsh 且 files 不带脚本', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.scripts['sandbox:dsh'], 'node scripts/sandbox-dsh.mjs');
   assert.ok(Array.isArray(pkg.files));
@@ -296,7 +296,14 @@ test('⑦ npm pack --dry-run 仍 364 files 且不含 scripts/sandbox-dsh*；pack
   assert.ok(start >= 0 && end > start, `无法解析 npm pack 输出：${text.slice(0, 300)}`);
   const data = JSON.parse(text.slice(start, end + 1));
   const files = data[0].files.map((f) => f.path);
-  assert.equal(files.length, 364, `pack 应为 364 files（028 增 src/group-scene.js、src/roost-mutes.js；030 增 src/debouncer-small.js、src/debouncer-tokenizer.js），实际 ${files.length}`);
+  const addedFiles = [
+    'src/host-online-media.js', 'src/host-broker-deps.js', 'src/host-persona-switch.js',
+    'src/group-settings.js', 'src/turn-request.js', 'src/autotelic-revisit.js',
+    'docs/接话判定第二波.md', 'src/ext-command-catalog.js',
+  ];
+  assert.equal(files.length, 372, '基线 364 项与 D1、D4、D7 新增的 8 项必须同时入包');
+  for (const name of addedFiles) assert.ok(files.includes(name), '缺少 ' + name);
+  assert.equal(files.filter(f => !addedFiles.includes(f)).length, 364);
   assert.equal(files.includes('icon.svg'), true, '品牌图标 icon.svg 必须进包（package.json files 白名单）');
   assert.equal(files.includes('src/turn-context.js'), true, '当轮动态上下文模块 src/turn-context.js 必须进包');
   assert.equal(files.some((f) => f.startsWith('scripts/sandbox-dsh')), false, 'scripts/sandbox-dsh* 不得进包');
@@ -343,6 +350,21 @@ test('⑧ 静态契约：仅 node:* 与仓内相对依赖、无 eval、无真实
 /* ------------------------------------------------------------------ */
 /* ⑨ 假框架 RPC 白名单与 outbox 形状                                     */
 /* ------------------------------------------------------------------ */
+
+test('假框架在 RPC 到达时唤醒事先登记的能力查询，不依赖其他 SSE 事件', async (t) => {
+  const { createFakeFramework } = await import('../scripts/sandbox-dsh/fake-framework.mjs');
+  const fw = createFakeFramework({ token: 'unit-mock-token' });
+  const { url } = await fw.start();
+  t.after(() => fw.stop());
+  const observed = fw.waitUntil(() => fw.rpcCalls.some((r) => r.method === 'system.capabilities'), 2000, '能力查询');
+  const [ready, res] = await Promise.all([observed, fetch(url + '/rpc', {
+    method: 'POST', headers: { authorization: 'Bearer unit-mock-token' },
+    body: JSON.stringify({ method: 'system.capabilities' }),
+  })]);
+  assert.equal(ready, true);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).ok, true);
+});
 
 test('⑨ 假框架 RPC 白名单与 outbox 形状：只走声明方法、owner roles.resolve、msg.send 记录完整且鉴权生效', async () => {
   const r = await runSandboxDsh({ text: '测试 RPC 白名单' });

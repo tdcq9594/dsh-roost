@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { createInboundServer } from '../src/server.js';
+import { controlledFixture } from './controlled-turn-fixture.js';
 import { createExtPromptContexts } from '../src/ext-prompt.js';
 import { createExtRules } from '../src/ext-rules.js';
 import {
@@ -133,9 +134,11 @@ test('全部端点：已实现的不是 501，未实现/不开放的才是 501',
     cfgOf: () => ({ tts: {} }),
   });
 
+  const controlled = controlledFixture(dir);
   const api = createApiV1({
     dir, clientStore: store, auditFn: () => {},
     hooks: {
+      'turn-request': controlled.hook,
       // 真实宿主里这三个由 agentV1 / extMemory / ext-llm 提供，这里给占位
       agent: async () => ({ status: 200, body: { ok: true, sessions: [] } }),
       'memory.ext.add': async () => ({ status: 200, body: { ok: true } }),
@@ -180,6 +183,15 @@ test('全部端点：已实现的不是 501，未实现/不开放的才是 501',
   }
 
   const not501 = rows.filter((r) => r.status !== 501);
+  assert.equal(rows.find(r => r.key === 'POST /v1/turn-request').status, 403, '无绑定扩展不得请求回合');
+  store.add({ ...store.get('probe'), extId: 'fixture' });
+  controlled.client = store.get('probe');
+  const ask = await fetch(`http://127.0.0.1:${at}/v1/turn-request`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(controlled.body),
+  });
+  assert.deepEqual(await ask.json(), { ok: true, state: 'sent' });
+  assert.equal(controlled.sent.length, 1);
   const only501 = rows.filter((r) => r.status === 501);
 
   // 1) 已实现的端点一条都不许是 501

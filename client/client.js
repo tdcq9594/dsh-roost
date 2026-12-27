@@ -26,6 +26,8 @@ window.__ModuleLoader__.load({
     factory: (require) => {
         var module = { exports: {} };
         var exports = module.exports;
+        // 下方为生成区。改 modules/*.mts 后运行 node client-src/assemble.mts 和 npm run build:ts。
+        // <roost-modules>
         const React = require('react');
         const { useState, useEffect, useCallback, useRef } = React;
         const h = React.createElement;
@@ -266,6 +268,87 @@ window.__ModuleLoader__.load({
             return next;
         };
         const getPath = (obj, path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
+        // 每个面板实例独立。重试与切页用同一把锁，失败后也允许下一次请求。
+        function useOnce() {
+            const pending = useRef(new Map());
+            return useCallback((key, fn) => {
+                const jobs = pending.current;
+                if (!jobs.has(key)) {
+                    const job = Promise.resolve().then(fn).finally(() => jobs.delete(key));
+                    jobs.set(key, job);
+                    // 后台预取不由事件处理器等待。请求的业务错误仍由各 loader 展示。
+                    job.catch(() => { });
+                }
+                return jobs.get(key);
+            }, []);
+        }
+        const CONFIG_TABS = new Set([
+            'config', 'security', 'caps', 'her', 'express', 'stickers', 'groupchat', 'model',
+            'memory', 'backup', 'mood', 'talk', 'awake', 'autotelic', 'ch-home', 'ch-policy',
+        ]);
+        const CHANNEL_CHAT_TABS = new Set(['groupadmin', 'ch-home', 'ch-policy', 'ch-api', 'ch-post']);
+        function resourceNotice(label, error, retry, busy = false) {
+            return h('div', {
+                className: 'roost-resource', role: error ? 'alert' : 'status', 'aria-busy': busy || !error,
+            }, h('span', null, error ? label + '读取失败：' + error : '正在读取' + label + '…'), error ? h('button', {
+                type: 'button', className: 'roost-btn', onClick: retry, disabled: busy,
+                'aria-label': '重新读取' + label,
+            }, busy ? '重试中…' : '重试') : null);
+        }
+        function isConfig(value) {
+            return value != null && typeof value === 'object' && !Array.isArray(value);
+        }
+        function usePanelConfig() {
+            // 配置与版本号属于同一个快照，不能先后写入两个 state。
+            const [snapshot, setSnapshot] = useState(null);
+            const [configError, setConfigError] = useState('');
+            const epoch = useRef(0);
+            const config = snapshot?.config ?? null;
+            const configRev = snapshot?.revision ?? '';
+            const applySnapshot = useCallback(r => {
+                if (!isConfig(r.config))
+                    return false;
+                epoch.current++;
+                setSnapshot({ config: r.config, revision: String(r.revision || '') });
+                setConfigError('');
+                return true;
+            }, []);
+            const loadConfig = useCallback(async () => {
+                const seq = ++epoch.current;
+                setConfigError('');
+                const r = await get('/config');
+                // 在途读取不能覆盖刚保存的配置或 409 带回的新版本。
+                if (seq !== epoch.current)
+                    return;
+                if (r.ok === false || r.httpStatus >= 400 || !applySnapshot(r)) {
+                    setConfigError(String(r.message || '没有收到有效的配置对象'));
+                }
+            }, [applySnapshot]);
+            // 首次接入只提交向导明确指定的字段，不依赖完整快照。
+            const saveSetup = useCallback(async (patch) => {
+                const r = await post('/config?mode=patch', patch);
+                if (r.ok !== false && r.httpStatus < 400)
+                    applySnapshot(r);
+                return r;
+            }, [applySnapshot]);
+            const notReady = () => ({ ok: false, message: '配置尚未读完，请读取成功后再保存' });
+            const saveCfg = useCallback(async (patch) => config ? saveSetup(patch) : notReady(), [config, saveSetup]);
+            const saveAll = useCallback(async (full) => {
+                if (!config || !isConfig(full))
+                    return notReady();
+                const r = await post('/config?mode=full', { ...full, __revision: configRev });
+                if (r.httpStatus === 409) {
+                    applySnapshot(r);
+                    return { ...r, ok: false };
+                }
+                if (r.ok === false || r.httpStatus >= 400)
+                    return { ...r, ok: false };
+                if (!applySnapshot(r))
+                    return { ok: false, message: '未收到保存后的配置，请核对后重试' };
+                return r;
+            }, [config, configRev, applySnapshot]);
+            return { config, configError, loadConfig, saveCfg, saveAll, saveSetup };
+        }
         const ago = (t) => {
             if (!t)
                 return '—';
@@ -607,7 +690,16 @@ window.__ModuleLoader__.load({
    两级都只换行、不设 overflow——页签条一旦 overflow:auto，另一轴也会算成 auto，
    窄侧栏里会凭空长出拖不动的竖滚动条（2026-11-06 踩过）。 */
 .roost-nav{margin:14px 0 0;border-top:1px solid var(--line-soft)}
-.roost-nav-top{display:flex;align-items:center;gap:2px;padding:6px 0 0;flex-wrap:wrap}
+.roost-resource{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 0}
+.roost-resource>span{min-width:0;overflow-wrap:anywhere}
+.roost-resource[role=alert]{border-block-start:1px solid var(--line)}
+.roost-nav-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.roost-nav-top{display:flex;align-items:center;gap:2px;padding:6px 0 0;flex-wrap:wrap;min-width:0;flex:1 1 auto}
+.roost-scroll-body[role=tabpanel]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+@container (max-width:420px){
+  .roost-nav-row .roost-nav-search{margin-left:0}
+  .roost-resource .roost-btn{max-width:100%}
+}
 .roost-grp{
   flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;
   padding:0 11px;border:1px solid transparent;border-radius:9px;background:transparent;
@@ -3251,7 +3343,7 @@ window.__ModuleLoader__.load({
             const has = list.some((x) => usageNum(x?.tokens) > 0);
             return h('figure', { className: 'usage-figure usage-model', role: 'group', 'aria-label': '模型构成' }, pricedOnly ? h('div', { className: 'ov-cap usage-priced-note' }, '旧账本只含已定价模型') : null, has ? usageHBarRows(list, true) : h('div', { className: 'ov-empty' }, '这段时间还没有模型用量'));
         };
-        function OverviewTab({ st, setupSt, statusErr = '', toast, reload, busy, onGo, logs }) {
+        function OverviewTab({ st, setupSt, statusErr = '', toast, reload, busy, onGo, logs, logError = '', logBusy = false, refreshLogs = null }) {
             /** 「重新打开向导」按钮的忙碌态，和外面的 busy（自测）分开 */
             const [wizardBusy, setWizardBusy] = useState(false);
             const reopenWizard = async () => {
@@ -3798,8 +3890,8 @@ window.__ModuleLoader__.load({
                     style: { marginLeft: 8, flex: '0 0 auto' },
                     disabled: wizardBusy, onClick: reopenWizard,
                 }, wizardBusy ? '打开中…' : '重新走接入向导')
-                : null)), h(Sec, { n: '06', title: '最近动态' }, logs === null
-                ? h('div', { className: 'roost-empty' }, '读取中…')
+                : null)), h(Sec, { n: '06', title: '最近动态' }, logError ? resourceNotice('日志', logError + (logs?.length ? '（下方保留上次结果）' : ''), refreshLogs, logBusy) : null, logs === null || (logError && !logs?.length)
+                ? logError ? null : resourceNotice('日志', '', refreshLogs)
                 : logs.length === 0
                     ? h('div', { className: 'roost-empty' }, '还没有动静。群里说句话，或者跑一次自测。')
                     : h('div', { className: 'roost-list' }, logs.slice(-6).reverse().map((e, i) => h('div', { key: i, className: 'roost-item' }, h('span', { className: 'roost-mono', style: { flex: '0 0 auto', opacity: 0.7 } }, e.time), h('span', {
@@ -22127,10 +22219,54 @@ window.__ModuleLoader__.load({
                     ? '框架暂未返回插件命令；以上为只读说明。'
                     : '旧框架不支持读取插件命令（此区自动隐藏）；以上为只读说明。'), h('div', { className: 'roost-note', style: { marginTop: 6 } }, '框架内核保留名（不可被别名占用）：' + ((view?.reserved || []).join('、') || '—')), h('div', { className: 'roost-note', style: { marginTop: 6 } }, '脚本动作没有 ui.commands 声明清单，脚本命令由脚本自身在动作层处理，不在本页覆盖范围内。')));
         }
-        function ConfigTab({ config, save, saveCfg, toast, stickers, setupSt, reload, currentChatId, setTab, searchJump }) {
+        // 浏览器可能在 SyntaxError.message 中嵌入配置片段。只提取数字，避免把密钥显示到错误提示。
+        function parseConfigDraft(text) {
+            try {
+                const value = JSON.parse(text);
+                if (value && typeof value === 'object' && !Array.isArray(value)) {
+                    return { value, issue: '', offset: 0 };
+                }
+                return { issue: '配置必须是一个 JSON 对象，最外层请使用 { }。', offset: 0 };
+            }
+            catch (e) {
+                const position = /position (\d+)/i.exec(e.message);
+                const coords = /line (\d+) column (\d+)/i.exec(e.message);
+                const offset = position ? Number(position[1])
+                    : coords ? text.split('\n').slice(0, Number(coords[1]) - 1).join('\n').length
+                        + Number(coords[2]) - (Number(coords[1]) === 1 ? 1 : 0)
+                        : /end of/i.test(e.message) ? text.length : 0;
+                const lines = text.slice(0, offset).split('\n');
+                const place = offset || position || coords ? '（第 ' + lines.length + ' 行，第 ' + (lines.at(-1).length + 1) + ' 列）' : '';
+                return { issue: 'JSON 不合法' + place + '，请检查引号、括号和逗号。', offset };
+            }
+        }
+        function useDraftGuard(guard, active, toast) {
+            useEffect(() => {
+                if (!active)
+                    return;
+                const stay = () => {
+                    toast('有未保存的配置，请先保存或还原后再离开');
+                    return false;
+                };
+                if (guard)
+                    guard.current = stay;
+                const warn = e => { e.preventDefault(); e.returnValue = true; };
+                window.addEventListener?.('beforeunload', warn);
+                return () => {
+                    if (guard?.current === stay)
+                        guard.current = null;
+                    window.removeEventListener?.('beforeunload', warn);
+                };
+            }, [guard, active, toast]);
+        }
+        function ConfigTab({ config, save, saveCfg, toast, stickers, setupSt, reload, currentChatId, setTab, searchJump, leaveGuard = null }) {
             const cfgJson = JSON.stringify(config, null, 2);
             const [draft, setDraft] = useState(cfgJson);
             const [err, setErr] = useState('');
+            const [saving, setSaving] = useState(false);
+            const sending = useRef(false);
+            const [conflict, setConflict] = useState(false);
+            const [savedMessage, setSavedMessage] = useState('');
             /** 用户动过草稿没有。动过就别被外部变化覆盖，否则输入白丢 */
             const [dirty, setDirty] = useState(false);
             /** 上次与服务端对齐时的 JSON。和当前 cfgJson 不同 = 草稿已过期。用 state：改了要能触发重渲染 */
@@ -22159,6 +22295,8 @@ window.__ModuleLoader__.load({
              * 保存前校验、一次落盘，不逐条即时写盘（单改一条时区间可能短暂不完整）。
              */
             const [tiersDraft, setTiersDraft] = useState(null);
+            const [savingAff, setSavingAff] = useState('');
+            const affLock = useRef(false);
             /**
              * 外部配置变了（比如上面刚保存了工作区）：没动过草稿就跟上，动过就保留。
              * 只在 !dirty 时同步，所以不会和 dirty 打转。
@@ -22170,15 +22308,35 @@ window.__ModuleLoader__.load({
                 setBaseline(cfgJson);
             }, [cfgJson, dirty]);
             /** 草稿是旧的、而且用户改过 → 直接保存会把别处的改动盖回去 */
-            const stale = dirty && baseline !== cfgJson;
+            const stale = dirty && (conflict || baseline !== cfgJson);
+            useDraftGuard(leaveGuard, dirty || saving || Boolean(savingAff) || tiersDraft !== null || levelsDraft !== null, toast);
+            const validation = dirty ? parseConfigDraft(draft) : null;
+            const issue = validation?.issue || err;
+            const locate = (offset) => {
+                const ta = taRef.current;
+                if (!ta)
+                    return;
+                ta.focus();
+                ta.setSelectionRange(offset, Math.min(draft.length, offset + 1));
+                ta.scrollTop = Math.max(0, (draft.slice(0, offset).split('\n').length - 1) * 18.4 - ta.clientHeight / 2);
+            };
             /** 重新载入：丢掉自己的草稿，跟服务端对齐 */
             const reloadDraft = () => {
+                if (sending.current)
+                    return;
+                setConflict(false);
+                setErr('');
+                setSavedMessage('');
                 setDraft(cfgJson);
                 setBaseline(cfgJson);
                 setDirty(false);
             };
             /** 我知道别处改过，仍要用我的草稿：把基线挪过来，stale 就消了 */
-            const keepMine = () => setBaseline(cfgJson);
+            const keepMine = () => {
+                setConflict(false);
+                setErr('');
+                setBaseline(cfgJson);
+            };
             /**
              * 点段名跳到那一段。
              *
@@ -22235,6 +22393,8 @@ window.__ModuleLoader__.load({
              * 遮罩一点就丢一整屏手工改的 JSON，比多问一句难受得多。
              */
             const closeJson = () => {
+                if (sending.current)
+                    return toast('正在保存配置，请稍候');
                 if (dirty) {
                     toast('配置有未保存的改动：先「保存」，或点「还原」丢掉再关');
                     return;
@@ -22250,56 +22410,36 @@ window.__ModuleLoader__.load({
              * 所以上面配了分节说明，把常改的几段点出来。
              */
             const doSave = async () => {
-                let parsed;
-                try {
-                    parsed = JSON.parse(draft);
-                }
-                catch (e) {
-                    setErr('JSON 不合法：' + e.message);
+                if (sending.current || !dirty || stale || !config || !validation?.value)
                     return;
-                }
-                /**
-                 * 根必须是对象。`null` / `[]` / `"abc"` / `123` 都能过 JSON.parse，
-                 * 后端会 400，这里先拦一道，省一次往返。
-                 */
-                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                    setErr('配置必须是一个 JSON 对象（形如 { "server": { … } }）');
-                    return;
-                }
+                sending.current = true;
+                setSaving(true);
                 setErr('');
-                const r = await save(parsed);
-                if (r.ok === false) {
-                    /** 409 时服务端把当前配置一起回了：强制对齐，否则用户会拿旧草稿反复撞 409 */
-                    if (r.config) {
-                        const next = JSON.stringify(r.config, null, 2);
-                        setDraft(next);
-                        setBaseline(next);
-                        setDirty(false);
+                try {
+                    const r = await save(validation.value);
+                    if (r?.ok === false || r?.httpStatus === 409 || !r?.config) {
+                        // 父组件更新版本号与快照，但绝不把它写进未保存的编辑框。
+                        if (r?.httpStatus === 409)
+                            setConflict(true);
+                        const message = r?.message || '未能确认保存结果，草稿已保留，请重试';
+                        setErr(message);
+                        toast(message);
+                        return;
                     }
-                    toast(r.message || '没存上');
-                    return;
-                }
-                /**
-                 * 回填服务端返回的配置。
-                 *
-                 * 服务端会做归一化（补默认值、删掉展示字段、把旧默认值升级），不回填的话
-                 * 用户看到的是自己提交的版本，跟磁盘上真正存的不一致——下次改别的字段时
-                 * 会基于一份并不存在的配置继续改。
-                 */
-                if (r.config) {
                     const next = JSON.stringify(r.config, null, 2);
                     setDraft(next);
                     setBaseline(next);
                     setDirty(false);
+                    setSavedMessage(r.message || '配置已保存');
+                    toast(r.message || '配置已保存');
                 }
-                /**
-                 * 用服务端的 message，不再写死。
-                 *
-                 * 以前成功分支固定 `'存好了（下一轮生效）'`，把服务端返回的
-                 * 「已保存，服务已重载；但 xxx 没成功（原因）」整句丢掉了——
-                 * 重载只做了一半时，那正是唯一能看见的警告。
-                 */
-                toast(r.message || '存好了');
+                catch {
+                    setErr('保存失败，草稿已保留，请重试');
+                }
+                finally {
+                    sending.current = false;
+                    setSaving(false);
+                }
             };
             /** 高级配置里的数字控件：域 + 键 + clamp + 分域保存，避免每段复制一遍 */
             const advNum = (domain, key, label, min, max, suffix) => h('label', {
@@ -22326,6 +22466,26 @@ window.__ModuleLoader__.load({
             const aff = config?.affinity || {};
             /** 整段替换着存（`pruneTo` 会按 DEFAULTS 裁键，整段更直观也好回读） */
             const saveAff = (patch) => saveCfg({ affinity: { ...aff, ...patch } });
+            const commitAff = async (label, submit, draftAtStart, setCurrent) => {
+                if (affLock.current)
+                    return;
+                affLock.current = true;
+                setSavingAff(label);
+                try {
+                    const result = await submit();
+                    if (result?.ok !== true)
+                        return toast(result?.message || label + '保存失败，草稿已保留');
+                    setCurrent(current => current === draftAtStart ? null : current);
+                    toast(result.message || label + '已保存');
+                }
+                catch {
+                    toast(label + '保存失败，草稿已保留');
+                }
+                finally {
+                    affLock.current = false;
+                    setSavingAff('');
+                }
+            };
             /** 两级数值（`decay.idleDays` 这种）：`advNum` 只认一层 */
             const advNest = (section, key, label, min, max, suffix) => h('label', {
                 style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 },
@@ -22454,36 +22614,43 @@ window.__ModuleLoader__.load({
                 if (!r.ok)
                     return toast('tiers 规则不合法：' + r.issue);
                 /** 整份保存：保留 `decay` 其它字段，只换 `rules`（`saveAff` 会合并整段 affinity） */
-                saveAff({ decay: { ...(aff?.decay || {}), rules: r.rules } });
-                setTiersDraft(null);
+                return commitAff('规则', () => saveAff({ decay: { ...(aff?.decay || {}), rules: r.rules } }), tiersDraft, setTiersDraft);
             };
-            return h('div', null,
-            /**
-             * 配置全文弹窗（2026-11-26 从页面正文搬进来）。
-             *
-             * `PageModal` 本身就是 920px 宽的遮罩层，textarea 给 420px 高，
-             * 比原来页面上那块 240px 的更好用；逻辑（draft / baseline / stale /
-             * doSave）全部原样搬进来，没有重写一行保存逻辑。
-             */
-            jsonOpen
-                ? h(PageModal, { title: '配置全文', onClose: closeJson }, err ? h('div', { style: { color: 'var(--bad)', fontSize: 12, marginBottom: 6 } }, err) : null, stale
-                    ? h('div', { className: 'roost-note', style: { color: 'var(--warn, #b8860b)', marginBottom: 6, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, h('span', null, '配置在别处改过了，直接保存会把它盖回去。'), h('button', { type: 'button', className: 'roost-btn', onClick: reloadDraft }, '重新载入'), h('button', { type: 'button', className: 'roost-btn', onClick: keepMine }, '仍用我的草稿'))
+            return h('div', null, jsonOpen
+                ? h(PageModal, { title: '配置全文', onClose: closeJson }, h('div', {
+                    id: 'roost-config-feedback', className: 'roost-resource', role: issue ? 'alert' : 'status',
+                }, h('span', null, issue || (saving ? '正在保存配置…' : dirty ? '有未保存的改动' : savedMessage || '已载入当前配置')), validation?.issue ? h('button', {
+                    type: 'button', className: 'roost-btn', onClick: () => locate(validation.offset),
+                }, '定位错误') : null), stale
+                    ? h('div', { className: 'roost-resource', role: 'alert' }, h('span', null, '配置在别处改过了，直接保存会把它盖回去。'), h('button', { type: 'button', className: 'roost-btn', onClick: reloadDraft }, '重新载入'), h('button', { type: 'button', className: 'roost-btn', onClick: keepMine }, '仍用我的草稿'))
                     : null, h('textarea', {
                     ref: taRef,
                     className: 'roost-input',
                     style: {
-                        minHeight: 420, width: '100%', boxSizing: 'border-box',
+                        height: 'min(420px, 45vh)', minHeight: 120, width: '100%', boxSizing: 'border-box',
                         fontFamily: 'ui-monospace,Menlo,Consolas,monospace',
                         fontSize: 11.5, lineHeight: 1.6, resize: 'vertical',
                     },
                     value: draft,
                     spellCheck: false,
-                    onChange: (e) => { setDraft(e.target.value); setDirty(true); },
-                }), h('div', { className: 'roost-note' }, '密钥显示成 ******。原样提交回来不会覆盖真密钥，只有填了新的才会改。'), h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 10 } }, h('button', { type: 'button', className: 'roost-btn', onClick: reloadDraft }, '还原'), h('button', {
+                    'aria-label': '配置全文 JSON', 'aria-describedby': 'roost-config-feedback',
+                    'aria-invalid': Boolean(validation?.issue), readOnly: saving,
+                    onChange: (e) => {
+                        if (sending.current)
+                            return;
+                        const value = e.target.value;
+                        setErr('');
+                        setSavedMessage('');
+                        setDraft(value);
+                        setDirty(value !== cfgJson);
+                        if (value === cfgJson)
+                            setConflict(false);
+                    },
+                }), h('div', { className: 'roost-note' }, '密钥显示成 ******。原样提交回来不会覆盖真密钥，只有填了新的才会改。'), h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 10 } }, h('button', { type: 'button', className: 'roost-btn', disabled: saving || !dirty, onClick: reloadDraft }, '还原'), h('button', {
                     type: 'button', className: 'roost-primary', onClick: doSave,
-                    disabled: stale,
+                    disabled: stale || saving || !config || !dirty || Boolean(validation?.issue),
                     title: stale ? '配置在别处改过了，先选「重新载入」或「仍用我的草稿」' : '',
-                }, '保存')))
+                }, saving ? '保存中…' : '保存')))
                 : null,
             /**
              * 2026-11-12：模型 / 更新 / 反馈 / 语音 / 表情包各自独立成页，
@@ -22505,7 +22672,7 @@ window.__ModuleLoader__.load({
                 ? h('div', { className: 'roost-note', style: { color: 'var(--warn, #b8860b)', margin: 0 } }, '弹窗里还有未保存的改动。')
                 : null, err
                 ? h('div', { style: { color: 'var(--bad)', fontSize: 12, marginTop: 6 } }, err)
-                : null), h(Sec, { n: '04', title: '各段是干什么的' }, h('div', { className: 'roost-list' }, JSON_SECTIONS.map(([k, label, desc]) => h('div', { key: k, className: 'roost-item' }, h('span', { className: 't' }, h('span', { className: 'roost-code', style: { cursor: 'pointer' }, onClick: () => jumpTo(k), title: '点一下跳到这一段' }, k), ' ', h('span', null, label), h('span', { className: 'd' }, ' · ' + desc)))))),
+                : null), h(Sec, { n: '04', title: '各段是干什么的' }, h('div', { className: 'roost-list' }, JSON_SECTIONS.map(([k, label, desc]) => h('div', { key: k, className: 'roost-item' }, h('span', { className: 't' }, h('button', { type: 'button', className: 'roost-btn roost-code', onClick: () => jumpTo(k), 'aria-label': '编辑配置段 ' + k }, k), ' ', h('span', null, label), h('span', { className: 'd' }, ' · ' + desc)))))),
             /** 低频但后端真接线：收进折叠卡，不跟上面常改项抢视觉 */
             h(Sec, { n: '05', title: '高级配置（默认折叠）', defaultOpen: false }, h('div', { className: 'roost-note', style: { margin: 0 } }, '这几组平时不用动，改完下一轮生效。节假日覆盖表结构较复杂，仍在「编辑配置全文」里改。'), h('div', { className: 'roost-at-block' }, h('div', { style: { fontSize: 12.5, fontWeight: 600, marginBottom: 5 } }, '上下文压缩'),
             /**
@@ -22579,8 +22746,12 @@ window.__ModuleLoader__.load({
             }), '衰减（太久没互动慢慢掉分）'), h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } }, '口径', h(Dropdown, {
                 className: 'roost-input', style: { width: 130 },
                 value: aff?.decay?.mode === 'tiers' ? 'tiers' : 'linear',
+                disabled: tiersDraft !== null,
+                title: tiersDraft !== null ? '请先保存或还原分层规则' : '衰减口径',
                 onChange: (e) => saveAff({ decay: { ...(aff?.decay || {}), mode: e.target.value } }),
-            }, h('option', { value: 'linear' }, 'linear（统一）'), h('option', { value: 'tiers' }, 'tiers（分层）'))), advNest('decay', 'idleDays', '多少天没互动开始掉', 1, 3650, '天'), advNest('decay', 'step', '每天掉', 1, 20, '分'), advNest('decay', 'floor', '掉到', -100, 100, '停住')), h('div', { className: 'roost-muted', style: { fontSize: 11, marginTop: 4 } }, 'tiers 模式按当前分命中第一条规则（min～max）；「立即衰减」在人物页。'), aff?.decay?.mode === 'tiers'
+            }, h('option', { value: 'linear' }, 'linear（统一）'), h('option', { value: 'tiers' }, 'tiers（分层）'))), advNest('decay', 'idleDays', '多少天没互动开始掉', 1, 3650, '天'), advNest('decay', 'step', '每天掉', 1, 20, '分'), advNest('decay', 'floor', '掉到', -100, 100, '停住')), h('div', { className: 'roost-muted', style: { fontSize: 11, marginTop: 4 } }, tiersDraft !== null ? '规则尚未保存。保存或还原后可切换衰减口径。' : 'tiers 模式按当前分命中第一条规则（min～max）；「立即衰减」在人物页。'), tiersDraft !== null && aff?.decay?.mode !== 'tiers'
+                ? h('button', { type: 'button', className: 'roost-btn', onClick: () => setTiersDraft(null) }, '放弃分层规则草稿')
+                : null, aff?.decay?.mode === 'tiers'
                 ? h('div', { style: { marginTop: 8, paddingTop: 6, borderTop: '1px solid var(--line-soft)' } }, h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 4 } }, 'tiers 分层规则（逐条编辑，整份校验后保存）'), ...tiersRows.map((r, i) => h('div', {
                     key: i, style: { display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center', marginBottom: 4 },
                 }, h('span', { style: { fontSize: 11.5, minWidth: 42 } }, `第 ${i + 1} 条`), ['min', 'max', 'idleDays', 'step', 'floor'].map((k) => h('input', {
@@ -22591,8 +22762,8 @@ window.__ModuleLoader__.load({
                     type: 'button', className: 'roost-btn', style: { color: 'var(--bad)' },
                     onClick: () => removeTier(i),
                 }, '删除'))), h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 4 } }, h('button', { type: 'button', className: 'roost-btn', onClick: addTier }, '添加一条规则'), h('button', {
-                    type: 'button', className: 'roost-btn roost-primary', disabled: !saveCfg, onClick: saveTiers,
-                }, '保存规则'), h('button', { type: 'button', className: 'roost-btn', onClick: () => setTiersDraft(null) }, '还原为已保存的'), h('span', { className: 'roost-muted', style: { fontSize: 11 } }, '字段：min / max / idleDays / step / floor；整份保存，不逐条写盘。')))
+                    type: 'button', className: 'roost-btn roost-primary', disabled: !saveCfg || Boolean(savingAff), onClick: saveTiers,
+                }, savingAff === '规则' ? '保存中…' : '保存规则'), h('button', { type: 'button', className: 'roost-btn', onClick: () => setTiersDraft(null) }, '还原为已保存的'), h('span', { className: 'roost-muted', style: { fontSize: 11 } }, '字段：min / max / idleDays / step / floor；整份保存，不逐条写盘。')))
                 : null, h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 } }, h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 } }, h('input', {
                 type: 'checkbox', checked: aff?.budget?.enabled === true,
                 onChange: (e) => saveAff({ budget: { ...(aff?.budget || {}), enabled: Boolean(e.target.checked) } }),
@@ -22602,15 +22773,14 @@ window.__ModuleLoader__.load({
                 value: levelsDraft ?? JSON.stringify(aff?.levels?.length ? aff.levels : [{ min: -100, max: 0, name: '疏远' }, { min: 0, max: 60, name: '普通' }, { min: 60, max: 100, name: '亲近' }], null, 1),
                 onChange: (e) => setLevelsDraft(e.target.value),
             }), h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 4 } }, h('button', {
-                type: 'button', className: 'roost-btn roost-primary', disabled: !saveCfg,
+                type: 'button', className: 'roost-btn roost-primary', disabled: !saveCfg || Boolean(savingAff),
                 onClick: () => {
                     const r = checkLevels(levelsDraft ?? '');
                     if (!r.ok)
                         return toast('档位不合法：' + r.issue);
-                    saveAff({ levels: r.levels });
-                    setLevelsDraft(null);
+                    return commitAff('档位', () => saveAff({ levels: r.levels }), levelsDraft, setLevelsDraft);
                 },
-            }, '保存档位'), h('button', {
+            }, savingAff === '档位' ? '保存中…' : '保存档位'), h('button', {
                 type: 'button', className: 'roost-btn',
                 onClick: () => setLevelsDraft(null),
             }, '还原为已保存的'), h('span', { className: 'roost-muted', style: { fontSize: 11 } }, '默认九档下 62 分是「友善」；改档不迁移已有分数。'))))));
@@ -28626,13 +28796,70 @@ window.__ModuleLoader__.load({
         function ExtApiTab({ toast }) {
             return h(ExtClientsBlock, { toast });
         }
+        // 仅在概览和排障页轮询。每次进入页面新建请求键，离开时立即作废。
+        function usePanelLogs(tab) {
+            const [logs, setLogs] = useState(null);
+            const [logError, setLogError] = useState('');
+            const [logBusy, setLogBusy] = useState(false);
+            const [logAuto, setLogAuto] = useState(() => {
+                try {
+                    return localStorage.getItem('roost.logs.auto') !== '0';
+                }
+                catch {
+                    return true;
+                }
+            });
+            const active = useRef(null);
+            const once = useOnce();
+            const refreshLogs = useCallback(() => {
+                const key = active.current;
+                if (!key)
+                    return;
+                return once(key, async () => {
+                    if (active.current !== key)
+                        return;
+                    setLogBusy(true);
+                    try {
+                        const r = await get('/logs');
+                        if (active.current !== key)
+                            return;
+                        if (r.ok === false || r.httpStatus >= 400 || !Array.isArray(r.entries)) {
+                            setLogError(String(r.message || '没有收到日志列表'));
+                            return;
+                        }
+                        setLogError('');
+                        setLogs(r.entries);
+                    }
+                    finally {
+                        if (active.current === key)
+                            setLogBusy(false);
+                    }
+                });
+            }, [once]);
+            useEffect(() => {
+                if (tab !== 'overview' && tab !== 'logs')
+                    return;
+                active.current = Symbol('logs');
+                refreshLogs();
+                return () => { active.current = null; };
+            }, [tab, refreshLogs]);
+            useEffect(() => {
+                if (!logAuto)
+                    return;
+                if (tab !== 'overview' && tab !== 'logs')
+                    return;
+                const t = setInterval(refreshLogs, 3000);
+                return () => clearInterval(t);
+            }, [tab, logAuto, refreshLogs]);
+            return { logs, logError, logBusy, logAuto, setLogAuto, refreshLogs };
+        }
         /**
          * 排障页（5.2）：日志筛选 + 自动刷新开关。
          *
          * 以前只能一屏 400 条全看，出问题时真正的 error 埋在几十条 info 里。
          * 级别与模块都在前端筛（日志最多 400 条，全量已在内存），不额外打接口。
          */
-        function LogsTab({ logs, auto = true, onToggleAuto, onReload }) {
+        function LogsTab({ logs, auto = true, onToggleAuto, onReload, logError = '', logBusy = false }) {
             const [lv, setLv] = useState('');
             const [area, setArea] = useState('');
             const tone = (x) => (x === 'error' ? 'var(--bad)' : x === 'warn' ? 'var(--warn)' : 'var(--ok)');
@@ -28650,11 +28877,13 @@ window.__ModuleLoader__.load({
                 }, h('option', { value: '' }, '全部模块'), areas.map((a) => h('option', { key: a, value: a }, a))), h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5 } }, h('input', {
                     type: 'checkbox', checked: auto !== false,
                     onChange: (e) => onToggleAuto?.(Boolean(e.target.checked)),
-                }), '自动刷新'), h('button', { type: 'button', className: 'roost-btn', onClick: () => onReload?.() }, '刷新')),
-            }, logs === null
-                ? h('div', { className: 'roost-empty' }, '读着…')
+                }), '自动刷新'), h('button', { type: 'button', className: 'roost-btn', disabled: logBusy, onClick: () => onReload?.() }, logBusy ? '刷新中…' : '刷新')),
+            }, logError ? resourceNotice('日志', logError + (all.length ? '（下方保留上次结果）' : ''), onReload, logBusy) : null, logs === null || (logError && !all.length)
+                ? logError ? null : resourceNotice('日志', '', onReload)
                 : shown.length === 0
-                    ? h('div', { className: 'roost-empty' }, all.length ? '当前筛选下没有日志' : '还没有日志')
+                    ? h('div', { className: 'roost-empty', role: 'status' }, lv || area ? '当前筛选下没有日志' : '还没有日志。可开启自动刷新或稍后再试。', lv || area ? h('button', {
+                        type: 'button', className: 'roost-btn', onClick: () => { setLv(''); setArea(''); },
+                    }, '清除筛选') : null)
                     : h('div', { className: 'roost-list roost-scroll' }, h('div', { className: 'roost-note', style: { margin: '0 0 6px' } }, `显示 ${shown.length} / ${all.length} 条` + (auto === false ? ' · 自动刷新已关' : ' · 每 3 秒刷新')), shown.slice().reverse().map((e, i) => h('div', { key: i, className: 'roost-item' }, h('span', { className: 'd' }, e.time), h('span', { style: { flex: '0 0 4px', height: 4, borderRadius: 2, background: tone(e.level), marginTop: 7 } }), h('span', { className: 't', style: { opacity: e.level === 'error' ? 1 : 0.86 } }, e.area ? h('span', { className: 'roost-muted', style: { fontSize: 10.5, marginRight: 6 } }, `[${e.area}]`) : null, e.text)))));
         }
         /**
@@ -30354,6 +30583,26 @@ window.__ModuleLoader__.load({
              * 「页头 / 滚动区是 RoostPage 直接孩子」这类结构断言就找不到了。
              */
             : ({ children }) => (Array.isArray(children) ? children[0] : children) ?? null;
+        /** 手动激活。方向键只移焦，Enter / 空格交给原生按钮，避免试探页面时触发加载。 */
+        function focusSiblingTab(e) {
+            if (!e || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing)
+                return false;
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
+                return false;
+            const list = e.currentTarget?.parentElement;
+            if (!list?.querySelectorAll)
+                return false;
+            const items = Array.from(list.querySelectorAll('[role="tab"]:not(:disabled)'));
+            const i = items.indexOf(e.currentTarget);
+            if (i < 0)
+                return false;
+            const step = e.key === 'ArrowLeft' ? -1 : 1;
+            const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1
+                : (i + step + items.length) % items.length;
+            e.preventDefault();
+            items[next].focus();
+            return true;
+        }
         /**
          * 个性化：菜单顺序与显示 / 强调色 / 动效 / 导出导入。
          *
@@ -30813,6 +31062,7 @@ window.__ModuleLoader__.load({
             const scrollBodyRef = useRef(null);
             /** 根节点 ref：个性化页外观预览直接改它的 3 个变量/2 个类（不触发整页重渲染） */
             const rootRef = useRef(null);
+            const leaveGuard = useRef(null);
             const setTab = useCallback((id) => {
                 /** 切页时右键菜单自动关闭，避免菜单悬在已经换了的页上 */
                 setCtxMenu(null);
@@ -30822,6 +31072,8 @@ window.__ModuleLoader__.load({
                 }
                 /** 老频道 key 一律归一到 ch-api：state 与 localStorage 只存正式页签 */
                 const next = LEGACY_CH_TABS[id] ? 'ch-api' : id;
+                if (next !== 'config' && leaveGuard.current?.() === false)
+                    return;
                 setPageModal(null);
                 setTabState(next);
                 try {
@@ -31005,36 +31257,7 @@ window.__ModuleLoader__.load({
                 const want = navLast[g.id];
                 setTab(list.includes(want) ? want : (list[0] || ''));
             }, [navLast, setTab, extPages, dynamicTabs, tabsOfGroup, uiPref, pinned]);
-            /** 日志统一拉一次：概览显示最近 6 条，排障页显示全量，别两处各起一个轮询 */
-            const [logs, setLogs] = useState(null);
-            /** 5.2：自动刷新开关（存 localStorage，刷新页面也记得） */
-            const [logAuto, setLogAuto] = useState(() => {
-                try {
-                    return localStorage.getItem('roost.logs.auto') !== '0';
-                }
-                catch {
-                    return true;
-                }
-            });
-            useEffect(() => {
-                /** 只在概览/排障常驻轮询：client-effects 测试会真的执行 effect，
-                    在别的页挂 setInterval 会让进程退不出去。切页时下面这行 load()
-                    本来就会立即拉一次，所以停在别的页也不会看到旧数据。 */
-                if (tab !== 'overview' && tab !== 'logs')
-                    return;
-                let alive = true;
-                const load = async () => {
-                    const r = await get('/logs');
-                    if (alive)
-                        setLogs(r.ok === false ? [] : r.entries || []);
-                };
-                load();
-                /** 关掉自动刷新只是不再轮询；进页仍会拉一次，手动「刷新」也还在 */
-                if (!logAuto)
-                    return () => { alive = false; };
-                const t = setInterval(load, 3000);
-                return () => { alive = false; clearInterval(t); };
-            }, [tab, logAuto]);
+            const { logs, logError, logBusy, logAuto, setLogAuto, refreshLogs } = usePanelLogs(tab);
             const [st, setSt] = useState(null);
             /**
              * `/status` 请求级失败时的原话。
@@ -31044,9 +31267,9 @@ window.__ModuleLoader__.load({
              */
             const [statusErr, setStatusErr] = useState('');
             const [setupSt, setSetupSt] = useState(null);
-            const [config, setConfig] = useState(null);
-            /** 配置版本（mtime）：整份保存时带回去，别处改过就 409 而不是覆盖 */
-            const [configRev, setConfigRev] = useState('');
+            const { config, configError, loadConfig, saveAll, saveCfg, saveSetup } = usePanelConfig();
+            const once = useOnce();
+            const retryConfig = () => once('config', loadConfig);
             const [mem, setMem] = useState(null);
             /** 记忆页选中的会话；空串 = 跟随「最近说话的那个」 */
             const [memPick, setMemPick] = useState('');
@@ -31130,12 +31353,6 @@ window.__ModuleLoader__.load({
                 const a = await get('/registrations');
                 setReg(a.ok === false ? null : a);
             }, []);
-            const loadConfig = useCallback(async () => {
-                const r = await get('/config');
-                setConfig(r.ok === false ? null : r.config);
-                if (r.ok !== false)
-                    setConfigRev(String(r.revision || ''));
-            }, []);
             /**
              * 记忆加载的单调序号：**只有最新那次允许落地**。
              *
@@ -31203,8 +31420,6 @@ window.__ModuleLoader__.load({
                 setMemPick(chatId);
                 await loadMemory(chatId);
             }, [loadMemory]);
-            /** 正在飞的请求：key → true。切页时避免同一份数据被连拉两次 */
-            const inflightRef = useRef({});
             const loadHer = useCallback(async () => {
                 const [p, m, s] = await Promise.all([get('/personas'), get('/mood'), get('/stickers')]);
                 // 一次落地：三份数据合成一次 setState，只重排一次
@@ -31251,25 +31466,10 @@ window.__ModuleLoader__.load({
                 loadSetupMeta();
             }, [loadStatus, loadSetupMeta]);
             useEffect(() => {
-                /**
-                 * 同一份数据只允许一个请求在飞。
-                 *
-                 * 判空（`if (!config)`）挡得住「已经有值」，挡不住「正在拉」——
-                 * 切页时上一个请求还没回来，下一页又发一次。实测 her → 设置 时
-                 * `/config`、`/stickers`、`/personas` 各被拉两次。
-                 */
-                const once = (key, fn) => {
-                    if (inflightRef.current[key])
-                        return;
-                    inflightRef.current[key] = true;
-                    Promise.resolve()
-                        .then(fn)
-                        /** 失败也要落地：不接住就是面板里一条 unhandled rejection */
-                        .catch(() => { })
-                        .finally(() => {
-                        inflightRef.current[key] = false;
-                    });
-                };
+                if (CONFIG_TABS.has(tab) && !config)
+                    once('config', loadConfig);
+                if (CHANNEL_CHAT_TABS.has(LEGACY_CH_TABS[tab] ? 'ch-api' : tab))
+                    once('chats', loadChats);
                 /**
                  * 设置总览页只读 `features.get`（一次请求），不需要整份 `loadCaps`。
                  * 用 `!capFeat` 判空：数据已经有了就不必重拉。
@@ -31282,12 +31482,8 @@ window.__ModuleLoader__.load({
                  */
                 if (tab === 'talk')
                     once('caps', loadCaps);
-                if (tab === 'caps') {
+                if (tab === 'caps')
                     once('caps', loadCaps);
-                    /** 2.8 名单节读 config；直接停在权限页刷新也要拉一次 */
-                    if (!config)
-                        once('config', loadConfig);
-                }
                 /** 人物 / 备份共用 /memory 那一份快照；直接从这两页进也要拉一次 */
                 if (tab === 'memory' || tab === 'people' || tab === 'backup') {
                     once('memory', () => loadMemory());
@@ -31302,8 +31498,6 @@ window.__ModuleLoader__.load({
                 if (tab === 'her') {
                     once('her', loadHer);
                     // 名字输入框读 config；「本群」下拉要 mem.chatId——都主动拉一次
-                    if (!config)
-                        once('config', loadConfig);
                     if (!mem)
                         once('memory', () => loadMemory());
                     /** 人格页也给了会话选择器（「这个群」要能换），和记忆页共用 /chats 这一份 */
@@ -31333,8 +31527,6 @@ window.__ModuleLoader__.load({
                  * `TtsCard` 自己另有一道 `!config` 的硬拦（见 `save()`），这里是第一道。
                  */
                 if (tab === 'express' || tab === 'stickers') {
-                    if (!config)
-                        once('config', loadConfig);
                     if (!her?.stickers)
                         once('her', loadHer);
                     /** 语音页承接 `voice` 开关（2026-11-26 从权限页搬来）；图库页已有同名开关不用 */
@@ -31349,26 +31541,15 @@ window.__ModuleLoader__.load({
                  */
                 /** 群聊策略页整页读写 config，进来先拉一次；没拉到时页面只显示「读取配置…」 */
                 if (tab === 'groupchat') {
-                    if (!config)
-                        once('config', loadConfig);
                     /** 单群页签的群下拉来自 /chats；不预拉时永远只有「还没有群会话」 */
                     once('chats', loadChats);
                     /** 「最近判定」页签整页数据来自这里，进页就拉，别等用户点刷新 */
                     once('decisions', loadDecisions);
                 }
                 if (tab === 'model') {
-                    if (!config)
-                        once('config', loadConfig);
                     /** 011：按会话选模型的目标选择器需要 /chats（复用已有只读接口，不新增路由） */
                     once('chats', loadChats);
                 }
-                /**
-                 * 安全防护页整页读写 `config.security`。漏了这一步的后果不是「显示读不到」，
-                 * 而是**开关和输入框全被 disabled**（`!config` 那道闸），页面看起来像坏了：
-                 * 用户点白名单框没反应、开关点不动，只有状态字按默认值写着「已开启」。
-                 */
-                if (tab === 'security' && !config)
-                    once('config', loadConfig);
                 /** 04 节承接 `leakGuard` 开关（2026-11-26 从权限页搬来） */
                 if (tab === 'security')
                     once('caps', loadCaps);
@@ -31403,8 +31584,6 @@ window.__ModuleLoader__.load({
                 if (tab === 'chats')
                     once('chats', loadChats);
                 if (tab === 'config') {
-                    if (!config)
-                        once('config', loadConfig);
                     // 「表情包」卡片要读 /stickers
                     if (!her?.stickers)
                         once('her', loadHer);
@@ -31419,7 +31598,7 @@ window.__ModuleLoader__.load({
                  *
                  * 需要读它们的地方用 `if (!her)` 这种判空即可——判空读的是当次渲染的闭包值，够用。
                  */
-            }, [tab, loadMemory, loadHer, loadAwake, loadCtx, loadChats, loadConfig, loadDecisions]);
+            }, [tab, loadMemory, loadHer, loadAwake, loadCtx, loadChats, loadConfig, loadDecisions, once]);
             /** 通用动作 runner：按钮点下去 → 跑接口 → 提示 → 刷新 */
             const run = useCallback(async (path, label, body) => {
                 setBusy(true);
@@ -31720,36 +31899,6 @@ window.__ModuleLoader__.load({
                 setCapRetention(rt.ok === false ? null : rt);
             }, [quick]);
             /**
-             * 局部保存（切人格、改名字）。
-             *
-             * 走 `?mode=patch`：服务端以磁盘配置为基线合并。走整份替换的话，
-             * `saveConfig` 的基线是 DEFAULTS——只提交 `{persona:{name}}` 会把 token
-             * 清空、端口改回 17321（2026-11-01 实测）。
-             */
-            const saveCfg = useCallback(async (patch) => {
-                const r = await post('/config?mode=patch', patch);
-                if (r.ok !== false) {
-                    setConfig(r.config || null);
-                    if (r.revision)
-                        setConfigRev(String(r.revision));
-                }
-                return r;
-            }, []);
-            /** 「配置全文」用：整份替换（删字段 = 回落默认值） */
-            const saveAll = useCallback(async (full) => {
-                const r = await post('/config?mode=full', { ...full, __revision: configRev });
-                if (r.httpStatus === 409) {
-                    setConfig(r.config || null);
-                    setConfigRev(String(r.revision || ''));
-                    return r;
-                }
-                if (r.ok !== false) {
-                    setConfig(r.config || null);
-                    setConfigRev(String(r.revision || ''));
-                }
-                return r;
-            }, [configRev]);
-            /**
              * 结构：**页头和页签固定，只有正文滚**。
              *
              * 上一版是整页一个大 div，滚动条跑到哪由 DSH 外层决定——结果是
@@ -31769,6 +31918,9 @@ window.__ModuleLoader__.load({
             const curGroup = navGroupOf(activeTab, extPages);
             /** 组内页面：按分组声明顺序（见 `tabsOfGroup`），扩展页接在后面 */
             const groupTabs = tabsOfGroup(curGroup);
+            const visibleGroups = NAV_GROUPS.filter(g => tabsOfGroup(g).length > 0);
+            const groupEntry = visibleGroups.find(g => g.id === curGroup?.id) || visibleGroups[0];
+            const tabEntry = groupTabs.some(([id]) => id === activeTab) ? activeTab : groupTabs[0]?.[0];
             /** 页签显示名（固定/分组菜单 toast 用；扩展页取自己声明的 label） */
             const tabNameOf = (id) => {
                 const extHit = (Array.isArray(extPages) ? extPages : []).find((p) => p && `ext:${p.id}` === id);
@@ -32090,6 +32242,10 @@ window.__ModuleLoader__.load({
                 const id = item.id;
                 const name = ctxLabelOf(menu.tabId);
                 if (id === 'refresh') {
+                    if (leaveGuard.current?.() === false) {
+                        closeCtxMenu({ restoreFocus: true });
+                        return;
+                    }
                     setRefreshSeq((n) => n + 1);
                     closeCtxMenu({ restoreFocus: true });
                     return;
@@ -32418,14 +32574,14 @@ window.__ModuleLoader__.load({
             /** 关着时给一句提示：否则下面所有开关都「改了没反应」，看不出为什么 */
             featOn && featOn.botEnabled === false
                 ? h('div', { className: 'roost-note roost-sub' }, '总开关关着：消息不接、她也不主动开口，下面的设置暂时不生效。')
-                : null, h('div', { className: 'roost-nav' }, h('div', {
+                : null, h('div', { className: 'roost-nav' }, h('div', { className: 'roost-nav-row' }, h('div', {
                 className: 'roost-nav-top',
                 role: 'tablist',
                 'aria-label': 'Roost 功能分组',
                 /* 行内再写一次 wrap：页签条的溢出行为是硬约束（见测试），
                    不能只靠类名——将来有人改 CSS 时这一条还在 */
                 style: { display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap', padding: '6px 0 0' },
-            }, NAV_GROUPS.filter((g) => tabsOfGroup(g).length > 0).map((g) => {
+            }, visibleGroups.map((g) => {
                 const on = curGroup && curGroup.id === g.id;
                 /** 悬浮提示把组内页面列出来：只看「能力」猜不到里面有扩展。
                     顺序与点进去后二级行一致，否则提示里看到的和实际的不一样 */
@@ -32436,15 +32592,17 @@ window.__ModuleLoader__.load({
                     key: g.id, type: 'button',
                     className: 'roost-grp',
                     role: 'tab',
+                    tabIndex: g === groupEntry ? 0 : -1,
+                    'aria-controls': 'roost-active-page',
                     'aria-selected': on ? 'true' : 'false',
                     'data-on': on ? '1' : '0',
                     title: names,
                     onClick: () => openGroup(g),
                     /** U65 B3：一级分组右键 / 键盘菜单（管理本组 / 重置顺序 / 隐藏本组） */
                     onContextMenu: (e) => onGroupCtxMenu(e, g.id),
-                    onKeyDown: (e) => onGroupMenuKey(e, g.id),
+                    onKeyDown: (e) => focusSiblingTab(e) || onGroupMenuKey(e, g.id),
                 }, navIcon(g.icon), h('span', null, g.label));
-            }),
+            })),
             /** 查找入口在一级那一行的最右：和分组同级，但不参与分组高亮 */
             h('button', {
                 key: '__search', type: 'button', className: 'roost-nav-search',
@@ -32463,6 +32621,8 @@ window.__ModuleLoader__.load({
                     key: id, type: 'button',
                     className: 'roost-tab',
                     role: 'tab',
+                    tabIndex: id === tabEntry ? 0 : -1,
+                    'aria-controls': 'roost-active-page',
                     'aria-selected': activeTab === id ? 'true' : 'false',
                     'data-on': activeTab === id ? '1' : '0',
                     /** U65 B3 固定到组顶：仅 CSS 圆点指示，不新增可见文本（保严格文本断言） */
@@ -32479,7 +32639,7 @@ window.__ModuleLoader__.load({
                         setTab(id); },
                     /** 右键 / 菜单键：二级页签才挂页签菜单；一级 .roost-grp 挂分组菜单 */
                     onContextMenu: (e) => onNavCtxMenu(e, id),
-                    onKeyDown: (e) => onNavMenuKey(e, id),
+                    onKeyDown: (e) => focusSiblingTab(e) || onNavMenuKey(e, id),
                 }, label)))
                 : null,
             /** 隐藏页标记放两个 tablist 外面：tablist 的 owned element 必须是 role=tab，
@@ -32508,10 +32668,14 @@ window.__ModuleLoader__.load({
              */
             h('div', {
                 className: 'roost-scroll-body roost-fade' + (pageModal ? ' is-locked' : ''),
+                role: 'tabpanel', tabIndex: 0, id: 'roost-active-page',
+                'aria-label': tabDisplay(activeTab, tabNameOf(activeTab)) || '当前页面',
                 /** 刷新此页只改 key（`tab:seq`）：同级整块重新挂载，tab 本身不变 */
                 key: refreshSeq > 0 ? `${tab}:${refreshSeq}` : tab,
                 ref: scrollBodyRef,
-            }, h(RenderBoundary, { key: 'tab:' + tab }, h('div', { className: 'roost-body-inner' + (['overview', 'memory', 'people'].includes(tab) ? ' is-data-view' : '') }, tab === 'overview' ? h(OverviewTab, { st, setupSt, statusErr, toast, reload: loadStatus, busy, run, onGo: goTab, logs }) : null,
+            }, h(RenderBoundary, { key: 'tab:' + tab }, h('div', { className: 'roost-body-inner' + (['overview', 'memory', 'people'].includes(tab) ? ' is-data-view' : '') }, tab !== 'config' && CONFIG_TABS.has(tab) && !config && configError
+                ? resourceNotice('配置', configError, retryConfig) : null, CHANNEL_CHAT_TABS.has(activeTab) && chatsErr
+                ? resourceNotice('会话列表', chatsErr, () => once('chats', loadChats)) : null, tab === 'overview' ? h(OverviewTab, { st, setupSt, statusErr, toast, reload: loadStatus, busy, run, onGo: goTab, logs, logError, logBusy, refreshLogs }) : null,
             /**
              * 设置总览（2026-11-26）：开关现状 + 三级跳转。
              * 只有「运行」两个总闸在这里可写，其余都在各功能页。
@@ -32525,10 +32689,10 @@ window.__ModuleLoader__.load({
                 onRename: (id, anchor) => openRenameDialog(id, anchor),
                 pinned, onTogglePin: togglePinTab,
                 initialGroup: tabHint && tabHint.tab === 'personalize' ? tabHint.sub : null,
-            }) : null, tab === 'setup' ? h(SetupTab, { st: setupSt, reload: loadStatus, toast, busy, run, reg, onSaved: loadSetupMeta, saveCfg }) : null,
+            }) : null, tab === 'setup' ? h(SetupTab, { st: setupSt, reload: loadStatus, toast, busy, run, reg, onSaved: loadSetupMeta, saveCfg: saveSetup }) : null,
             /** A6：接入提成正门；隐藏页 setup 与 ?tab=setup 深链原样保留，两边同一份内容 */
             tab === 'connect'
-                ? h('div', null, h('div', { className: 'roost-note', style: { marginBottom: 8 } }, '这页是接入的正门：装没装、凭证、在不在跑、组件版本都在这儿。老链接 ?tab=setup 打开的是同一份内容，两边都留着。'), h(SetupTab, { st: setupSt, reload: loadStatus, toast, busy, run, reg, onSaved: loadSetupMeta, saveCfg }))
+                ? h('div', null, h('div', { className: 'roost-note', style: { marginBottom: 8 } }, '这页是接入的正门：装没装、凭证、在不在跑、组件版本都在这儿。老链接 ?tab=setup 打开的是同一份内容，两边都留着。'), h(SetupTab, { st: setupSt, reload: loadStatus, toast, busy, run, reg, onSaved: loadSetupMeta, saveCfg: saveSetup }))
                 : null,
             /** A6：安全防护独立页；5.14 起开关可写（深合并到同一个 security 段） */
             tab === 'security' ? h(SecurityTab, {
@@ -32685,9 +32849,9 @@ window.__ModuleLoader__.load({
                         config, save: saveAll, saveCfg, toast,
                         stickers: her?.stickers ?? null, setupSt, reload: loadHer,
                         currentChatId: mem?.chatId || '', setTab,
-                        searchJump: configJump,
+                        searchJump: configJump, leaveGuard,
                     })
-                    : h('div', { className: 'roost-empty' }, '读取配置…'), h(Sec, { title: '危险操作' }, h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 } }, h('button', {
+                    : resourceNotice('配置', configError, retryConfig), h(Sec, { title: '危险操作' }, h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 } }, h('button', {
                     type: 'button', className: 'roost-btn',
                     onClick: () => { setTab('account'); toast('已切到「账号迁移」，绑定与一键改写都在那一页'); },
                 }, '账号迁移…'), h('button', {
@@ -32706,7 +32870,7 @@ window.__ModuleLoader__.load({
                 }, '清空心情历史…'))))
                 : null, tab === 'logs'
                 ? h('div', { className: 'roost-diag' }, h(AuditPanel, { quick }), h(LogsTab, {
-                    logs,
+                    logs, logError, logBusy,
                     auto: logAuto,
                     onToggleAuto: (v) => {
                         setLogAuto(v);
@@ -32715,10 +32879,7 @@ window.__ModuleLoader__.load({
                         }
                         catch { }
                     },
-                    onReload: async () => {
-                        const r = await get('/logs');
-                        setLogs(r?.ok === false ? [] : (r?.entries || []));
-                    },
+                    onReload: refreshLogs,
                 }), h('div', { className: 'roost-diag-part' }, h('div', { className: 'roost-diag-h' }, '上下文 · 手动刷新'),
                 /** 2.6 A10：排障页是正门；旧深链仍在，不删也不藏 */
                 h('div', { className: 'roost-note', style: { marginBottom: 8 } }, '这一页是查问题的正门：先看日志，再看上下文。老链接 ?tab=context 仍能单独打开上下文，两边内容一模一样。'), h(ContextTab, {
@@ -32779,7 +32940,7 @@ window.__ModuleLoader__.load({
              * 提示出现在屏幕外，看起来就是「点了没反应」。
              */
             pageModal === 'setup'
-                ? h(PageModal, { title: '首次接入 / 组件版本', onClose: () => setPageModal(null) }, h(SetupTab, { st: setupSt, reload: loadStatus, toast, busy, run, reg, onSaved: loadSetupMeta, saveCfg }))
+                ? h(PageModal, { title: '首次接入 / 组件版本', onClose: () => setPageModal(null) }, h(SetupTab, { st: setupSt, reload: loadStatus, toast, busy, run, reg, onSaved: loadSetupMeta, saveCfg: saveSetup }))
                 : null,
             /**
              * 问题反馈（2026-11-27）。
@@ -32897,6 +33058,7 @@ window.__ModuleLoader__.load({
                 })()
                 : null, toastMsg
                 ? h('div', {
+                    role: 'status', 'aria-live': 'polite',
                     style: {
                         position: 'fixed', left: '50%', bottom: 30, transform: 'translateX(-50%)',
                         zIndex: 2147483000, maxWidth: 520, padding: '10px 18px',
@@ -32908,6 +33070,7 @@ window.__ModuleLoader__.load({
                 }, toastMsg)
                 : null);
         }
+        // </roost-modules>
         /* ---------------- 侧栏图标 ---------------- */
         const RoostIcon = () => h('svg', {
             width: 16, height: 16, viewBox: '0 0 512 512',

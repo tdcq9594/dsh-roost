@@ -16,7 +16,8 @@
   "scripts": {
     "test": "node --test \"test/**/*.test.js\"",
     "test:affected": "node scripts/test-affected.mjs",
-    "test:parallel": "node --test --test-concurrency=4 --test-timeout=120000 \"test/**/*.test.js\"",
+    "test:parallel": "node scripts/test-suite.mjs",
+    "test:shard": "node scripts/test-suite.mjs --shard",
     "test:serial": "node --test --test-concurrency=1 \"test/**/*.test.js\"",
     "build:ts": "node scripts/build-ts.mjs",
     "check:ts-sync": "node scripts/build-ts.mjs --check",

@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { createAutotelic } from '../src/autotelic.js';
+import { ledgerPath, readLedger, verifyChain, appendLedger } from '../src/autotelic-ledger.js';
+import { controlledFixture } from './controlled-turn-fixture.js';
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'revisit-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = controlledFixture(dir);
+  const c = { enabled: true, heartbeatMin: 5, allowAct: true, seeds: ['星象'], maxPerDay: 2 };
+  const plan = { enabled: true, groups: ['room'], pauseUntil: 0 };
+  const rows = ['昨天讨论过星象', '明天有新结果'].map((text, i) => ({
+    id: 'msg' + i, at: f.t - (120 - i) * 60_000, text, kind: 'chat', role: 'user', chatId: 'room',
+  }));
+  const phases = [];
+  const make = () => createAutotelic({
+    dir, now: () => f.t, cfgOf: () => c, isChatAllowed: () => !f.block,
+    hideText: text => text.includes('遗忘'), feedback: { isSilent: () => f.silent, weightOf: () => f.suppress ? 0 : 1 },
+    decisionLog: { append: (phase, round, payload) => phases.push({ phase, payload }) },
+    revisit: { settings: () => plan, rowsOf: () => rows, run: f.turns.run },
+  });
+  const e = make();
+  assert.equal(e.think().ok, true);
+  f.t += 6 * 60_000;
+  return { e, f, c, plan, rows, phases, make, file: ledgerPath(dir), ledger: () => readLedger(ledgerPath(dir)).rows };
+}
+
+test('autotelic_revisit：心跳根据已立项种子和原群真人观察回访，记账并复盘，重启不重复', async t => {
+  const { f, e, ledger, phases, make, rows } = fixture(t);
+  rows.push({ ...rows[1], chatId: 'other', text: '跨群' }, { ...rows[1], role: 'bot', text: '机器人' },
+    { ...rows[1], id: 'api-test-x', text: '扩展' }, { ...rows[1], text: '遗忘' });
+  const r = await e.tick();
+  assert.equal(r.outcome, 'sent');
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].sentSource, 'autotelic_revisit');
+  assert.match(f.calls[0].prompt, /星象/);
+  assert.doesNotMatch(f.calls[0].prompt, /跨群|机器人|扩展|遗忘/);
+  assert.deepEqual(ledger().map(r => r.kind), ['project', 'step', 'review']);
+  assert.equal(verifyChain(ledger()).ok, true);
+  assert.equal(phases.at(-1).phase, 'review');
+  assert.equal(phases.at(-1).payload.outcome, 'sent');
+  f.t += 2 * 3_600_000;
+  await make().tick();
+  assert.equal(f.calls.length, 1);
+});
+
+test('autotelic_revisit：默认关、暂停、权限、约束、忘记、静默、冷却与非法观察', async t => {
+  for (const change of [
+    x => { x.plan.enabled = false; }, x => { x.plan.pauseUntil = x.f.t + 1; },
+    x => { x.plan.groups = ['other']; }, x => { x.c.allowAct = false; },
+    x => { x.c.heartbeatMin = 0; }, x => { x.c.enabled = false; },
+    x => { x.c.constraintRules = '不要提星象'; }, x => { x.f.block = true; }, x => { x.f.muted = true; },
+    x => { x.f.silent = true; }, x => { x.f.suppress = true; }, x => { x.f.auth = false; },
+    x => { x.f.cfg.dryRun = true; }, x => { x.c.awakeTo = 11; },
+    x => { x.c.quietStartHour = 11; x.c.quietEndHour = 13; },
+    x => { x.rows[0].text = '遗忘星象'; }, x => { x.rows[1].at = x.f.t; }, x => { x.rows[1].role = 'bot'; },
+    x => { x.rows[0].text = '无关话题'; }, x => { x.rows[1].at = x.rows[0].at; },
+  ]) {
+    const x = fixture(t);
+    change(x);
+    await x.e.tick();
+    assert.equal(x.f.calls.length, 0, change.toString());
+    assert.equal(x.f.sent.length, 0);
+  }
+});
+
+test('autotelic_revisit：生成中证据变化、撤权、主人暂停、模型输出触发约束时取消外发', async t => {
+  for (const change of [
+    x => { x.rows[1].text = '换话题'; }, x => { x.c.enabled = false; }, x => { x.plan.enabled = false; },
+    x => { x.f.silent = true; }, x => { x.f.block = true; }, x => { x.c.constraintRules = '禁止广告'; },
+  ]) {
+    const x = fixture(t);
+    x.f.model = () => { change(x); return { ok: true, text: '广告' }; };
+    const r = await x.e.tick();
+    assert.equal(r.ok, false);
+    assert.equal(x.f.calls.length, 1);
+    assert.equal(x.f.sent.length, 0);
+    assert.equal(x.ledger().at(-1).verdict, 'reject');
+  }
+});
+
+test('autotelic_revisit：日/小时预算、链损坏、未知结果与失败复盘', async t => {
+  for (const hour of [true, false]) {
+    const x = fixture(t);
+    if (hour) x.c.budgetActionsPerHour = 1;
+    else x.c.maxPerDay = 1;
+    appendLedger(x.file, { kind: 'step', at: x.f.t });
+    await x.e.tick();
+    assert.equal(x.f.calls.length, 0);
+  }
+  const bad = fixture(t);
+  appendFileSync(bad.file, 'bad row\n');
+  assert.equal((await bad.e.tick()).ok, false);
+  assert.equal(bad.f.calls.length, 0);
+  const x = fixture(t);
+  x.f.deliver = () => { throw Error('transport'); };
+  assert.equal((await x.e.tick()).outcome, 'unknown');
+  assert.equal(x.ledger().at(-1).verdict, 'reject');
+  x.f.t += 90 * 60_000;
+  await x.make().tick();
+  assert.equal(x.f.sent.length, 1);
+});

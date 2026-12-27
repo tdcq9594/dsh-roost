@@ -124,7 +124,8 @@ export function createExtPromptContexts({ log = () => { }, isEnabled = () => tru
          */
         render(chatId) {
             const want = String(chatId ?? '');
-            const blocks = [];
+            // 只合并本轮已获准展示、去掉首尾空白后完全相同的资料。注册额度仍按原文计算。
+            const blocks = new Set();
             for (const [extId, m] of [...byExt.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
                 /**
                  * **停用 / 卸载的扩展不再顶嘴**（2026-11-26 主人指出）。
@@ -143,10 +144,10 @@ export function createExtPromptContexts({ log = () => { }, isEnabled = () => tru
                 for (const [, e] of [...m.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
                     if (e.chatId && e.chatId !== want)
                         continue;
-                    blocks.push(e.text.trim());
+                    blocks.add(e.text.trim());
                 }
             }
-            if (!blocks.length)
+            if (!blocks.size)
                 return '';
             return [
                 '【扩展补充】',
