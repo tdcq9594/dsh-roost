@@ -45,7 +45,7 @@ test('group_settings：拒绝越权先于验参和读盘，同一实例保存失
   assert.equal((await update()).code, 'updated');
   assert.equal(resolvePolicy(f.cfg(), 'room').interjectChance, 0);
   assert.equal(writes, 2);
-  assert.equal(reads, 2);
+  assert.equal(reads, 3);
 });
 
 test('group_settings：真判定器即时读新值，保留其他覆盖、pending、quiet 和 pace', async () => {
@@ -205,4 +205,80 @@ test('group_settings：参数声明独立，修改声明不能扩权，原型键
   assert.equal(f.saves(), 0);
   assert.deepEqual(await tool.execute({ interjectChance: 0 }), { ok: true, code: 'updated', interjectChance: 0 });
   assert.equal(f.saves(), 1);
+});
+
+test('group_settings：本轮确认消息撤回后不可写入，未撤回仍可写，持久撤回记录同样拦截', async () => {
+  const f = fixture();
+  const revoked = new Set(['m']);
+  const recalled = new Set();
+  const tool = f.create({
+    isRevoked: (chatId, m) => chatId === 'room' && revoked.has(m.id),
+    isRecalled: (chatId, m) => chatId === 'room' && recalled.has(m.id),
+  })('room', () => f.speaker);
+  const blocked = await tool.execute({ interjectChance: 0 });
+  assert.equal(blocked.code, 'confirmation_required');
+  assert.equal(f.saves(), 0);
+  assert.equal(resolvePolicy(f.cfg(), 'room').interjectChance, 1);
+  revoked.delete('m');
+  assert.equal((await tool.execute({ interjectChance: 0 })).code, 'updated');
+  assert.equal(f.saves(), 1);
+  f.speaker.turnMessages[0].text = '确认群设置 interjectChance=1';
+  recalled.add('m');
+  const late = await tool.execute({ interjectChance: 1 });
+  assert.equal(late.code, 'confirmation_required');
+  assert.equal(f.saves(), 1);
+  assert.equal(resolvePolicy(f.cfg(), 'room').interjectChance, 0);
+});
+
+test('group_settings：跨消息与旧轮确认不可用于本轮写入', async () => {
+  const f = fixture();
+  f.speaker.turnMessages = [{ id: 'new', senderId: 'owner', text: '随便聊聊' }];
+  assert.equal((await f.tool.execute({ interjectChance: 0 })).code, 'confirmation_required');
+  assert.equal(f.saves(), 0);
+});
+
+test('group_settings：第 501 个群覆写被容量拒绝且不落盘，第 500 个与已有群更新仍可写', async () => {
+  const withOverrides = (overrides) => {
+    const f = fixture();
+    f.cfg().roostHost.decide.overrides = overrides;
+    return f;
+  };
+  const full = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`g${i}`, { interjectChance: 0.5 }]));
+  const rejected = withOverrides({ ...full });
+  const fail = await rejected.tool.execute({ interjectChance: 0 });
+  assert.equal(fail.ok, false);
+  assert.equal(fail.code, 'capacity');
+  assert.equal(rejected.saves(), 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(rejected.cfg().roostHost.decide.overrides, 'room'), false);
+
+  const almost = Object.fromEntries(Array.from({ length: 499 }, (_, i) => [`g${i}`, { interjectChance: 0.5 }]));
+  const room500 = withOverrides({ ...almost });
+  assert.equal((await room500.tool.execute({ interjectChance: 0 })).code, 'updated');
+  assert.equal(room500.saves(), 1);
+  assert.equal(Object.keys(room500.cfg().roostHost.decide.overrides).length, 500);
+  assert.equal(resolvePolicy(room500.cfg(), 'room').interjectChance, 0);
+
+  const existing = withOverrides({ ...full, room: { responseMode: 'chat', interjectChance: 0.5 } });
+  const updated = await existing.tool.execute({ interjectChance: 0 });
+  assert.equal(updated.code, 'updated');
+  assert.equal(existing.saves(), 1);
+  assert.equal(resolvePolicy(existing.cfg(), 'room').interjectChance, 0);
+  assert.equal(Object.keys(existing.cfg().roostHost.decide.overrides).length, 501);
+});
+
+test('group_settings：保存未落盘不回报成功且不占冷却', async () => {
+  const f = fixture();
+  let drop = true;
+  const tool = f.create({
+    save: (next) => {
+      if (drop) return;
+      Object.assign(f.cfg(), next);
+    },
+  })('room', () => f.speaker);
+  const bad = await tool.execute({ interjectChance: 0 });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, 'storage_error');
+  drop = false;
+  assert.equal((await tool.execute({ interjectChance: 0 })).code, 'updated');
+  assert.equal(resolvePolicy(f.cfg(), 'room').interjectChance, 0);
 });

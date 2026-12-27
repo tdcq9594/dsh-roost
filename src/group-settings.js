@@ -1,6 +1,7 @@
 import { resolvePolicy } from './roost-decide.js';
 import { isOff, isOn } from './toggle.js';
 const WRITE_COOLDOWN_MS = 60_000;
+const MAX_OVERRIDE_ENTRIES = 500;
 function isProbability(value) {
     return Number.isFinite(value) && value >= 0 && value <= 1;
 }
@@ -31,6 +32,24 @@ function ownerMessages(s, chatId) {
         return [];
     return s.turnMessages.filter(humanMessage).filter(m => m.senderId === uid);
 }
+/** 写入确认前复核：撤回/失效的消息不能再作为本轮确认依据。 */
+function activeMessages(store, chatId, messages) {
+    return messages.filter((message) => {
+        const id = String(message?.id ?? '');
+        if (!id)
+            return false;
+        try {
+            if (typeof store.isRevoked === 'function' && store.isRevoked(chatId, message) === true)
+                return false;
+            if (typeof store.isRecalled === 'function' && store.isRecalled(chatId, message) === true)
+                return false;
+        }
+        catch {
+            return false;
+        }
+        return true;
+    });
+}
 function parseChange(key, value) {
     if (!settings.get(key)?.valid(value))
         return null;
@@ -56,13 +75,36 @@ function withGroupOverride(cfg, chatId, key, value) {
     const overrides = { ...decide.overrides, [chatId]: group };
     return { ...cfg, roostHost: { ...host, decide: { ...decide, overrides } } };
 }
-/** 只有保存成功才占用本群的写入冷却。 */
+function overrideTable(cfg) {
+    const table = cfg?.roostHost?.decide?.overrides;
+    return table && typeof table === 'object' && !Array.isArray(table) ? table : {};
+}
+function hasOverride(cfg, chatId) {
+    return Object.prototype.hasOwnProperty.call(overrideTable(cfg), chatId);
+}
+function overrideCount(cfg) {
+    return Object.keys(overrideTable(cfg)).length;
+}
+function savedSetting(cfg, chatId, key, value) {
+    const entry = overrideTable(cfg)[chatId];
+    if (!entry)
+        return false;
+    if (entry[key] !== value)
+        return false;
+    return resolvePolicy(cfg, chatId)[key] === value;
+}
+/** 只有保存并读回成功才占用本群的写入冷却。 */
 function persistSetting(store, { cfg, chatId, policy }, { key, value }) {
     const t = store.now();
     const last = store.last.get(chatId);
     if (last !== undefined && t - last < WRITE_COOLDOWN_MS)
         return { ok: false, code: 'cooldown' };
+    if (!hasOverride(cfg, chatId) && overrideCount(cfg) >= MAX_OVERRIDE_ENTRIES) {
+        return { ok: false, code: 'capacity', message: `群设置覆写已达上限 ${MAX_OVERRIDE_ENTRIES} 条，无法新增本群` };
+    }
     store.save(withGroupOverride(cfg, chatId, key, value));
+    if (!savedSetting(store.read(), chatId, key, value))
+        return { ok: false, code: 'storage_error' };
     store.last.set(chatId, t);
     return { ok: true, code: 'updated', [key]: value, detail: `${key} ${policy[key]} -> ${value}` };
 }
@@ -99,7 +141,7 @@ function executeSetting(store, chatId, speaker, args) {
     const request = parseRequest(args);
     if (!request)
         return { ok: false, code: 'invalid' };
-    return applyRequest(store, chatId, request, messages);
+    return applyRequest(store, chatId, request, activeMessages(store, chatId, messages));
 }
 function auditResult(audit, chatId, { detail, ...response }) {
     const note = [response.code, detail].filter(Boolean).join(' ');
@@ -122,7 +164,7 @@ function groupTool(store, chatId, speaker) {
     };
 }
 /** 只允许当轮主人原话中逐字确认的单键写入。冷却按宿主/群共享，不跟 agent 重挂重置。 */
-export function createGroupSettings({ read, save, audit, now = Date.now }) {
-    const store = { read, save, now, audit, last: new Map() };
+export function createGroupSettings({ read, save, audit, now = Date.now, isRecalled, isRevoked }) {
+    const store = { read, save, now, audit, isRecalled, isRevoked, last: new Map() };
     return (chatId, speaker) => groupTool(store, chatId, speaker);
 }

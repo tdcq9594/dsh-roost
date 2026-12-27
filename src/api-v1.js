@@ -466,10 +466,11 @@ function hasScope(scopes, required) {
         return true;
     return Array.isArray(scopes) && scopes.includes(required);
 }
-function requestIdOf(body, req) {
-    if (typeof body.requestId === 'string' && body.requestId)
+/** 通用 `/v1` 与受控回合共用的请求号口径：正文 `requestId` 优先，缺省取 `x-request-id` 头。 */
+export function requestIdOf(body, req) {
+    if (typeof body?.requestId === 'string' && body.requestId)
         return body.requestId;
-    const header = req.headers?.['x-request-id'];
+    const header = req?.headers?.['x-request-id'];
     return typeof header === 'string' ? header : '';
 }
 function idempotencyKey(client, key, requestId) {

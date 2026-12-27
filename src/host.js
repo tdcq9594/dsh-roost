@@ -362,6 +362,7 @@ import { plantAuthorDocs, authorPrompt, forkExtension, AUTHOR_GUIDE, GUIDE_URL, 
 import { analyzeStyle, styleMemoryEntry } from './speech-style.js';
 import { polishText, POLISH_PRESETS } from './persona-polish.js';
 import { createAutotelic, planDailyReview, TUNABLE } from './autotelic.js';
+import { readRevisitRows } from './autotelic-revisit.js';
 import { createPurposeState } from './purpose-state.js';
 import { createDecisionLog, verifyDecisionLog } from './autotelic-decisions.js';
 import { createPlanner, reviewRound } from './autotelic-planner.js';
@@ -4871,6 +4872,13 @@ export function apply(ctx) {
             }
             return { allowed: false, reason: '房间口径未知（未识别群/非主人私聊），保守跳过' };
         };
+        /** 回访读取入口（050）：显式人格键/归属旧键，读取前执行记忆开关与撤回过滤。 */
+        function revisitRowsOf(id) {
+            if (turnScenes.get(id)?.kind !== 'group' || memoryOff(id))
+                return [];
+            const scope = personaScope.state(), persona = scope.enabled ? String(pickSessionPersonaId(cfg.persona, keywordPick, id, id) || 'default') : '';
+            return readRevisitRows({ journal: journalStore, chatId: id, persona, scope, limit: 40, recalled: (chatId, ids) => recalledStore.hasAny(chatId, ids) });
+        }
         const autotelic = createAutotelic({
             dir: dataDir(),
             cfgOf: () => cfg.autotelic || {},
@@ -4885,11 +4893,7 @@ export function apply(ctx) {
             observe: autotelicObserve,
             /** 216 房间允许判定：执行前复核房间是否仍允许 */
             isChatAllowed: autotelicChatAllowed,
-            revisit: {
-                settings: () => cfg.roostHost?.revisit,
-                rowsOf: id => turnScenes.get(id)?.kind === 'group' ? journal.listChat(id, 40) : [],
-                run: job => controlledTurns.run(job),
-            },
+            revisit: { settings: () => cfg.roostHost?.revisit, memoryOff: id => memoryOff(id), recalled: (chatId, ids) => recalledStore.hasAny(chatId, ids), rowsOf: id => revisitRowsOf(id), run: job => controlledTurns.run(job) },
             /**
              * 按人遗忘：提到已遗忘的人的观察不进决策。
              * 闭包延迟取值——`forgetFilter` 建在下面（比这里晚），调用时已初始化；
@@ -6092,6 +6096,19 @@ export function apply(ctx) {
         const speaker = new Map();
         const groupSettings = createGroupSettings({
             read: loadConfigForRecheck, save: next => { cfg = saveConfig(next); }, audit,
+            isRecalled: (chatId, message) => { try {
+                return recalledStore.hasAny(chatId, [message?.id]);
+            }
+            catch {
+                return false;
+            } },
+            isRevoked: (chatId, message) => { try {
+                const active = turnControl.get(chatId);
+                return Array.isArray(active?.revoked) && active.revoked.includes(String(message?.id ?? ''));
+            }
+            catch {
+                return false;
+            } },
         });
         const groupToolReady = new WeakMap();
         /**
@@ -6504,11 +6521,7 @@ export function apply(ctx) {
          * 日记是"发生过什么"（成千条，要检索）。混在 memory.json 里，
          * 一个是文件会无限长，另一个是每轮读全量会拖慢。
          */
-        const journal = personaScope.wrapJournal(createJournal({
-            file: join(dataDir(), 'journal.sqlite'),
-            embed: embedder,
-            log: (m) => log.warn(m),
-        }));
+        const journalStore = createJournal({ file: join(dataDir(), 'journal.sqlite'), embed: embedder, log: (m) => log.warn(m) }), journal = personaScope.wrapJournal(journalStore);
         /**
          * 账本只读视图（`chat_look` 的默认源）。
          *
@@ -9924,6 +9937,7 @@ export function apply(ctx) {
             if (!fields)
                 return;
             journalAdd(fields.payload, fields.chat, fields.text, 'user');
+            awake.noteUser(fields.chat.chatId, fields.chat.kind); /** P2-6：旁听刷新群活跃 */
         }
         /**
          * 外接协议收到一条消息。**只入队，不阻塞事件流**——这里 await 一下，
@@ -10862,8 +10876,7 @@ export function apply(ctx) {
                         role: 'user',
                         /** 标明是谁让记的：和普通聊天行分开，召回时才不会当成对方说过的话 */
                         sender: '（主人让记的）',
-                        text,
-                        level: 'normal',
+                        text, level: 'normal', kind: 'diary', /** P3-11：人工日记显式标记，不进入回访等真人聊天观察 */
                     });
                     return Boolean(r?.added);
                 },

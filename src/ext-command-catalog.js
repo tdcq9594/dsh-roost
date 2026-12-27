@@ -8,15 +8,23 @@ const key = (target, name) => `${target}:${name}`;
 class CatalogAllocator {
     originals;
     occupied;
+    released;
     rejected = [];
     bindings = [];
-    constructor(commands) {
-        this.originals = new Set(commands.flatMap(c => [c.name, ...c.aliases]));
+    constructor(commands, released = new Set()) {
+        this.released = released;
+        this.originals = new Set();
+        for (const c of commands) {
+            if (!released.has(c))
+                this.originals.add(c.name);
+            for (const alias of c.aliases)
+                this.originals.add(alias);
+        }
         this.occupied = new Set([...this.originals, ...RESERVED_COMMAND_NAMES]);
         RESERVED_COMMAND_NAMES.forEach(name => this.originals.delete(name));
     }
-    claim(plugin, original) {
-        if (this.originals.delete(original))
+    claim(plugin, original, allowOriginal = true) {
+        if (allowOriginal && this.originals.delete(original))
             return { original, wire: original };
         // 按码点截断，保留数字后缀的位置。
         const base = [...`${plugin.slice(0, 8)}-${original}`];
@@ -31,7 +39,10 @@ class CatalogAllocator {
         return null;
     }
     assign(cmd, owner) {
-        const primary = this.claim(owner.plugin, cmd.name);
+        const releasePrimary = this.released.has(cmd);
+        if (releasePrimary && !cmd.aliases.length)
+            return null;
+        const primary = this.claim(owner.plugin, cmd.name, !releasePrimary);
         if (!primary)
             return null;
         const names = new Set(cmd.aliases);
@@ -65,7 +76,14 @@ export function planCommandCatalog(extensions, host) {
     const count = groups.reduce((sum, group) => sum + group.commands.length, 0);
     if (count > MAX_COMMANDS)
         return { extensions, host, rejected: [], bindings: [] };
-    const allocator = new CatalogAllocator(groups.flatMap(group => group.commands));
+    const released = new Set();
+    for (const ext of extensions) {
+        for (const cmd of ext.commands) {
+            if (cmd.hidden === true)
+                released.add(cmd);
+        }
+    }
+    const allocator = new CatalogAllocator(groups.flatMap(group => group.commands), released);
     const plannedHost = host && allocator.assignGroup(host, { plugin: host.name, target: 'host' });
     const planned = allocator.assignExtensions(extensions);
     const { rejected, bindings } = allocator;
