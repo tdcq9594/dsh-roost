@@ -34,6 +34,7 @@ import {
 } from './ext-script-perms.js';
 import { EXT_REPO, giteeRepoOf } from './repo.js';
 import { forgetInProcess } from './ext-inprocess.js';
+import { isOff } from './toggle.js';
 import { versionChoices, resolveVersionEntry } from './ext-versions.js';
 import { normalizePins, deletePin, decideUpdate, pinnedRow, validPinVersion } from './ext-pins.js';
 import {
@@ -44,6 +45,14 @@ import {
 /** 读一份 JSON：读不到返回 null（清单损坏时按「没有 scope 声明」处理，不崩）。 */
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+/** 048（P2-10）：校验失败保持停用/未启用时，释放已在生效的进程内模块与钩子。 */
+function forgetIfDisabled(clientStore, id) {
+  try {
+    const cur = typeof clientStore?.get === 'function' ? clientStore.get(`ext:${id}`) : null;
+    if (!cur || isOff(cur.enabled)) forgetInProcess(id, 'disable');
+  } catch { /* 清缓存失败不影响停用判定 */ }
 }
 
 /** 025：检查更新完成文案（放模块级，避免 detectUpdates 复杂度随文案分支上涨） */
@@ -1901,6 +1910,7 @@ export function createExtMarket({
         }
       }
       if (verifyFailed) {
+        forgetIfDisabled(clientStore, key);
         const tail = clientRollback?.errored
           ? (clientRollback.existed && clientRollback.priorEnabled
             ? '清单校验异常，已恢复安装前的启用状态；请重试安装'
@@ -2235,6 +2245,7 @@ export function createExtMarket({
         }
       }
       if (verifyFailed) {
+        forgetIfDisabled(clientStore, id);
         const tail = clientRollback?.errored
           ? (clientRollback.existed && clientRollback.priorEnabled
             ? '清单校验异常，已恢复安装前的启用状态；请重试安装'

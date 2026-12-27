@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { isDangerousCommand, createConfirmGate, dangerScanArgs, isCommandTool } from '../src/safety.js';
+import { isDangerousCommand, createConfirmGate, dangerScanArgs, isCommandTool, sanitizeSourceLabel, formatAskPrompt } from '../src/safety.js';
 import { isPrivateIp, isLanIp, checkUrlSync, assertSafeUrl } from '../src/ssrf.js';
 import { marketGuardOpts } from '../src/ext-market.js';
 
@@ -240,7 +240,8 @@ test('接线：guard 拦危险命令、确认在 QQ 里回、出站 URL 有校�
   const host = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
   const market = readFileSync(new URL('../ts-src/ext-market.ts', import.meta.url), 'utf8');
   assert.ok(host.includes("confirmGate.consume(dChat, danger.key, danger.fingerprint, { kind: 'danger', sourceChatId: dChat })"), '放行前消费确认票要复核并按来源会话/类型匹配');
-  assert.ok(host.includes("confirmGate.ask(dOwner, { ...danger, kind: 'danger', sourceChatId: dChat })"), 'guard 要问确认（固定发主人私聊，票据绑定来源会话）');
+  assert.ok(host.includes("confirmGate.ask(dOwner, { ...danger, kind: 'danger', sourceChatId: dChat, sourceLabel: dSourceLabel })"), 'guard 要问确认（固定发主人私聊，票据绑定来源会话，047 带可信来源展示名）');
+  assert.match(host, /const dSourceLabel = String\(dSp\?\.payload\?\.chat\?\.name \|\| dMine\?\.title \|\| ''\)\.trim\(\)/, '047：危险命令来源展示名取宿主可信字段（payload.chat.name / 会话标题）');
   assert.ok(host.includes('confirmGate.onMessageDetailed(chat.chatId, said, {'), '要处理确认回复（带 c2c/owner 上下文，支持多条编号）');
   assert.ok(host.includes('危险命令确认只在主人私聊'), '非主人私聊/群聊触发直接拒');
   assert.ok(host.includes("op: 'approval.deny'"), '复核失败要写审计');
@@ -307,6 +308,47 @@ test('SSRF：可信主机只跳过 DNS 段校验（fake-ip 代理不再误杀插
     () => assertSafeUrl('ftp://no-such-host.invalid/', { trustedHosts: ['no-such-host.invalid'] }),
     /http/,
   );
+});
+
+test('047 P3-1 确认提示带可信来源：label 清洗截断 / 无 label 退回会话短编号 / 不影响确认编号与批准', () => {
+  assert.equal(sanitizeSourceLabel(' 家庭群\n\t测试\r\n'), '家庭群 测试');
+  assert.equal([...sanitizeSourceLabel('长'.repeat(50))].length, 30, '来源展示名截断 ≤30 字');
+  assert.match(formatAskPrompt('删除系统根目录', 'A3F2', '来自「家庭群」'), /这条命令有风险（删除系统根目录，来自「家庭群」）/);
+
+  let now = 1000;
+  const sent = [];
+  const gate = createConfirmGate({ send: (id, t) => sent.push([id, t]), now: () => now, ttlMs: 5000 });
+  const d = isDangerousCommand('bash', { command: 'rm -rf /' });
+  gate.ask('OWNER', {
+    ...d,
+    sourceChatId: 'GROUP_ABCDEF1234567890',
+    sourceLabel: ' 家庭群\n\t测试\r' + '很长'.repeat(20),
+  });
+  assert.match(sent[0][1], /来自「家庭群 测试/, '提示含清洗后的可信来源名');
+  const cap = /来自「([^」]*)」/.exec(sent[0][1]);
+  assert.ok(cap, '提示必须带来源段');
+  assert.ok([...cap[1]].length <= 30, '来源名截断 ≤30 字');
+  assert.equal(/[\r\n\t]/.test(sent[0][1]), false, '来源不得带入换行/控制字符');
+  assert.match(sent[0][1], /编号 #[0-9A-F]{4}/, '编号格式不变');
+  assert.equal(gate.onMessage('OWNER', '确认'), true, '原「确认」格式仍可批准');
+  assert.equal(
+    gate.consume('OWNER', d.key, d.fingerprint, { kind: 'danger', sourceChatId: 'GROUP_ABCDEF1234567890' }).ok,
+    true,
+    '来源只展示不改变票据绑定',
+  );
+
+  // 无 label：退回来源会话短编号（前 8 位）
+  const sent2 = [];
+  const gate2 = createConfirmGate({ send: (id, t) => sent2.push([id, t]), now: () => now, ttlMs: 5000 });
+  gate2.ask('OWNER', { ...d, sourceChatId: 'GROUP_ABCDEF1234567890' });
+  assert.match(sent2[0][1], /来自会话 GROUP_AB/);
+  assert.equal(sent2[0][1].includes('来自「'), false);
+  // 短编号批准仍可用（多条待确认场景）
+  const r1 = gate2.ask('OWNER', { ...d, key: 'k1', fingerprint: 'fp1', sourceChatId: 'GROUP_ABCDEF1234567890' });
+  const r2 = gate2.ask('OWNER', { ...d, key: 'k2', fingerprint: 'fp2', sourceChatId: 'GROUP_ABCDEF1234567890' });
+  assert.notEqual(r1.id, r2.id);
+  assert.equal(gate2.onMessage('OWNER', `确认 #${r2.id}`), true, '短编号批准仍可用');
+  assert.equal(gate2.onMessage('OWNER', `确认 #${r1.id}`), true);
 });
 
 test('市场：白名单配置翻成 assertSafeUrl 选项（字面 IP 不许进白名单）', () => {

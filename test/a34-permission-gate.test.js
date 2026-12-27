@@ -24,7 +24,7 @@ import {
 import { defaultStore, resolvePolicy } from '../src/capabilities.js';
 import { SUBSCRIPTION_TOOLS } from '../src/subscription-tools.js';
 import { TASK_TOOL_DESCRIPTION } from '../src/delegation-model.js';
-import { TASK_TURN_HINT } from '../src/delegation-tool.js';
+import { TASK_TURN_HINT, TASK_TURN_HINT_KEEP_READ_ONLY, taskTurnHintOf } from '../src/delegation-tool.js';
 import { featureDef } from '../src/features.js';
 import { createTaskTool } from '../src/delegation-tool.js';
 import { estimateToolTokens, TOOL_LOADER_TOKEN_ESTIMATES } from '../src/tool-loader.js';
@@ -306,7 +306,8 @@ test('034-3 默认非强制与强制模式：subagent/subagent_fork 均被收走
 test('034-4 工具描述按实际工具权限区分：非强制短任务直接做 / 强制一律派活且不再说直接做', () => {
   assert.match(TASK_TOOL_DESCRIPTION, /默认非强制委派时/);
   assert.match(TASK_TOOL_DESCRIPTION, /短命令直接自己做，不要派活/);
-  assert.match(TASK_TOOL_DESCRIPTION, /强制委派生效时主会话已无本机\/联网\/MCP 工具/);
+  assert.match(TASK_TOOL_DESCRIPTION, /强制委派生效时主会话默认已无本机\/联网\/MCP 工具/);
+  assert.match(TASK_TOOL_DESCRIPTION, /若开启保留只读工具，仅保留只读探索工具/, '047 P3-2：描述说明保留只读工具时并非无本机工具');
   assert.match(TASK_TOOL_DESCRIPTION, /脚本、文件读写、长命令、多步任务一律用 roost_task 派给后台子会话，不要自己试工具/);
   // 同一份描述里两个分支都带前置条件，不会在任一模式下单独误导
   assert.ok(TASK_TOOL_DESCRIPTION.indexOf('默认非强制委派时') < TASK_TOOL_DESCRIPTION.indexOf('强制委派生效时'));
@@ -316,6 +317,15 @@ test('034-4 工具描述按实际工具权限区分：非强制短任务直接�
   assert.match(TASK_TURN_HINT, /一律用 roost_task start/);
   assert.match(TASK_TURN_HINT, /不要自己尝试调用本机\/联网\/MCP 工具/);
   assert.equal(/直接自己做/.test(TASK_TURN_HINT), false, '强制轮提示不得再说直接自己做');
+
+  // 047 P3-2：按实际权限选择提示（默认无只读 / keepReadOnly 保留只读探索工具）
+  assert.equal(taskTurnHintOf(), TASK_TURN_HINT, '默认按未保留只读处理');
+  assert.equal(taskTurnHintOf({ keepReadOnly: false }), TASK_TURN_HINT, 'keepReadOnly:false 保持原强制提示');
+  assert.equal(taskTurnHintOf({ keepReadOnly: true }), TASK_TURN_HINT_KEEP_READ_ONLY);
+  assert.match(TASK_TURN_HINT_KEEP_READ_ONLY, /只读探索工具/);
+  assert.match(TASK_TURN_HINT_KEEP_READ_ONLY, /写入、命令、联网、MCP 与多步任务仍须用 roost_task start/);
+  assert.equal(/已无本机\/联网\/MCP 工具/.test(TASK_TURN_HINT_KEEP_READ_ONLY), false, '保留只读时不得宣称已无本机/联网/MCP 工具');
+  assert.equal(/不要自己尝试调用本机\/联网\/MCP 工具/.test(TASK_TURN_HINT_KEEP_READ_ONLY), false);
 
   // 描述改动后 token 估算同步（真实定义现场测量一致）
   const def = createTaskTool({ runtime: { checkSupport: () => ({ supported: true }) }, runtimeOf: () => null, cfgOf: () => ({}), actorOf: () => null, guardOf: () => null });

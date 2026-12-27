@@ -151,6 +151,37 @@ export function guestQuietActive(ts, from, to) {
     const cur = d.getHours() * 60 + d.getMinutes();
     return a < b ? cur >= a && cur < b : cur >= a || cur < b;
 }
+/** 单个主人来源展开为列表；函数来源抛错按空处理（容错空/异常） */
+function ownerSourceOf(src) {
+    try {
+        const value = typeof src === 'function' ? src() : src;
+        return Array.isArray(value) ? value : [value];
+    }
+    catch {
+        return [];
+    }
+}
+/** 追加一个主人 id：忽略非字符串/数字、去首尾空白、去空、去重 */
+function addOwnerId(out, raw) {
+    if (typeof raw !== 'string' && typeof raw !== 'number')
+        return;
+    const id = String(raw).trim();
+    if (id && !out.includes(id))
+        out.push(id);
+}
+/**
+ * 汇总主人 openid 集合（047 P2-5）：接受多个来源（数组 / 单值 / 返回它们的函数），
+ * 去首尾空白、去空、去重；单个来源抛错不影响其它来源（容错空/异常）。
+ * 仅用于主人身份豁免（接话判定 / 对外静默），不改变其它权限口径。
+ */
+export function collectOwnerIds(...sources) {
+    const out = [];
+    for (const src of sources) {
+        for (const raw of ownerSourceOf(src))
+            addOwnerId(out, raw);
+    }
+    return out;
+}
 /** 第四参兼容：旧调用传 kind 字符串；需要解析后的主人身份时传 `{ kind, owner, ownerIds, senderId }` */
 function ownerExtraOf(opts) {
     const o = opts || {};
@@ -253,6 +284,21 @@ export function stripAwaitReply(raw) {
 /** noteReplied 的 expect 来源：优先原始模型文本 rawText，缺省回退入参正文 */
 function rawExpectText(info, fallback) {
     return String(info?.rawText ?? fallback);
+}
+/** 049：等待更新的目标场景（显式 sceneId 优先；显式传空串时不回退，避免写错到上一批） */
+function waitSceneIdOf(info, last) {
+    if (info && Object.prototype.hasOwnProperty.call(info, 'sceneId')) {
+        return String(info.sceneId ?? '');
+    }
+    return String(last?.sceneId ?? '');
+}
+/** 049：等待更新的参与者（显式传入优先，其次上一批投递参与者） */
+function waitParticipantsOf(info, last) {
+    if (Array.isArray(info?.participants))
+        return info.participants.map(String);
+    if (Array.isArray(last?.participants))
+        return last.participants;
+    return [];
 }
 /** 主动插话的每小时上限与冷却预算（0 值上限 / 冷却视为不限） */
 function interjectOverBudget(policy, times, now) {
@@ -419,22 +465,99 @@ function recordReplyMode(s, mode, t, oneHourAgo) {
     }
     s.engagedRun = mode === 'engaged' ? (s.engagedRun || 0) + 1 : 0;
 }
-/** 这一批攒着的多条消息合成一次回复：所有 ≤ 当前时刻的 pending 一并消费，并回填场景引擎 */
-function deliverReplyBatch(s, id, pending, ctx) {
-    const { mode, info, t } = ctx;
+/** 049：同一条消息的各别名字段（msgId / messageId / id / eventId） */
+function messageAliasesOf(evt) {
+    return [...new Set([evt?.msgId, evt?.messageId, evt?.id, evt?.eventId]
+            .map((v) => String(v ?? '').trim()).filter(Boolean))];
+}
+/** 049：撤回通知的 ID 是否命中 pending（主 mid 或任一别名） */
+function pendingMatchesId(p, mid) {
+    return String(p.mid ?? '') === mid || (Array.isArray(p.ids) && p.ids.includes(mid));
+}
+/** 049：从 pending 移除被撤回项并收集对应场景 ID，返回移除条数 */
+function dropPendingByMid(s, mid, sceneIds) {
+    const before = s.pending.length;
+    const kept = [];
+    for (const p of s.pending) {
+        if (pendingMatchesId(p, mid)) {
+            if (p.mid)
+                sceneIds.add(String(p.mid));
+            continue;
+        }
+        kept.push(p);
+    }
+    s.pending = kept;
+    return before - kept.length;
+}
+/** 049：从 info 解析批次 pending 标识；未传标识返回 null（旧调用方走时间口径） */
+function pendingIdsOf(info) {
+    if (!info || typeof info !== 'object')
+        return null;
+    if (Array.isArray(info.pendingIds)) {
+        return [...new Set(info.pendingIds.map((v) => String(v ?? '').trim()).filter(Boolean))];
+    }
+    const one = String(info.pendingId ?? '').trim();
+    return one ? [one] : null;
+}
+/** 049：按批次消费 pending（同批多条全部消费，不动期间新到的下一批） */
+function consumePending(s, matched) {
+    if (!matched.length)
+        return;
+    const set = new Set(matched);
+    s.pending = s.pending.filter((p) => !set.has(p));
+}
+/** 列表里某字段去重后的非空字符串 */
+function uniqueField(list, key) {
+    return [...new Set(list.map((p) => String(p?.[key] ?? '')).filter(Boolean))];
+}
+/** 按批次标识挑出本批 pending 与主条；无匹配返回空 */
+function pendingForBatch(s, ids, explicitMode, sceneId) {
+    const set = new Set(ids);
+    const matched = s.pending.filter((p) => set.has(String(p.pid ?? '')));
+    const primary = matched.length ? pickPending(matched, matched, explicitMode, sceneId) : undefined;
+    return { matched, primary };
+}
+/** 旧调用方兼容：按时间口径消费 ≤ now 的 pending */
+function pendingForLegacy(s, t, explicitMode, sceneId) {
+    const due = s.pending.filter((p) => p.at <= t);
+    const primary = pickPending(due, s.pending, explicitMode, sceneId);
     s.pending = s.pending.filter((p) => p.at > t);
-    const scope = id || 'group';
-    const participants = pending.uid ? [pending.uid] : [];
+    return { matched: due, primary };
+}
+/** 049：按批次标识只消费本批 pending；未传标识退回时间口径（旧调用兼容） */
+function selectPending(s, info, ctx) {
+    const { t, explicitMode, sceneId } = ctx;
+    const ids = pendingIdsOf(info);
+    if (!ids)
+        return pendingForLegacy(s, t, explicitMode, sceneId);
+    const picked = pendingForBatch(s, ids, explicitMode, sceneId);
+    consumePending(s, picked.matched);
+    return picked;
+}
+/** 投递场景：sceneId 优先取 info，其次主条，最后同批第一条带 sceneId 的 */
+function deliverySceneIdOf(info, pending, list) {
+    const fromInfo = String(info?.sceneId ?? '');
+    if (fromInfo)
+        return fromInfo;
+    if (pending?.sceneId)
+        return String(pending.sceneId);
+    return String(list.find((p) => p?.sceneId)?.sceneId ?? '');
+}
+/** 这一批攒着的多条消息合成一次回复：按实际批次消费 pending 并回填场景引擎 */
+function deliverReplyBatch(id, list, ctx) {
+    const { mode, info, t, primary } = ctx;
+    const pending = primary || list[0] || {};
+    const uids = uniqueField(list, 'uid');
+    const participants = uids.length ? uids : (pending.uid ? [String(pending.uid)] : []);
     /** 入场景的正文用剥离后的文本；expect 必须从原始模型文本（rawText）解析 */
     const rawSource = String(info?.text ?? '');
-    const text = stripAwaitReply(rawSource);
     const rawText = rawExpectText(info, rawSource);
     return {
         at: t,
-        text,
+        text: stripAwaitReply(rawSource),
         participants,
-        sceneId: info?.sceneId || pending.sceneId,
-        sourceIds: pending.mid ? [pending.mid] : [],
+        sceneId: deliverySceneIdOf(info, pending, list),
+        sourceIds: uniqueField(list, 'mid'),
         mode,
         expect: info?.expect ?? parseAwaitReply(rawText, participants),
     };
@@ -525,6 +648,9 @@ export function createDecider({ cfg, now = () => Date.now(), random = Math.rando
     const state = new Map();
     const scenes = createGroupScenes();
     const recent = [];
+    /** 049：每批回复最终落入的场景与参与者，供后续正文段更新等待信息（不计次） */
+    const lastDelivered = new Map();
+    let pendingSeq = 0;
     function stOf(chatId) {
         let s = state.get(chatId);
         if (!s) {
@@ -695,6 +821,8 @@ export function createDecider({ cfg, now = () => Date.now(), random = Math.rando
         const hasImage = atts.some((a) => a?.type === 'image' || String(a?.contentType ?? '').startsWith('image/'));
         const uid = String(evt?.sender?.openid ?? evt?.sender?.id ?? '');
         const mid = String(evt?.msgId ?? evt?.messageId ?? evt?.id ?? evt?.eventId ?? '');
+        /** 049：同一条消息的各别名字段，撤回按任一 ID 都能清到 pending/场景 */
+        const midAliases = messageAliasesOf(evt);
         const atIds = parsedMentions.atIds;
         const scope = chatId || 'group';
         const pendingSceneIds = s.pending.map((p) => p.sceneId).filter(Boolean);
@@ -770,13 +898,16 @@ export function createDecider({ cfg, now = () => Date.now(), random = Math.rando
         }
         const mode = decision.mode === 'must' || decision.mode === 'engaged' ? decision.mode : 'interject';
         const tier = mode === 'must' ? 'direct' : mode === 'engaged' ? 'continue' : 'interject';
+        const pid = `p${++pendingSeq}`;
         s.pending.push({
+            pid,
             sceneId: scene.sceneId || '',
             mode,
             firstAt: t,
             at: t,
             uid,
             mid,
+            ids: midAliases,
             text,
         });
         if (s.pending.length > 20)
@@ -789,7 +920,33 @@ export function createDecider({ cfg, now = () => Date.now(), random = Math.rando
             delayMs: 0,
             waitMs: Number(scene.waitMs) || 0,
             sceneId: scene.sceneId || '',
+            /** 049：本条 pending 的稳定标识，宿主随事件带入批次按批结算 */
+            pendingId: pid,
         }, kind, tier, chance);
+    }
+    /** 049：后续正文段只更新等待期望（不重复计次、不动 pending） */
+    function updateWait(id, info, t) {
+        const last = lastDelivered.get(id) || {};
+        const sceneId = waitSceneIdOf(info, last);
+        if (!sceneId)
+            return '';
+        const participants = waitParticipantsOf(info, last);
+        const rawSource = String(info?.text ?? '');
+        const expect = info?.expect ?? parseAwaitReply(rawExpectText(info, rawSource), participants);
+        const ok = scenes.setExpect(id || 'group', { sceneId, participants, expect, at: t });
+        return ok ? sceneId : '';
+    }
+    /** 049：投递本批并记下场景落点/参与者，供后续正文段更新等待 */
+    function deliverReply(id, ctx) {
+        const { matched, primary, mode, info, t } = ctx;
+        const list = matched.length ? matched : [primary];
+        const delivered = scenes.deliver(id || 'group', deliverReplyBatch(id, list, { mode, info, t, primary })) || '';
+        const uids = uniqueField(list, 'uid');
+        lastDelivered.set(id, {
+            sceneId: delivered,
+            participants: uids.length ? uids : (primary.uid ? [String(primary.uid)] : []),
+        });
+        return delivered;
     }
     return {
         check,
@@ -817,12 +974,36 @@ export function createDecider({ cfg, now = () => Date.now(), random = Math.rando
                 return;
             if (kind && kind !== 'group')
                 return;
-            stOf(id).engagedUntil = 0;
+            const s = stOf(id);
+            s.engagedUntil = 0;
+            /** 049：退出话题清零连续接话计数，/active 重新加入后不受旧 engagedRun 限制 */
+            s.engagedRun = 0;
+            lastDelivered.delete(id);
             scenes.forgetRoom(id);
             for (let i = recent.length - 1; i >= 0; i -= 1) {
                 if (recent[i].chatId === id)
                     recent.splice(i, 1);
             }
+        },
+        /**
+         * 049：撤回按消息 ID 清理判定器状态：删 pending 中 mid 匹配项，
+         * 并清场景引擎里该消息的 row / expectation / pending trial，返回移除条数。
+         */
+        forgetMessage(chatId, mid) {
+            const id = String(chatId ?? '');
+            const m = String(mid ?? '').trim();
+            if (!id || !m)
+                return 0;
+            const s = state.get(id);
+            const sceneIds = new Set([m]);
+            const removed = s && Array.isArray(s.pending) ? dropPendingByMid(s, m, sceneIds) : 0;
+            for (const one of sceneIds) {
+                try {
+                    scenes.forgetMessage(id || 'group', one);
+                }
+                catch { }
+            }
+            return removed;
         },
         /** 最近判定（决策链可视化）：新的在前，只在内存里，不落盘 */
         recent(limit = 20) {
@@ -840,15 +1021,21 @@ export function createDecider({ cfg, now = () => Date.now(), random = Math.rando
             const id = String(chatId ?? '');
             const s = stOf(id);
             const t = now();
-            const oneHourAgo = t - 3_600_000;
+            /** 049：count:false 只更新等待期望（后续正文段），不重复计次、不消费 pending */
+            if (info?.count === false)
+                return updateWait(id, info, t);
             const explicitMode = normalizeModeOf(info?.mode);
-            const due = s.pending.filter((p) => p.at <= t);
             const sceneId = String(info?.sceneId ?? '');
-            const pending = pickPending(due, s.pending, explicitMode, sceneId);
-            const mode = explicitMode || String(pending?.mode ?? '');
-            recordReplyMode(s, mode, t, oneHourAgo);
-            if (pending)
-                scenes.deliver(id || 'group', deliverReplyBatch(s, id, pending, { mode, info, t }));
+            const picked = selectPending(s, info, { t, explicitMode, sceneId });
+            const mode = explicitMode || String(picked.primary?.mode ?? '');
+            recordReplyMode(s, mode, t, t - 3_600_000);
+            if (!picked.primary)
+                return '';
+            return deliverReply(id, { matched: picked.matched, primary: picked.primary, mode, info, t });
+        },
+        /** 049：独立等待更新入口（等价 noteReplied({ count:false })） */
+        noteWaitUpdate(chatId, info = {}) {
+            return updateWait(String(chatId ?? ''), info, now());
         },
         /**
          * 本轮跳过 / 未实际发送：释放这一批未发送的 pending，**不消费成已回**
@@ -860,8 +1047,16 @@ export function createDecider({ cfg, now = () => Date.now(), random = Math.rando
             const s = stOf(id);
             const t = now();
             const sceneId = String(info?.sceneId ?? '');
+            const ids = pendingIdsOf(info);
             const before = s.pending.length;
-            s.pending = s.pending.filter((p) => p.at > t || (sceneId && p.sceneId !== sceneId));
+            if (ids) {
+                /** 049：按批次标识只释放本批 pending */
+                const set = new Set(ids);
+                s.pending = s.pending.filter((p) => !set.has(String(p.pid ?? '')));
+            }
+            else {
+                s.pending = s.pending.filter((p) => p.at > t || (sceneId && p.sceneId !== sceneId));
+            }
             return before - s.pending.length;
         },
         /** 面板/测试用：当前状态快照 */

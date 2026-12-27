@@ -384,6 +384,46 @@ test('P25 configure：clear persona（全局）回落 default；未知 clear 键
   assert.deepEqual(r.body.touched, ['persona']);
 });
 
+test('P25b configure：clear persona（会话）也回调 onSwitched（cleared + 回落最终人格）', async () => {
+  const store = makeStore({ default: 'x', cat: '猫' });
+  const cfg = makeCfg({ mem: { ...baseCfg(), persona: { current: 'cat', byChat: { g1: 'cat' }, bySender: {}, name: 'n' } } });
+  const { api, switched } = build({ store, cfg });
+
+  const r = await api['session.configure']({ body: { chatId: 'g1', clear: ['persona'] } });
+  assert.equal(r.status, 200);
+  assert.equal(cfg.state.mem.persona.byChat.g1, undefined);
+  assert.deepEqual(switched, [{ id: 'cat', chatId: 'g1', senderId: '', label: 'cat', cleared: true }], '清掉会话覆盖后回落到全局 cat');
+});
+
+test('P25c configure：clear persona（按人/全局）也回调 onSwitched（cleared）', async () => {
+  const store = makeStore({ default: 'x', cat: '猫' });
+  const cfg1 = makeCfg({ mem: { ...baseCfg(), persona: { current: 'default', byChat: {}, bySender: { u1: 'cat' }, name: 'n' } } });
+  const b1 = build({ store, cfg: cfg1 });
+  await b1.api['session.configure']({ body: { senderId: 'u1', clear: ['persona'] } });
+  assert.deepEqual(b1.switched, [{ id: '', chatId: '', senderId: 'u1', label: '默认设定', cleared: true }], '按人清除回调带 cleared，id 空串');
+
+  const cfg2 = makeCfg({ mem: { ...baseCfg(), persona: { current: 'cat', byChat: {}, name: 'n' } } });
+  const b2 = build({ store, cfg: cfg2 });
+  await b2.api['session.configure']({ body: { clear: ['persona'] } });
+  assert.deepEqual(b2.switched, [{ id: 'default', chatId: '', senderId: '', label: 'default', cleared: true }], '全局清除回落 default');
+});
+
+test('P25d configure：clear model 不触发人格回调；wantPersona 与 clear persona 同时给时按最终清除态回调一次', async () => {
+  const store = makeStore({ default: 'x', cat: '猫' });
+  const cfg1 = makeCfg({ mem: { ...baseCfg(), persona: { current: 'default', byChat: { g1: 'cat' }, name: 'n' } } });
+  const b1 = build({ store, cfg: cfg1 });
+  await b1.api['session.configure']({ body: { chatId: 'g1', clear: ['model'] } });
+  assert.deepEqual(b1.switched, [], 'clear model 与人格无关');
+
+  const cfg2 = makeCfg({ mem: { ...baseCfg(), persona: { current: 'default', byChat: {}, name: 'n' } } });
+  const b2 = build({ store, cfg: cfg2 });
+  const r = await b2.api['session.configure']({ body: { chatId: 'g1', persona: 'cat', clear: ['persona'] } });
+  assert.equal(r.status, 200);
+  assert.equal(cfg2.state.mem.persona.byChat.g1, undefined, 'clear 在 persona 写入之后生效');
+  assert.equal(b2.switched.length, 1, '只回调一次，不先报切换再报清除');
+  assert.deepEqual(b2.switched[0], { id: 'default', chatId: 'g1', senderId: '', label: 'default', cleared: true });
+});
+
 test('P26 configure：model 归一后写入；全是未知键时当作清覆盖', async () => {
   const store = makeStore({ default: 'x' });
   const cfg = makeCfg({ mem: baseCfg() });

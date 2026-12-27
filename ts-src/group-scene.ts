@@ -517,11 +517,14 @@ function botJustSpoke(room: Room, input: SceneInput, ctx: ObserveContext): boole
   return botTurn === room.rows.at(-1) && input.at - botTurn.at <= QUIET_COMMENT
 }
 
-function deliveryTargetsOf(sent: Delivery): string[] {
+function deliveryTargetsOf(sent: { participants?: string[] }): string[] {
   return validIds(sent.participants).slice(-MAX_PEOPLE)
 }
 
-function deliveryExpectOf(sent: Delivery, targets: string[]): SceneExpectation | undefined {
+function deliveryExpectOf(
+  sent: { expect?: SceneExpectation },
+  targets: string[],
+): SceneExpectation | undefined {
   if (!sent.expect?.uid || !targets.includes(sent.expect.uid)) return undefined
   return { ...sent.expect }
 }
@@ -995,9 +998,62 @@ export function createGroupScenes() {
       }))
   }
 
+  /** 049：清某场景的等待期望与待采样 trial（撤回消息不再作为【期望回复】依据） */
+  function clearSceneRecallState(room: Room, sceneId: string, removedAts: Set<number>): void {
+    const scene = room.scenes.get(sceneId)
+    const sceneEmpty = !room.rows.some((row) => row.scene === sceneId)
+    if (scene && sceneEmpty) {
+      delete scene.expect
+      delete scene.directBatchAt
+    }
+    clearPendingTrialsAt(room, sceneId, removedAts)
+  }
+
+  function clearPendingTrialsAt(room: Room, sceneId: string, removedAts: Set<number>): void {
+    for (const [uid, trial] of room.pending) {
+      if (trial.scene === sceneId && removedAts.has(trial.at)) room.pending.delete(uid)
+    }
+  }
+
+  /**
+   * 049：撤回按消息 ID 清场景状态：删该消息的 row，必要时清其场景的 expectation /
+   * directBatchAt / 对应 pending trial，避免撤回消息继续作为【期望回复】依据。
+   */
+  function forgetMessage(scope: string, mid: string): number {
+    const room = rooms.get(scope)
+    const id = String(mid ?? '').trim()
+    if (!room || !id) return 0
+    const hit = room.rows.filter((row) => row.mid === id || row.ids.includes(id))
+    if (!hit.length) return 0
+    room.rows = room.rows.filter((row) => !hit.includes(row))
+    const sceneIds = new Set(hit.map((row) => row.scene).filter(Boolean))
+    const removedAts = new Set(hit.map((row) => row.at))
+    for (const sceneId of sceneIds) clearSceneRecallState(room, sceneId, removedAts)
+    return hit.length
+  }
+
+  /** 049：后续正文段更新已投递场景的等待期望（不新增 bot row） */
+  function setExpect(
+    scope: string,
+    sent: { sceneId?: string; participants?: string[]; expect?: SceneExpectation; at?: number },
+  ): string {
+    const room = rooms.get(scope)
+    const scene = room?.scenes.get(String(sent?.sceneId ?? ''))
+    if (!scene) return ''
+    const targets = deliveryTargetsOf(sent)
+    const expect = deliveryExpectOf(sent, targets)
+    if (expect) scene.expect = expect
+    else delete scene.expect
+    const at = Number(sent?.at)
+    if (Number.isFinite(at)) scene.lastBotAt = Math.max(scene.lastBotAt ?? at, at)
+    return scene.id
+  }
+
   return {
     observe,
     deliver,
+    setExpect,
+    forgetMessage,
     context,
     close(scope: string, sceneId: string) {
       const room = rooms.get(scope)

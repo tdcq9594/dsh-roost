@@ -213,7 +213,13 @@ export function forgetInProcess(id, reason = 'unload') {
  * 动作表重建 / 停用 / 卸载 / 重载 / 清缓存时都走这里，避免旧钩子继续否决判定。
  */
 function releaseRecHooks(rec) {
-  if (!rec?.hookOffs || !rec.hookOffs.size) return;
+  if (!rec) return;
+  /** 048：清理时同时封口本次未提交的暂存钩子，晚到的 hooks.on 一律拒绝 */
+  if (rec.pending) {
+    discardPendingHooks(rec.pending);
+    rec.pending = null;
+  }
+  if (!rec.hookOffs || !rec.hookOffs.size) return;
   for (const off of [...rec.hookOffs]) {
     try { off(); } catch { /* 反注册失败不阻塞清理 */ }
   }
@@ -221,31 +227,131 @@ function releaseRecHooks(rec) {
 }
 
 /**
- * 037：交给扩展的 `hooks` 最小 API（绑定扩展 id，注册即记入该实例的清理集合）。
+ * 048（P2-11）：本次构建的钩子暂存区。
+ * `hooks.on` 只登记到这里；工厂成功 resolve 且扩展仍可用后才一次性提交全局注册表。
+ */
+function createPendingHooks() {
+  return { entries: [] as any[], closed: false, aborted: false };
+}
+
+/** 048：丢弃本次待提交钩子（尚未写入全局注册表，只需清空并封口；封口后晚到的 hooks.on 一律拒绝）。 */
+function discardPendingHooks(pending) {
+  if (!pending) return;
+  pending.closed = true;
+  pending.aborted = true;
+  for (const entry of pending.entries) entry.active = false;
+  pending.entries.length = 0;
+}
+
+/** 048：把一条待提交钩子写入全局注册表并登记清理句柄。 */
+function registerPendingEntry(hookRegistry, id, rec, entry) {
+  const r = hookRegistry.register(entry.name, entry.fn, { id, owner: id, token: entry.token });
+  if (!r?.ok) throw new Error(r?.reason || '钩子注册失败');
+  entry.committed = true;
+  entry.registryToken = r.token ?? entry.token;
+  rec.hookOffs = rec.hookOffs || new Set();
+  rec.hookOffs.add(entry.off);
+}
+
+/** 048：提交暂存钩子；任一注册失败回滚本次已插入项，不碰上一代 prevHookOffs。 */
+function commitPendingHooks(hookRegistry, id, rec, pending) {
+  if (!pending) return { ok: true };
+  pending.closed = true;
+  const added = [];
+  try {
+    for (const entry of pending.entries) {
+      if (!entry.active) continue;
+      registerPendingEntry(hookRegistry, id, rec, entry);
+      added.push(entry);
+    }
+    pending.entries.length = 0;
+    return { ok: true };
+  } catch (e) {
+    releaseOffs(added.map((entry) => entry.off));
+    discardPendingHooks(pending);
+    return { ok: false, reason: String((e as any)?.message ?? e) };
+  }
+}
+
+let fallbackHookTokenSeq = 0;
+
+function validateHookFor(hookRegistry, name, fn) {
+  return typeof hookRegistry.validate === 'function'
+    ? hookRegistry.validate(name, fn)
+    : { ok: typeof fn === 'function', reason: '钩子必须是函数' };
+}
+
+function nextHookToken(hookRegistry) {
+  return typeof hookRegistry.allocateToken === 'function'
+    ? hookRegistry.allocateToken()
+    : ++fallbackHookTokenSeq;
+}
+
+/** 048：初始化成功后（或后续动作里）立即注册钩子的兼容路径。 */
+function registerHookNow({ hookRegistry, id, rec, entry, isActive }: any) {
+  if (!isExtActiveNow(isActive, id)) return { ok: false, reason: '扩展已停用或撤回，不能注册钩子' };
+  const r = hookRegistry.register(entry.name, entry.fn, { id, owner: id, token: entry.token });
+  if (!r?.ok) return r || { ok: false, reason: '钩子注册失败' };
+  entry.committed = true;
+  entry.registryToken = r.token ?? entry.token;
+  rec.hookOffs = rec.hookOffs || new Set();
+  rec.hookOffs.add(entry.off);
+  return { ...r, off: entry.off };
+}
+
+/** 048：生成一条钩子的注销句柄（可从暂存区或全局注册表移除本次注册）。 */
+function makeHookOff({ hookRegistry, id, rec, list, entry }: any) {
+  return () => {
+    if (entry.committed) {
+      entry.committed = false;
+      try { hookRegistry.unregister(entry.name, id, entry.registryToken ?? entry.token); } catch { /* 旁路 */ }
+    }
+    entry.active = false;
+    rec.hookOffs?.delete(entry.off);
+    const at = list.indexOf(entry);
+    if (at >= 0) list.splice(at, 1);
+  };
+}
+
+/** 048：构造一条钩子条目（预分配稳定 token，off 可随时撤销）。 */
+function makeHookEntry({ hookRegistry, id, rec, list, hookName, fn }: any) {
+  const entry: any = { name: hookName, fn, token: nextHookToken(hookRegistry), active: true, committed: false };
+  entry.off = makeHookOff({ hookRegistry, id, rec, list, entry });
+  return entry;
+}
+
+/** 048：hooks.on 的实现——工厂期间暂存，初始化成功后（或后续动作里）立即注册。 */
+function hookOn({ hookRegistry, id, rec, pending, list, isActive }: any, name, fn) {
+  if (pending?.aborted) return { ok: false, reason: '扩展初始化失败或已取消，不能再注册钩子' };
+  const spec = validateHookFor(hookRegistry, name, fn);
+  if (!spec?.ok) return spec || { ok: false, reason: '钩子注册失败' };
+  const entry = makeHookEntry({ hookRegistry, id, rec, list, hookName: String(spec.name ?? name), fn });
+  if (pending && !pending.closed) {
+    list.push(entry);
+    return { ok: true, id, token: entry.token, off: entry.off };
+  }
+  return registerHookNow({ hookRegistry, id, rec, entry, isActive });
+}
+
+/**
+ * 037 / 048：交给扩展的 `hooks` 最小 API（绑定扩展 id）。
+ * 工厂执行期间只登记到本次构建的 pending（不直接写全局注册表），
+ * 提交成功后才把 off 句柄记入 rec.hookOffs 由停用/卸载/重载统一反注册。
  * 只有宿主传入 hookRegistry 的进程内扩展才有；脚本与旧调用方不传，参数与改动前一致。
  */
-function makeHooksApi(hookRegistry, id, rec) {
-  if (!hookRegistry || typeof hookRegistry.register !== 'function') return null;
+function makeHooksApi(opts: any) {
+  if (!opts?.hookRegistry || typeof opts.hookRegistry.register !== 'function') return null;
+  const ctx = { ...opts, list: opts.pending?.entries || [] };
   return {
-    /** 注册事件钩子；同 id 重复注册会替换旧钩子。返回 `{ok,id,off}`。 */
-    on(name, fn) {
-      const r = hookRegistry.register(name, fn, { id, owner: id });
-      if (!r?.ok) return r || { ok: false, reason: '钩子注册失败' };
-      const off = () => {
-        try { hookRegistry.unregister(name, id, r.token); } catch { /* 旁路 */ }
-        rec.hookOffs?.delete(off);
-      };
-      rec.hookOffs = rec.hookOffs || new Set();
-      rec.hookOffs.add(off);
-      return { ...r, off };
-    },
+    /** 注册事件钩子；同 id 重复注册会替换旧钩子。返回 `{ok,id,token,off}`。 */
+    on(name, fn) { return hookOn(ctx, name, fn); },
   };
 }
 
 /** 037：动作表工厂的钩子参数（仅进程内扩展、且宿主传了注册表）。 */
-function hookArgsOf(hookRegistry, id, rec, script) {
+function hookArgsOf({ hookRegistry, id, rec, script, pending, isActive }: any) {
   if (!hookRegistry || script === true) return {};
-  return { hooks: makeHooksApi(hookRegistry, id, rec) };
+  return { hooks: makeHooksApi({ hookRegistry, id, rec, pending, isActive }) };
 }
 
 /** 037：快照当前钩子注销句柄，供动作表重建后结算。 */
@@ -256,18 +362,6 @@ function snapshotHookOffs(rec) {
 /** 037：逐个执行钩子注销句柄（异常吞掉，不阻塞其余清理）。 */
 function releaseOffs(offs) {
   for (const off of offs) { try { off(); } catch { /* 旁路 */ } }
-}
-
-/** 037：回滚本次重建中新注册的钩子（不动上一代仍在的句柄）。 */
-function rollbackNewHooks(rec, prevHookOffs) {
-  const fresh = [...(rec.hookOffs || [])].filter((off) => !prevHookOffs.has(off));
-  releaseOffs(fresh);
-}
-
-/** 037：动作表重建结算——成功释放旧句柄，失败回滚本次新注册的钩子。 */
-function settleBuiltHooks(rec, prevHookOffs, ok) {
-  if (ok) { releaseOffs(prevHookOffs); return; }
-  rollbackNewHooks(rec, prevHookOffs);
 }
 
 /** 原地更新扩展持有的 config/secrets/env 引用（删掉的键同步消失）。 */
@@ -297,6 +391,8 @@ function ctxOf(id) {
       scopeGen: 0,
       /** 037：该扩展经 hooks.on 注册的注销句柄（停用/卸载/重载/重建时统一反注册） */
       hookOffs: new Set(),
+      /** 048：正在构建的钩子暂存区（初始化成功才提交，失败/超时/清理时丢弃） */
+      pending: null,
     };
     cache.set(id, c);
   }
@@ -581,6 +677,139 @@ async function ensureWorkerActions({
   return { ok: true };
 }
 
+/** 048：扩展可用性判据安全求值（未注入按可用；判据抛错按不可用）。 */
+function isExtActiveNow(isActive, id) {
+  if (typeof isActive !== 'function') return true;
+  try { return isActive(String(id)) !== false; } catch { return false; }
+}
+
+/** 048：工厂初始化超时归一（非法/非正回落 10 秒）。 */
+function factoryTimeoutOf(v) {
+  const n = Number(v);
+  return n > 0 ? n : 10_000;
+}
+
+/** 048：工厂参数（hooks 在工厂执行期间只暂存，成功后才提交）。 */
+function factoryArgsOf(opts: any) {
+  const { id, rec, scope, log, systemTurn, perms, dataDir, host, hookRegistry, script, pendingHooks, isActive } = opts;
+  return {
+    config: rec.ctx.config,
+    /** 明文密钥只在这个边界内出现：模块跑在宿主进程里，本来就读得到存储文件 */
+    secrets: rec.ctx.secrets,
+    env: rec.ctx.env,
+    log: asLog(log),
+    id,
+    systemTurn,
+    /** U68：追加参数（旧工厂忽略多余实参）；enabled=false 时 scope 为空，不追加键 */
+    ...(scope ? { scope } : {}),
+    /**
+     * **声明过权限才给 `api`**（任务 032）。
+     *
+     * 存量扩展（清单里没有 `permissions`）拿到的工厂参数与改动前**完全一样**，
+     * 一个键都不多 —— 收紧它们的 `ctx.fs` 挡不住任何东西（它们本来就
+     * `import('node:fs')`），只会让在跑的扩展突然报错。
+     *
+     * 脚本形态按声明拼：没声明 `fs:data` 就没有 `api.fs`（`undefined`，
+     * 不是「能用但警告」）。见 `ext-script-perms.js` 的 `buildScriptApi`。
+     */
+    ...(Array.isArray(perms) ? {
+      api: buildScriptApi({ id, perms, dataDir, host, scope }),
+    } : {}),
+    /** 037 / 048：进程内扩展可经 `hooks.on(name, fn)` 注册事件钩子（先暂存，成功才提交） */
+    ...hookArgsOf({ hookRegistry, id, rec, script, pending: pendingHooks, isActive }),
+  };
+}
+
+/** 048：跑工厂并与超时竞争；抛错/非对象/超时统一归一为失败结果。 */
+async function runFactoryOnce(factory, args, timeoutMs) {
+  let timer: any = null;
+  try {
+    return await Promise.race([
+      /**
+       * 先 `.catch` 再参与 race：工厂如果**在超时之后**才抛错，race 已经 settle，
+       * 那个拒绝就没人接了 —— Node 22 会因此把进程带下去。
+       */
+      (async () => {
+        const made = await factory(args);
+        if (!made || typeof made !== 'object') return { ok: false, reason: 'createActions 没返回对象' };
+        return { ok: true, actions: made };
+      })().catch((e) => ({ ok: false, reason: String(e?.message ?? e) })),
+      /**
+       * 工厂卡死（返回永不 settle 的 Promise）会让这个扩展**永久**占着
+       * `building`，之后每次预热和动作都在 await 同一个死 Promise。
+       * 2026-12-04 第二轮对抗测试实测：连续两次预热都卡满超时、动作也卡住。
+       * 定时器不 unref：工厂挂起时它是唯一存活的 handle，Node 22 提前抽空事件循环会
+       * 把等待中的测试判成「Promise 永远 pending」；race settle 后由 finally 清掉。
+       */
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`createActions 超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒没返回`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } catch (e: any) {
+    /** 048：超时等 race reject 也走统一失败路径，必须回滚本次暂存钩子 */
+    return { ok: false, reason: String(e?.message ?? e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 048：构建结算——成功且仍可用才提交钩子并释放上一代；任一失败丢弃本次暂存。 */
+function settleFactoryBuild(opts: any) {
+  const { id, rec, built, pendingHooks, prevHookOffs, buildGen, hookRegistry, isActive } = opts;
+  if (!built?.ok) {
+    discardPendingHooks(pendingHooks);
+    return built;
+  }
+  if (cache.get(id) !== rec) {
+    discardPendingHooks(pendingHooks);
+    return { ok: false, reason: '扩展已卸载或清理，放弃本次初始化' };
+  }
+  if ((rec.gen || 0) !== buildGen) {
+    discardPendingHooks(pendingHooks);
+    return { ok: false, reason: '扩展已卸载或清理，放弃本次初始化' };
+  }
+  if (!isExtActiveNow(isActive, id)) {
+    discardPendingHooks(pendingHooks);
+    return { ok: false, reason: '扩展已停用或撤回，钩子未提交' };
+  }
+  const committed = commitPendingHooks(hookRegistry, id, rec, pendingHooks);
+  if (!committed.ok) {
+    discardPendingHooks(pendingHooks);
+    return { ok: false, reason: `钩子提交失败：${committed.reason}` };
+  }
+  /** 提交成功后才释放上一代仍有效的钩子 */
+  releaseOffs(prevHookOffs);
+  return built;
+}
+
+/** 048：启动一次构建（并发调用共享同一个 Promise），成功提交钩子、失败完整回滚。 */
+function startFactoryBuild(opts: any) {
+  const { id, rec, factory, timeoutMs, ...rest } = opts;
+  /** 037：记下上一代注销句柄；新动作表建成后才释放，失败时上一代仍有效。 */
+  const prevHookOffs = snapshotHookOffs(rec);
+  /** 048（P2-11）：本次构建的钩子先暂存，成功且仍可用才提交 */
+  const pendingHooks = createPendingHooks();
+  rec.pending = pendingHooks;
+  const buildGen = rec.gen || 0;
+  const args = factoryArgsOf({ ...rest, id, rec, pendingHooks });
+  const buildOwner = (async () => {
+    const built = await runFactoryOnce(factory, args, timeoutMs);
+    try {
+      return settleFactoryBuild({ id, rec, built, pendingHooks, prevHookOffs, buildGen, hookRegistry: rest.hookRegistry, isActive: rest.isActive });
+    } finally {
+      if (rec.pending === pendingHooks) rec.pending = null;
+    }
+  })();
+  const tracked = buildOwner.finally(() => {
+    if (rec.building === tracked) rec.building = null;
+  });
+  rec.building = tracked;
+  return tracked;
+}
+
 /**
  * 加载（或复用缓存里的）inprocess 动作表。
  *
@@ -609,6 +838,10 @@ async function ensureActions({
   checkStamp = false,
   /** 037：宿主扩展事件钩子注册表（仅进程内扩展传；不传则工厂参数与旧版完全一致） */
   hookRegistry = null,
+  /** 048：扩展可用性判据（宿主注入：已安装 + 未停用 + 未撤回）；不传按可用处理 */
+  isActive = null,
+  /** 048：工厂初始化超时（毫秒）；默认 10 秒，测试可注入更短值 */
+  factoryTimeoutMs = 10_000,
 }: any) {
   /**
    * 总闸在**最前面**：停用之后连 import 都不做，缓存里已有的也不复用。
@@ -622,6 +855,8 @@ async function ensureActions({
   if (cfg?.scripts?.perScript?.[String(id)]?.disabled === true) {
     return { ok: false, reason: '脚本已停用（面板可重试）' };
   }
+  /** 048（P2-10）：停用 / 撤回 / 已卸载的扩展在预热与注册前直接拒绝 */
+  if (!isExtActiveNow(isActive, id)) return { ok: false, reason: '扩展已停用或撤回，跳过初始化' };
   if (runtime === 'worker') {
     return ensureWorkerActions({
       id, root, entry, config, secrets, env, log, script, perms, dataDir, host,
@@ -668,62 +903,15 @@ async function ensureActions({
      * 扩展里「第一次调用才建客户端」的状态就分裂了（2026-12-04 对抗测试
      * 实测并发场景建了 3 次）。后来者直接等同一个 Promise。
      */
-    if (rec.building) return rec.building;
-    /** 037：记下上一代注销句柄；新动作表建成后才释放，失败则回滚本次新注册的钩子。 */
-    const prevHookOffs = snapshotHookOffs(rec);
-    rec.building = Promise.race([
-      /**
-       * 先 `.catch` 再参与 race：工厂如果**在超时之后**才抛错，race 已经 settle，
-       * 那个拒绝就没人接了 —— Node 22 会因此把进程带下去。
-       */
-      (async () => {
-        const made = await factory({
-          config: rec.ctx.config,
-          /** 明文密钥只在这个边界内出现：模块跑在宿主进程里，本来就读得到存储文件 */
-          secrets: rec.ctx.secrets,
-          env: rec.ctx.env,
-          log: asLog(log),
-          id,
-          systemTurn,
-          /** U68：追加参数（旧工厂忽略多余实参）；enabled=false 时 scope 为空，不追加键 */
-          ...(scope ? { scope } : {}),
-          /**
-           * **声明过权限才给 `api`**（任务 032）。
-           *
-           * 存量扩展（清单里没有 `permissions`）拿到的工厂参数与改动前**完全一样**，
-           * 一个键都不多 —— 收紧它们的 `ctx.fs` 挡不住任何东西（它们本来就
-           * `import('node:fs')`），只会让在跑的扩展突然报错。
-           *
-           * 脚本形态按声明拼：没声明 `fs:data` 就没有 `api.fs`（`undefined`，
-           * 不是「能用但警告」）。见 `ext-script-perms.js` 的 `buildScriptApi`。
-           */
-          ...(Array.isArray(perms) ? {
-            api: buildScriptApi({ id, perms, dataDir, host, scope }),
-          } : {}),
-          /** 037：进程内扩展可经 `hooks.on(name, fn)` 注册事件钩子（仅白名单、同步 fail-open） */
-          ...hookArgsOf(hookRegistry, id, rec, script),
-        });
-        if (!made || typeof made !== 'object') return { ok: false, reason: 'createActions 没返回对象' };
-        return { ok: true, actions: made };
-      })().catch((e) => ({ ok: false, reason: String(e?.message ?? e) })),
-      /**
-       * 工厂卡死（返回永不 settle 的 Promise）会让这个扩展**永久**占着
-       * `building`，之后每次预热和动作都在 await 同一个死 Promise。
-       * 2026-12-04 第二轮对抗测试实测：连续两次预热都卡满超时、动作也卡住。
-       */
-      new Promise((_, reject) => {
-        const t = setTimeout(() => reject(new Error('createActions 超过 10 秒没返回')), 10_000);
-        t.unref?.();
-      }),
-    ]);
-    try {
-      const built = await rec.building;
-      settleBuiltHooks(rec, prevHookOffs, built.ok);
-      if (!built.ok) return built;
-      actions = built.actions;
-    } finally {
-      rec.building = null;
+    if (!rec.building) {
+      startFactoryBuild({
+        id, rec, factory, scope, log, systemTurn, perms, dataDir, host,
+        hookRegistry, script, isActive, timeoutMs: factoryTimeoutOf(factoryTimeoutMs),
+      });
     }
+    const built = await rec.building;
+    if (!built.ok) return built;
+    actions = built.actions;
   }
   rec.stamp = stamp;
   rec.mod = mod;
@@ -954,6 +1142,8 @@ export async function runInProcessAction({
   runtime = 'inprocess',
   /** 037：扩展事件钩子注册表（宿主对进程内扩展传入；脚本不传） */
   hookRegistry = null,
+  /** 048：扩展可用性判据 / 工厂初始化超时（透传给 ensureActions） */
+  isActive = null, factoryTimeoutMs = 10_000,
 }: any = {}) {
   if (!id || !root || !entry) return { handled: false, reason: '缺参数' };
   /** 054：停用护栏（与 ensureActions 同口径，返回 handled:false） */
@@ -968,7 +1158,7 @@ export async function runInProcessAction({
   if (runtime === 'worker') {
     const loaded = await ensureActions({
       id, root, entry, config, secrets, env, log, systemTurn,
-      script, perms, dataDir, host, cfg, runtime, hookRegistry,
+      script, perms, dataDir, host, cfg, runtime, hookRegistry, isActive, factoryTimeoutMs,
     });
     if (!loaded.ok) return { handled: false, reason: loaded.reason };
     const rec = cache.get(id);
@@ -988,7 +1178,7 @@ export async function runInProcessAction({
   }
   const loaded = await ensureActions({
     id, root, entry, config, secrets, env, log, systemTurn,
-    script, perms, dataDir, host, cfg, hookRegistry,
+    script, perms, dataDir, host, cfg, hookRegistry, isActive, factoryTimeoutMs,
   });
   if (!loaded.ok) return { handled: false, reason: loaded.reason };
   const rec = cache.get(id);

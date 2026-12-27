@@ -274,7 +274,10 @@ test('T15b host：deliverNoticeFromRoost 识别撤回 notice → handleRecallNot
   assert.ok(notice.includes('handleRecallNotice(recall)'));
   const handler = between(HOST, 'function handleRecallNotice(notice) {', 'function deliverNoticeFromRoost(data) {', 'handleRecallNotice：');
   assert.ok(handler.includes('recalledStore.add(chatId, mid)'));
-  assert.ok(handler.includes('roostMerger.removePending(chatId, matches)'), 'pending 移除该消息及附件');
+  assert.ok(handler.includes('dropRecalledMessage(chatId, mid, matches)'), 'pending 移除该消息及附件');
+  const dropper = between(HOST, 'function dropRecalledMessage(', 'function handleRecallNotice(', 'dropRecalledMessage：');
+  assert.ok(dropper.includes('roostMerger.removePending(chatId, matches)'), '合并批按该消息移除');
+  assert.ok(dropper.includes('roostDecider.forgetMessage(chatId, mid)'), '判定器按消息 ID 清理待回复状态');
   assert.ok(handler.includes('turnControl.markRevoked(chatId, mid'), 'active 轮标记 revoked');
   assert.ok(handler.includes('buildRecallSteerPrompt(mid)'), '同轮 steer 系统提示（不含原文）');
   assert.ok(handler.includes("kind: 'roost-recall'"));

@@ -211,7 +211,7 @@ import { createDelegationStore } from './delegation-store.js';
 import { createDelegationRuntime, createDelegationLiveVerifier, buildReviewPrompt as buildDelegationReviewPrompt } from './delegation-runtime.js';
 import {
   registerTaskTool, resolveTaskActor, isForcedDelegationActive, planForcedMainDeny,
-  rankOfBucket, TASK_TURN_HINT,
+  rankOfBucket, TASK_TURN_HINT, taskTurnHintOf,
 } from './delegation-tool.js';
 import { createRoundGuard, roundStep, TASK_TOOL_NAME } from './delegation-model.js';
 import { RAW_SUBAGENT_DENY } from './subagent-bridge.js';
@@ -343,14 +343,14 @@ export const SELF_CONFIG_METHODS = new Map([
     desc: '删面板（不可逆，需要 manage scope）', args: ['<panel_id>'],
   }],
 ]);
-import { createMerger, textOf } from './roost-merge.js';
+import { batchOf, createMerger, textOf } from './roost-merge.js';
 import { RETYPE_MS } from './roost-merge.js';
 import { createTurnControl } from './turn-control.js';
 import { classifyIncoming } from './interrupt-policy.js';
 import { createRecalledStore, normalizeRecallNotice, buildRecallSteerPrompt } from './recalled-store.js';
 import { buildSentContextBlock, clampSentWindowSec } from './sent-context.js';
 import { createInboundDedupe } from './inbound-dedupe.js';
-import { createDecider, guestQuietSkip, resolvePolicy as resolveDecidePolicy, responseModeOf, stripAwaitReply } from './roost-decide.js';
+import { createDecider, collectOwnerIds, guestQuietSkip, resolvePolicy as resolveDecidePolicy, responseModeOf, stripAwaitReply } from './roost-decide.js';
 import { createMutes } from './roost-mutes.js';
 import { HOST_COMMANDS, createChatCommands, hostCommandGate, extCommandGate, noteCommandCooldown } from './chat-commands.js';
 import {
@@ -786,7 +786,9 @@ function visionUnseenNotes(dropped: any): string[] {
 
 /** 把入站图片按原始位置分类编号，产出转述计划与未看汇总（失败/不支持的项也保留原始序号） */
 function planVisionEntries(all: any[]) {
-  const entries = all.map((x: any, i: number) => ({ x, no: i + 1, kind: visionEntryKind(x) }));
+  /** 优先用条目上的原始 index（引用图/自身图混排时数组顺序不等于原始顺序），缺省才退回顺序位 */
+  const noOf = (x: any, i: number) => (Number.isInteger(x?.index) && x.index >= 0 ? x.index + 1 : i + 1);
+  const entries = all.map((x: any, i: number) => ({ x, no: noOf(x, i), kind: visionEntryKind(x) }));
   const usableEntries = entries.filter((e: any) => e.kind === 'usable');
   const candidates = usableEntries.map((e: any) => ({ x: e.x, no: e.no, len: String(e.x.data).length }));
   const validVision = (c: any) => c.len > 100 && c.len <= MAX_B64;
@@ -798,14 +800,14 @@ function planVisionEntries(all: any[]) {
   const failed = entries.filter((e: any) => e.kind === 'failed');
   const unsupported = entries.filter((e: any) => e.kind === 'unsupported');
   const badData = entries.filter((e: any) => e.kind === 'invalid');
-  const indices = [
+  const indices = [...new Set([
     ...tooLarge.map((c: any) => c.no),
     ...invalid.map((c: any) => c.no),
     ...overLimit.map((c: any) => c.no),
     ...failed.map((e: any) => e.no),
     ...unsupported.map((e: any) => e.no),
     ...badData.map((e: any) => e.no),
-  ].sort((a: number, b: number) => a - b);
+  ])].sort((a: number, b: number) => a - b);
   const dropped: any = {
     overLimit: overLimit.length,
     tooLarge: tooLarge.length,
@@ -909,7 +911,7 @@ export async function transcribeChatImages({
       mode: 'success',
       images: built.images,
       block: built.block,
-      viewed: sent.map((c: any) => c.no),
+      viewed: [...new Set(sent.map((c: any) => c.no))],
       dropped,
     };
   }
@@ -1017,40 +1019,47 @@ function resetRowOpts(row) {
   };
 }
 
-function mergeSessionKeyEntry(out, key, rawOrigin) {
+function mergeSessionKeyEntry(out, key, rawOrigin, rawKind) {
   if (!key) return;
   const prev = out.get(key);
-  const origin = String(rawOrigin || prev?.originChatId || '');
-  out.set(key, { chatId: key, sessionKey: key, originChatId: origin });
+  out.set(key, {
+    chatId: key, sessionKey: key,
+    originChatId: String(rawOrigin || prev?.originChatId || ''),
+    kind: String(rawKind || prev?.kind || ''),
+  });
+}
+
+function extSwitchNote(label: any, cleared: boolean) {
+  return cleared
+    ? '说话方式刚回到全局设定。回一句确认即可。'
+    : `说话方式刚换成「${label}」，从这一轮起按新的来，别延续之前的语气。`;
 }
 
 /**
  * 扩展 `session.configure` 切人格后的宿主收尾（由 `onSwitched` 调用，独立导出供离线直测真实链路）。
  * `chatId`（personaKey）管 `keywordPick`/`keywordNote` 与 `byChat`，`sessionKey` 管会话重置；两者分离。
- * `deps` = `{ prevCfg, cfg, keywordPick, keywordNote, resolveKeys, switchEnabled, resetSession }`。
+ * `cleared`（可选）：清除人格时写回落到全局/默认的提示；`remember`（可选）：刷新会话人格缓存。
+ * `deps` = `{ prevCfg, cfg, keywordPick, keywordNote, resolveKeys, switchEnabled, resetSession, remember? }`。
  */
-export function runExtPersonaSwitch(deps: any, chatId: any, label: any) {
+export function runExtPersonaSwitch(deps: any, chatId: any, label: any, opts: any = {}) {
   const { prevCfg, cfg, keywordPick, keywordNote, resolveKeys, switchEnabled, resetSession } = deps;
   const cid = String(chatId || '').trim();
   if (!cid) return { target: '' };
   const sk = String(resolveKeys(cid).sessionKey || cid);
+  const cleared = opts?.cleared === true;
   const prevId = pickSessionPersonaId(prevCfg?.persona || cfg.persona, keywordPick, cid, sk);
   deleteMapKeys(keywordPick, [cid, sk]);
-  keywordNote.set(cid, `说话方式刚换成「${label}」，从这一轮起按新的来，别延续之前的语气。`);
+  keywordNote.set(cid, extSwitchNote(label, cleared));
   const nextId = pickSessionPersonaId(cfg.persona, null, cid, sk);
   const target = personaSwitchResetTarget({
     enabled: switchEnabled === true, chatId: cid, sessionKey: sk, prevPersona: prevId, nextPersona: nextId,
   });
   if (target) resetSession(cid, target, [prevId, nextId]);
-  return { personaKey: cid, sessionKey: sk, prevId, nextId, target };
+  if (typeof deps.remember === 'function') deps.remember(sk, nextId);
+  return { personaKey: cid, sessionKey: sk, prevId, nextId, target, cleared };
 }
 
-/**
- * `/personas/by-sender` 改/清后的收尾（与 use/unuse 同一口径，独立导出供离线直测）：
- * 清该会话临时 keywordPick、按最终生效人格在 switchNewSession 开启时重置对应会话。
- * 未带 chatId 时只扫描已登记的会话键，只处理这个发送者生效人格确实变化的会话，不误清无关会话。
- * `deps` = `{ prevCfg, cfg, keywordPick, keywordNote, resolveKeys, sessionBases, switchEnabled, resetSession }`。
- */
+/** 该发送者在指定会话/人格配置下的实际生效人格（bySender > byChat > current，临时选择最高） */
 function senderEffectiveId(job: any) {
   return String(pickPersonaId({
     persona: job.personaCfg || {}, chatId: job.chatId, sessionKey: job.sessionKey, senderId: job.senderId,
@@ -1094,22 +1103,168 @@ function bySenderAffectedOf(job: any) {
   return item;
 }
 
+/** 会话行归并成可判定归属的条目（兼容旧调用只给 sessionBases 字符串列表） */
+function normalizeSessionEntry(row: any) {
+  return typeof row === 'string'
+    ? { chatId: row, sessionKey: row, originChatId: '', kind: '' }
+    : row;
+}
+
+function hasSessionEntryKey(row: any) {
+  return Boolean(row && (row.chatId || row.sessionKey));
+}
+
+function bySenderSessionEntries(deps: any) {
+  const hasRows = typeof deps.sessionEntries === 'function';
+  const rows = hasRows ? (deps.sessionEntries() || []) : (typeof deps.sessionBases === 'function' ? (deps.sessionBases() || []) : []);
+  return rows.map(normalizeSessionEntry).filter(hasSessionEntryKey);
+}
+
+function entryKindExcluded(entry: any) {
+  const kind = String(entry?.kind || '').trim().toLowerCase();
+  return kind === 'group' || kind === 'guild';
+}
+
+function entrySenderIds(base: any, resolved: any, entry: any) {
+  return [base, resolved?.chatId, resolved?.sessionKey, entry?.chatId, entry?.originChatId]
+    .map((x) => String(x || '').trim()).filter(Boolean);
+}
+
+function entrySessionKey(base: any, resolved: any, entry: any) {
+  return String(resolved?.sessionKey || entry?.sessionKey || base || '').trim();
+}
+
+/**
+ * 能否确认这个会话属于该发送者：只认私聊/私信这类可明确对应的键关系；
+ * 群聊 / 频道 / 来源不明的会话一律不直接动（留待发送者下次真实发言再判）。
+ */
+function senderOwnedSessionOf(senderId: any, base: any, resolved: any, entry: any) {
+  const sid = String(senderId || '').trim();
+  if (!sid || entryKindExcluded(entry)) return false;
+  const sk = entrySessionKey(base, resolved, entry);
+  if (sk.startsWith('guild:')) return false;
+  return entrySenderIds(base, resolved, entry).includes(sid) || sk === `dm:${sid}`;
+}
+
+function bySenderMapId(personaCfg: any, sid: string) {
+  const map = personaCfg?.bySender && typeof personaCfg.bySender === 'object' ? personaCfg.bySender : {};
+  return String(map[sid] || '').trim();
+}
+
+function clonePersonaCfg(personaCfg: any) {
+  try { return structuredClone(personaCfg || {}); } catch { return { ...(personaCfg || {}) }; }
+}
+
+/** 未带 chatId 的按人改/清：登记待发送者下次真实发言时再按会话判定 */
+function registerPendingBySenderChange(deps: any, sid: string, id: any) {
+  const pending = deps.pending;
+  if (!pending || typeof pending.set !== 'function') return;
+  if (bySenderMapId(deps.prevCfg?.persona, sid) === bySenderMapId(deps.cfg?.persona, sid)) return;
+  pending.delete(sid);
+  pending.set(sid, {
+    prevPersona: clonePersonaCfg(deps.prevCfg?.persona || deps.cfg?.persona),
+    id: String(id || '').trim(),
+    done: new Set(),
+  });
+  if (pending.size > 300) pending.delete(pending.keys().next().value);
+}
+
+function bySenderExplicitChange(deps: any, sid: string, input: string, explicit: any, id: any, affected: any[], processed: string[]) {
+  const base = explicit.sessionKey || explicit.chatId;
+  const one = bySenderAffectedOf({ deps, base, explicit, senderId: sid, input, id });
+  if (one) affected.push(one);
+  processed.push(String(explicit.chatId || base || '').trim(), String(explicit.sessionKey || base || '').trim());
+}
+
+function bySenderConfirmedChange(deps: any, sid: string, id: any, affected: any[], processed: string[]) {
+  let deferred = 0;
+  for (const entry of bySenderSessionEntries(deps)) {
+    const base = String(entry.sessionKey || entry.chatId || '').trim();
+    if (!base) continue;
+    const resolved = typeof deps.resolveKeys === 'function' ? deps.resolveKeys(base) : { chatId: base, sessionKey: base };
+    if (!senderOwnedSessionOf(sid, base, resolved, entry)) { deferred++; continue; }
+    const one = bySenderAffectedOf({ deps, base, explicit: null, senderId: sid, input: '', id });
+    if (one) affected.push(one);
+    processed.push(String(resolved.chatId || base).trim(), String(resolved.sessionKey || base).trim());
+  }
+  registerPendingBySenderChange(deps, sid, id);
+  return deferred;
+}
+
+function markBySenderProcessed(deps: any, sid: string, keys: string[]) {
+  const rec = deps.pending && typeof deps.pending.get === 'function' ? deps.pending.get(sid) : null;
+  if (!rec) return;
+  if (!rec.done) rec.done = new Set();
+  for (const k of keys.filter(Boolean)) rec.done.add(k);
+}
+
 /**
  * `/personas/by-sender` 改/清后的收尾（与 use/unuse 同一口径，独立导出供离线直测）：
- * 清该会话临时 keywordPick、按最终生效人格在 switchNewSession 开启时重置对应会话。
- * 未带 chatId 时只扫描已登记的会话键，只处理这个发送者生效人格确实变化的会话，不误清无关会话。
- * `deps` = `{ prevCfg, cfg, keywordPick, keywordNote, resolveKeys, sessionBases, switchEnabled, resetSession }`。
+ * 显式带 `chatId` 只处理该会话（036-2a）；未带时只直接处理能确认属于该发送者的私聊/私信会话，
+ * 群聊/频道/来源不明的会话登记待处理，等发送者下次真实发言时按当时生效人格再判，不误清无关会话。
+ * `deps` = `{ prevCfg, cfg, keywordPick, keywordNote, resolveKeys, sessionEntries?, sessionBases?, switchEnabled, resetSession, pending? }`。
  */
 export function runBySenderPersonaChange(deps: any, senderId: any, chatIdInput: any, id: any) {
   const sid = String(senderId || '').trim();
-  if (!sid) return { changed: 0, affected: [] };
+  if (!sid) return { changed: 0, affected: [], deferred: 0 };
   const input = String(chatIdInput || '').trim();
   const explicit = input ? deps.resolveKeys(input) : null;
-  const bases = explicit ? [explicit.sessionKey || explicit.chatId] : (deps.sessionBases() || []);
-  const affected = bases
-    .map((base: any) => bySenderAffectedOf({ deps, base, explicit, senderId: sid, input, id }))
-    .filter(Boolean);
-  return { changed: affected.length, affected };
+  const affected: any[] = [];
+  const processed: string[] = [];
+  const deferred = explicit
+    ? (bySenderExplicitChange(deps, sid, input, explicit, id, affected, processed), 0)
+    : bySenderConfirmedChange(deps, sid, id, affected, processed);
+  markBySenderProcessed(deps, sid, processed);
+  return { changed: affected.length, affected, deferred };
+}
+
+function pendingRecordFor(deps: any, sid: string) {
+  const pending = deps?.pending;
+  if (!sid || !pending || typeof pending.get !== 'function') return null;
+  return pending.get(sid) || null;
+}
+
+function pendingTurnKeys(chatId: any, sessionKey: any) {
+  const cid = String(chatId || '').trim();
+  const sk = String(sessionKey || cid).trim();
+  if (!cid && !sk) return null;
+  return { cid, sk, doneKey: sk || cid };
+}
+
+function pendingDoneAdd(rec: any, doneKey: string) {
+  if (!rec.done) rec.done = new Set();
+  rec.done.add(doneKey);
+  if (rec.done.size > 300) rec.done.delete(rec.done.values().next().value);
+}
+
+function pendingEffectiveId(personaCfg: any, sid: string, cid: string, sk: string, pick: string) {
+  return String(pickPersonaId({
+    persona: personaCfg || {}, chatId: cid, sessionKey: sk, senderId: sid, runtimePick: pick,
+  }) || 'default');
+}
+
+/**
+ * 发送者下次在某个会话真实发言时，处理之前登记未确认的按人改/清：
+ * 比较该会话在旧/新配置下的实际生效人格，确实变化才按开关重置旧/新人格键并只给该会话写提示，
+ * 同时刷新人格缓存；同一发送者同一会话只处理一次（done 去重），未变化不动作。
+ */
+export function runPendingBySenderPersonaForTurn(deps: any, senderId: any, chatId: any, sessionKey: any) {
+  const sid = String(senderId || '').trim();
+  const rec = pendingRecordFor(deps, sid);
+  if (!rec) return { changed: false };
+  const keys = pendingTurnKeys(chatId, sessionKey);
+  if (!keys) return { changed: false };
+  if (rec.done && rec.done.has(keys.doneKey)) return { changed: false, skipped: true };
+  pendingDoneAdd(rec, keys.doneKey);
+  const pick = runtimePickOf(deps.keywordPick, keys.cid, keys.sk);
+  const prevId = pendingEffectiveId(rec.prevPersona, sid, keys.cid, keys.sk, pick);
+  const nextId = pendingEffectiveId(deps.cfg?.persona, sid, keys.cid, keys.sk, pick);
+  if (prevId === nextId) return { changed: false, prevId, nextId };
+  const item = { personaKey: keys.cid, sessionKey: keys.sk, prevId, nextId };
+  resetBySenderChange(deps, item);
+  setNoteForKeys(deps.keywordNote, [keys.cid, keys.sk], bySenderNoteOf(rec.id));
+  if (typeof deps.remember === 'function') deps.remember(keys.sk, nextId);
+  return { changed: true, ...item };
 }
 
 export const name = 'roost';
@@ -1346,6 +1501,22 @@ export function buildBrokerReviewDeps(env: any): any {
     runTurn: (prompt, opts) => e.runTurn(prompt, opts),
     log: e.log,
   };
+}
+
+/**
+ * 048（P2-10）：扩展当前是否可用（已安装 + 未停用 + 未撤回）。
+ * 纯函数导出便于单测；宿主内由 `extActiveOf(id)` 现读注册表 / 令牌记录 / forceDeny。
+ *   · 手写目录没有 `ext:<id>` 记录：按未停用处理（与 `scheduleExtWarm` 既有口径一致）；
+ *   · 记录存在且 `enabled` 判关（含字符串 'false'）：停用；
+ *   · `forceDeny` 含 `mcp__<id>__*`：市场撤回（与 `ext-market.revoke()` 同一规则）。
+ */
+export function extActiveNow({ id, installed = false, clientRec = null, forceDeny = [] }: any = {}) {
+  const key = String(id ?? '').trim();
+  if (!key || !EXT_ID_RE.test(key)) return false;
+  if (!installed) return false;
+  if (clientRec && isOff(clientRec.enabled)) return false;
+  if (Array.isArray(forceDeny) && forceDeny.includes(`mcp__${key}__*`)) return false;
+  return true;
 }
 
 export function apply(ctx) {
@@ -2367,6 +2538,8 @@ export function apply(ctx) {
    * 这个人格说的，属预期行为。
    */
   const personaByChat = new Map();
+  /** 按人改/清人格时未确认归属的会话：senderId → { prevPersona, id, done }，等发送者下次真实发言再判（重启丢失可接受） */
+  const bySenderPersonaPending = new Map();
   /** 5.13：「正在输入」每会话 60 秒最多发一次，别把提示刷成噪音 */
   const typingAt = new Map();
   /**
@@ -2416,7 +2589,7 @@ export function apply(ctx) {
   /** 会话存储行归并成逻辑 sessionKey 视图（人格隔离的 `::p:` 物理行合并，originChatId 一并保留） */
   function logicalSessionEntriesForKeys() {
     const out = new Map();
-    for (const r of sessionsStore.list()) mergeSessionKeyEntry(out, unscopeKey(r.chatId), r.originChatId);
+    for (const r of sessionsStore.list()) mergeSessionKeyEntry(out, unscopeKey(r.chatId), r.originChatId, r.kind);
     return [...out.values()];
   }
   /** 入参给原始 chatId 或 sessionKey 都行，统一解析出 `{ chatId: 人格映射键, sessionKey: 存储/重置键 }` */
@@ -3067,8 +3240,13 @@ export function apply(ctx) {
                 audit({ op: 'approval.deny', note: `danger ${verdictCode}` });
                 return `这条确认已失效（${verdictCode}：安全开关、主人身份或配置在执行前变了），请重新发起。`;
               }
-              /** 确认提示固定私聊 ownerId()（不是当前群 chatId）；票据绑定来源会话与类型 */
-              confirmGate.ask(dOwner, { ...danger, kind: 'danger', sourceChatId: dChat });
+              /**
+               * 确认提示固定私聊 ownerId()（不是当前群 chatId）；票据绑定来源会话与类型。
+               * 047 P3-1：来源展示名只取宿主可信字段（payload.chat.name / 会话标题），
+               * 仅用于提示展示，不参与授权与票据绑定。
+               */
+              const dSourceLabel = String(dSp?.payload?.chat?.name || dMine?.title || '').trim();
+              confirmGate.ask(dOwner, { ...danger, kind: 'danger', sourceChatId: dChat, sourceLabel: dSourceLabel });
               return `需要确认：${danger.reason}。已在主人私聊里问你，回复「确认」后这条命令才执行。`;
             }
             /** 批准放行：不 return，继续落到下方配额段正常扣减 */
@@ -3089,6 +3267,8 @@ export function apply(ctx) {
           const aMine = aSid ? (sessions.list?.() || []).find((x) => x?.sessionId === aSid) : null;
           const aSp = aSid ? speaker.get(aSid) : null;
           const aChat = String(aMine?.chatId || aSp?.payload?.chat?.chatId || '');
+          /** 047 P3-1：来源展示名只取宿主可信字段，仅用于确认提示展示 */
+          const aSourceLabel = String(aSp?.payload?.chat?.name || aMine?.title || '').trim();
           const aOurs = !aSid
             || Boolean(aMine || aSp)
             || /^(?:system:|consolidate)/i.test(aSid)
@@ -3100,6 +3280,7 @@ export function apply(ctx) {
             bucket: aSp?.bucket,
             ours: aOurs,
             chatId: aChat,
+            sourceLabel: aSourceLabel,
             ownerId: ownerId(),
             gate: confirmGate,
             audit,
@@ -3413,6 +3594,17 @@ export function apply(ctx) {
     const fromRoost = String(setup?.roostOwner?.() || '').trim();
     return fromRoost || learnedOwner;
   };
+
+  /**
+   * 全部主人 openid 集合（047 P2-5）：首选主人 ownerId() + 手动别名 ownerAliases +
+   * 框架 `config/bots/*.json` 的 owners[]（setup.roostOwners()，跨 bot 全部主人）。
+   * 只用于主人身份豁免（接话判定 / 对外静默窗口），不改变 ownerAliases 提升或其它权限口径。
+   */
+  const allOwnerIds = () => collectOwnerIds(
+    () => ownerId(),
+    () => (Array.isArray(cfg.ownerAliases) ? cfg.ownerAliases : []),
+    () => (typeof setup?.roostOwners === 'function' ? setup.roostOwners() : []),
+  );
 
   /** 这个 id 是从哪来的（面板要说清楚，不然人以为是自己填的） */
   const ownerFrom = () => {
@@ -5883,19 +6075,26 @@ export function apply(ctx) {
     },
     clearRefs: (ids) => clearByChatRefs(ids),
     onWrite: (info) => { try { stabilityWriteHook?.(info); } catch {} },
-    onSwitched: ({ id, chatId, senderId, label }) => {
+    onSwitched: ({ id, chatId, senderId, label, cleared }) => {
       const prevCfg = extPersonaPrevCfg;
       extPersonaPrevCfg = null;
+      const isCleared = cleared === true;
       /**
        * 三种作用域，提示也要分开：
-       *   · 按人（`senderId`）→ **不注入提示**。提示是按会话投递的，没有
-       *     「只给这个人」的通道；塞进 `switchNote` 会让**所有会话**下一轮都
-       *     看到「说话方式刚换了」，而实际只有那个人变了。
+       *   · 按人（`senderId`）→ 只处理能确认归属的私聊会话/延迟到下次发言，不写全量提示。
        *   · 按会话（`chatId`）→ 那个会话的下一轮一句提示。
        *   · 全局 → 全局提示。
        */
       if (senderId) {
-        addLog('info', 'persona', `扩展给 ${String(senderId).slice(0, 8)}… 指定了专属人格 ${id}`);
+        const aftermath = runBySenderPersonaChange({
+          prevCfg: prevCfg || {}, cfg, keywordPick, keywordNote,
+          resolveKeys: resolveChatKeys, sessionEntries: logicalSessionEntriesForKeys,
+          switchEnabled: cfg.persona?.switchNewSession === true,
+          resetSession: (personaKey, sk, ids) => resetSessionFor(personaKey, sk, ids),
+          pending: bySenderPersonaPending,
+        }, senderId, '', isCleared ? '' : id);
+        for (const it of aftermath.affected) rememberPersonaForSession(it.sessionKey, it.nextId);
+        addLog('info', 'persona', `扩展给 ${String(senderId).slice(0, 8)}… ${isCleared ? '清除了' : '指定了'}专属人格 ${id}`);
         return;
       }
       if (chatId) {
@@ -5908,13 +6107,14 @@ export function apply(ctx) {
           prevCfg: prevCfg || {}, cfg, keywordPick, keywordNote,
           resolveKeys: resolveChatKeys, switchEnabled: cfg.persona?.switchNewSession === true,
           resetSession: (personaKey, sk, ids) => resetSessionFor(personaKey, sk, ids),
-        }, chatId, label);
+          remember: (sk, nextId) => rememberPersonaForSession(sk, nextId),
+        }, chatId, label, { cleared: isCleared });
       } else {
-        switchNote.set(label);
+        switchNote.set(label || 'default');
       }
       addLog('info', 'persona', chatId
-        ? `扩展把群 ${chatId.slice(0, 8)}… 的人格指定为 ${id}`
-        : `扩展把当前人格切换为 ${id}`);
+        ? `扩展把群 ${chatId.slice(0, 8)}… 的人格${isCleared ? '清除为全局设定' : `指定为 ${id}`}`
+        : `扩展把当前人格${isCleared ? '恢复为默认' : `切换为 ${id}`}`);
     },
     log: (m) => log.warn(m),
   });
@@ -9494,8 +9694,8 @@ export function apply(ctx) {
 
   const roostDecider = createDecider({
     cfg: () => cfg,
-    /** 主人豁免：mustMaxPerHour / 对外静默 */
-    ownerIds: () => [ownerId(), ...(Array.isArray(cfg.ownerAliases) ? cfg.ownerAliases : [])],
+    /** 主人豁免：mustMaxPerHour / 对外静默（047 P2-5：含全部框架主人 roostOwners） */
+    ownerIds: () => allOwnerIds(),
     /**
      * 引用判定：这条被引用的消息是不是她自己发的（V2 `quotedBot` 直接判，不再有「最近 8 条」开关）。
      * 数据源是出站动作层的独立归属记录 `isOwnSent`（有界、长于展示用 recent 8 环；
@@ -9725,6 +9925,13 @@ export function apply(ctx) {
           } catch { /* 回执发不出去不影响取消 */ }
         }
         log.debug(`新消息命中任务取消（${inc.cancelId || '唯一活跃任务'}），已吞掉该条消息`);
+        /** 049：被吞掉的消息不会走 deliverBatch，释放本批 pending 避免残留成旧 continuing */
+        try {
+          roostDecider.noteSkipped(keyId, {
+            mode: String(batch?.mode ?? '').trim(),
+            pendingIds: batchPendingIdsOf(batch),
+          });
+        } catch {}
         return true;
       }
       if (inc.kind === 'correction') {
@@ -9783,6 +9990,13 @@ export function apply(ctx) {
         } catch (e) {
           log.warn(`插话工具收紧出错（不影响这一轮）：${e?.message ?? e}`);
         }
+        /** 049：插话成功已接走本批消息，释放 pending（不记回复）避免旧 continuing 残留 */
+        try {
+          roostDecider.noteSkipped(keyId, {
+            mode: String(batch?.mode ?? '').trim(),
+            pendingIds: batchPendingIdsOf(batch),
+          });
+        } catch {}
       }
       return steered;
     },
@@ -9864,16 +10078,25 @@ export function apply(ctx) {
      * 不写日记 / 不进 payload；事件被冻结挂不上时退回浅拷贝，仍不影响其它字段。
      */
     const verdictMode = String(verdict.mode ?? '').trim();
+    const verdictPendingId = String(verdict.pendingId ?? '').trim();
     let queued = evt;
-    if (verdictMode) {
+    /**
+     * 049：本次判定的 pending 标识与 mode 一样以非枚举只读属性挂到入站事件上，
+     * 由 `batchOf()` 汇总进 `batch.pendingIds`，回复/跳过时按实际批次结算。
+     * 不写日记 / 不进 payload；事件被冻结挂不上时退回浅拷贝，仍不影响其它字段。
+     */
+    const attach = (key, value) => {
+      if (!value) return;
       try {
-        Object.defineProperty(evt, 'mode', {
-          value: verdictMode, enumerable: false, writable: false, configurable: true,
+        Object.defineProperty(queued, key, {
+          value, enumerable: false, writable: false, configurable: true,
         });
       } catch {
-        queued = { ...evt, mode: verdictMode };
+        queued = { ...queued, [key]: value };
       }
-    }
+    };
+    attach('mode', verdictMode);
+    attach('pendingId', verdictPendingId);
     roostMerger.add(queued, {
       force: Boolean(verdict.force),
       delayMs: Number(verdict.delayMs) || 0,
@@ -9892,6 +10115,42 @@ export function apply(ctx) {
    * 这里给 `__channel.send`（同进程通道）。`postReply` 已经有这个分支了
    * （扩展投递 `/v1/message` 走的就是它），所以不用改它。
    */
+  /** 049：合并批的 pending 标识去重归一（按实际批次结算用） */
+  function batchPendingIdsOf(batch: any) {
+    const list = Array.isArray(batch?.pendingIds) ? batch.pendingIds : [];
+    return [...new Set(list.map((v: any) => String(v ?? '').trim()).filter(Boolean))];
+  }
+
+  /**
+   * 049：一次成功发送的结算步骤。
+   * 首段成功（任意 seg）计次并交付场景；后续成功正文段只更新等待期望（count:false）。
+   */
+  function batchSendStep(o: any) {
+    const { chatId, batchMode, batchPendingIds, meta, strippedText, rawText, bodyOk } = o;
+    let { replyNoted, batchSceneId } = o;
+    const bodySent = meta?.seg === 'body' && meta?.dryRun !== true;
+    if (!replyNoted) {
+      replyNoted = true;
+      batchSceneId = roostDecider.noteReplied(chatId, {
+        text: strippedText,
+        mode: batchMode,
+        rawText: bodySent && bodyOk ? rawText : '',
+        pendingIds: batchPendingIds,
+      });
+      return { replyNoted, batchSceneId };
+    }
+    if (!bodySent || !bodyOk) return { replyNoted, batchSceneId };
+    roostDecider.noteReplied(chatId, {
+      text: strippedText,
+      mode: batchMode,
+      rawText,
+      count: false,
+      sceneId: batchSceneId,
+      pendingIds: batchPendingIds,
+    });
+    return { replyNoted, batchSceneId };
+  }
+
   async function deliverBatch(batch) {
     /** B3a：已撤回消息不进模型 / 不进引用候选（pending 移除后的兜底过滤） */
     const itemRecalled = (chatId: string, it: any) => recalledStore.hasAny(chatId, [it?.msgId, it?.id, it?.eventId, it?.messageId]);
@@ -9900,23 +10159,17 @@ export function apply(ctx) {
       const kept = batch.items.filter((it: any) => !itemRecalled(rawChatId, it));
       if (!kept.length) {
         log.info(`整批消息已撤回，跳过处理（${rawChatId.slice(0, 8)}）`);
+        try {
+          roostDecider.noteSkipped(rawChatId, {
+            mode: String(batch?.mode ?? '').trim(),
+            pendingIds: batchPendingIdsOf(batch),
+          });
+        } catch {}
         return;
       }
       if (kept.length !== batch.items.length) {
-        const refs = kept.map((it: any, i: number) => ({ n: i + 1, refIdx: String(it?.scene?.msgIdx ?? '') }));
-        batch = {
-          ...batch,
-          items: kept,
-          msg: kept[kept.length - 1],
-          count: kept.length,
-          multi: kept.length > 1,
-          refs,
-          text: kept.length === 1 ? textOf(kept[0]) : kept.map((it: any) => textOf(it)).join('\n'),
-          steerText: kept.map((it: any) => textOf(it)).join('\n'),
-          attachments: kept.flatMap((it: any) => it?.attachments ?? []),
-          elements: kept.flatMap((it: any) => it?.elements ?? []),
-          senders: [...new Set(kept.map((it: any) => it?.sender?.name).filter(Boolean))],
-        };
+        /** 049：撤回过滤后按剩余条目重算整批派生字段（mode/numberedText/pendingIds 等） */
+        batch = { ...batch, ...batchOf(kept) };
       }
     }
     const last = batch?.msg;
@@ -9985,11 +10238,16 @@ export function apply(ctx) {
      * 因为它们用的是别的调用点。
      */
     /**
-     * 本轮真实触发模式（合批取触发条；空串时由 decider 回退 pending 推断）。
-     * 一次回复可能分段/带卡片/带媒体多次触发 onSent，限额只按这一轮结算一次。
+     * 本轮真实触发模式（049：合批取整批最高优先级 must > engaged > interject；
+     * 空串时由 decider 回退 pending 推断）。
+     * 一次回复可能分段/带卡片/带媒体多次触发 onSent：限额只按首次成功结算一次，
+     * 后续成功正文段只更新等待期望。
      */
     const batchMode = String(batch?.mode ?? '').trim();
+    /** 049：本批 pending 标识（按实际批次结算，避免误清下一批） */
+    const batchPendingIds = batchPendingIdsOf(batch);
     let replyNoted = false;
+    let batchSceneId = '';
     const send = async (text, extra) => {
       /** 原始模型文本（未剥离 `<await-reply>`）只用于成功发送后解析等待状态 */
       const rawText = String(extra?.rawText ?? text ?? '');
@@ -10035,15 +10293,14 @@ export function apply(ctx) {
          * 拿不到就是空串 → 走默认额度，不会误给高配额。
          */
         bucket: turnBucket.get(chatId) || '',
-        /** 真的发出去了才记：按本轮真实模式只结算一次；等待状态只认真实正文发送 */
+        /** 049：首次成功发送结算一次（计次 + 场景 deliver/expect）；后续成功正文段只更新等待期望 */
         onSent: (meta) => {
-          if (replyNoted) return;
-          replyNoted = true;
-          roostDecider.noteReplied(chatId, {
-            text: strippedText,
-            mode: batchMode,
-            rawText: meta?.seg === 'body' && meta?.dryRun !== true && bodyOk ? rawText : '',
+          const next = batchSendStep({
+            chatId, batchMode, batchPendingIds, replyNoted, batchSceneId,
+            meta, strippedText, rawText, bodyOk,
           });
+          replyNoted = next.replyNoted;
+          batchSceneId = next.batchSceneId;
         },
         /** `<<quote:>>` 留空时的兜底索引；不写标记时完全用不到 */
         replyTo: String(last?.replyTo ?? ''),
@@ -10064,7 +10321,11 @@ export function apply(ctx) {
       if (wantQuote && !r?.sent) quoteSpent = false;
       /** 跳过 / 空回复 / 发送失败：本轮没真发出去，释放未发送 pending，不扣额度也不进连聊 */
       if (r?.sent !== true && !replyNoted) {
-        try { roostDecider.noteSkipped(chatId, { mode: batchMode }); } catch {}
+        /** 049：qq_send 分段失败可能重试成功，pending 留到轮末兜底释放；其余路径立即释放 */
+        const isQqSend = String(extra?.requestId ?? '').startsWith('qs-');
+        if (!isQqSend) {
+          try { roostDecider.noteSkipped(chatId, { mode: batchMode, pendingIds: batchPendingIds }); } catch {}
+        }
       }
       return r;
     };
@@ -10077,6 +10338,14 @@ export function apply(ctx) {
      */
     const merged = { ...last, attachments: batch.attachments, elements: batch.elements };
     const payload = await buildFromRoost(merged, { send });
+    /**
+     * 049：轮末兜底释放本批未结算 pending（qq_send 首段失败后重试成功仍能按批交付场景；
+     * 整轮都没发成功时由 handleTurn finally 释放，不留旧 continuing）。
+     */
+    (payload as any).__settleRoostBatch = () => {
+      if (replyNoted) { return; }
+      try { roostDecider.noteSkipped(chatId, { mode: batchMode, pendingIds: batchPendingIds }); } catch {}
+    };
     /**
      * 订阅中心 S2b：入站引用消息 ID 透传到 payload（`roost-payload` 不产这个字段）。
      * 供本轮触发判定（引用播报 → 挂三工具）与系统提示里的「引用来源提示」读取；
@@ -10183,9 +10452,7 @@ export function apply(ctx) {
      */
     const quietBucket = bucketOf(payload);
     const quietSenderId = String(payload?.sender?.id ?? '').trim();
-    const quietOwnerIds = [ownerId(), ...aliases]
-      .map((x) => String(x ?? '').trim())
-      .filter(Boolean);
+    const quietOwnerIds = allOwnerIds();
     const quietIsOwner = quietBucket === 'owner'
       || (quietSenderId !== '' && quietOwnerIds.includes(quietSenderId));
     const quiet = guestQuietSkip(
@@ -10196,6 +10463,7 @@ export function apply(ctx) {
     );
     if (quiet.skip) {
       log.info(`外接消息不接（${quiet.reason}）：${String(payload?.text ?? '').slice(0, 30)}`);
+      try { roostDecider.noteSkipped(chatId, { mode: batchMode, pendingIds: batchPendingIds }); } catch {}
       return;
     }
     onInbound(payload);
@@ -10213,6 +10481,15 @@ export function apply(ctx) {
    *   · active 轮 `turns.steer` 追加系统提示（**不含原文**；可保持沉默）；
    *   · 设 2s 重打窗口（同用户下一条消息合并等待取 RETYPE_MS）。
    */
+  /** 049：撤回时同步移除合并批与判定器 pending / 场景 expectation */
+  function dropRecalledMessage(chatId: string, mid: string, matches: any) {
+    let removed = 0;
+    let forgotten = 0;
+    try { removed = roostMerger.removePending(chatId, matches); } catch {}
+    try { forgotten = roostDecider.forgetMessage(chatId, mid); } catch {}
+    return { removed, forgotten };
+  }
+
   function handleRecallNotice(notice: any) {
     const chatId = String(notice?.chatId ?? '').trim();
     const mid = String(notice?.messageId ?? '').trim();
@@ -10223,10 +10500,8 @@ export function apply(ctx) {
       const id = String(mid);
       return [x?.msgId, x?.id, x?.eventId, x?.messageId].some((v) => String(v ?? '') === id);
     };
-    let removed = 0;
-    try {
-      removed = roostMerger.removePending(chatId, matches);
-    } catch {}
+    /** 049：同步清合并批与判定器 pending / 场景 expectation，避免撤回消息继续触发连聊或等待 */
+    const { removed, forgotten } = dropRecalledMessage(chatId, mid, matches);
     try {
       recallWindows.set(chatId, { userId, until: Date.now() + RETYPE_MS });
       roostMerger.holdForRetype(chatId);
@@ -10265,7 +10540,7 @@ export function apply(ctx) {
         } catch { /* 撤回提示插不进去不影响遗忘与过滤 */ }
       }
     }
-    log.info(`收到撤回通知：${chatId.slice(0, 8)} 消息 ${mid.slice(0, 12)}（pending 移除 ${removed} 条）`);
+    log.info(`收到撤回通知：${chatId.slice(0, 8)} 消息 ${mid.slice(0, 12)}（pending 移除 ${removed} 条，判定器清理 ${forgotten} 条）`);
     return true;
   }
 
@@ -10495,6 +10770,23 @@ export function apply(ctx) {
     /** 下一轮要重新套模型：不清会以为「已经套过了」，新会话拿不到模型 */
     for (const sid of sids) { modelApplied.delete(sid); modelFailed.delete(sid); }
     return { had: liveRows.length > 0 };
+  }
+
+  /**
+   * 发送者真实发言进入轮次准备时，补做之前按人改/清人格留下的未确认会话收尾。
+   * 包在独立函数里：handleTurn 只多一行调用，不把分支复杂度堆进主轮。
+   */
+  function flushBySenderPersonaPendingForTurn(chat: any) {
+    try {
+      runPendingBySenderPersonaForTurn({
+        pending: bySenderPersonaPending, cfg, keywordPick, keywordNote,
+        switchEnabled: cfg.persona?.switchNewSession === true,
+        resetSession: (personaKey, sk, ids) => resetSessionFor(personaKey, sk, ids),
+        remember: rememberPersonaForSession,
+      }, chat?.senderId, chat?.chatId, chat?.sessionKey);
+    } catch (e) {
+      log.debug(`按人切人格延迟收尾跳过：${e?.message ?? e}`);
+    }
   }
 
   /**
@@ -10889,6 +11181,8 @@ export function apply(ctx) {
         runtime: 'inprocess',
         /** 037：懒建动作表时同样交出钩子注册表（与预热同一份） */
         hookRegistry: extHookRegistry,
+        /** 048：懒建动作表同样受启用/撤回门控 */
+        isActive: extActiveOf,
         log: (m) => log.warn(`[ext:${extId}] ${m}`),
       });
       if (!run?.handled) return void await done(false, '', run?.reason || '这个命令没有实现');
@@ -11149,6 +11443,8 @@ export function apply(ctx) {
         runtime: 'inprocess',
         /** 037：懒建动作表时同样交出钩子注册表（与预热同一份） */
         hookRegistry: extHookRegistry,
+        /** 048：懒建动作表同样受启用/撤回门控 */
+        isActive: extActiveOf,
         log: (m) => log.warn(`[ext:${extId}] ${m}`),
       });
       if (!run?.handled) return void await done(false, null, run?.reason || '这个动作没有实现');
@@ -14116,7 +14412,21 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
   }
 
   const joinExtContexts = createExtContextJoiner({
-    listOf: () => extRegistry.list(),
+    /** 048（P2-10）：停用 / 撤回 / 已卸载扩展不注入上下文、不踢预热（一次快照判据，避免逐条重读盘） */
+    listOf: () => {
+      const list = extRegistry.list();
+      const snap: any = { installedIds: new Set(list.map((x) => x.id)) };
+      try {
+        if (typeof extClientStore.list === 'function') {
+          snap.clientsById = new Map((extClientStore.list() || []).map((c) => [String(c?.id ?? ''), c]));
+        }
+      } catch { /* 快照失败回退逐条 get */ }
+      try {
+        const fd = capStore?.get?.()?.forceDeny;
+        if (Array.isArray(fd)) snap.forceDeny = fd;
+      } catch { /* 读不到按空 forceDeny */ }
+      return list.filter((x) => extActiveOf(x.id, snap));
+    },
     readContext: readInProcessContext,
     isWarm: isInProcessWarm,
     onCold: (ext) => scheduleExtWarm(ext),
@@ -14146,12 +14456,47 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
   const extHealth = createExtHealth();
 
   /**
+   * 048（P2-10）：统一「扩展当前可用」判据。
+   * 每次现读注册表 / `ext:<id>` 令牌记录 / `capStore.forceDeny`，停用与撤回立即生效。
+   */
+  function extActiveOf(id, snap: any = null) {
+    const key = String(id ?? '').trim();
+    let installed = false;
+    if (snap?.installedIds && typeof snap.installedIds.has === 'function') {
+      installed = snap.installedIds.has(key);
+    } else {
+      try { installed = extRegistry.list().some((x) => x.id === key); } catch { installed = false; }
+    }
+    let rec: any = null;
+    if (snap?.clientsById && typeof snap.clientsById.get === 'function') {
+      rec = snap.clientsById.get(`ext:${key}`) ?? null;
+    } else {
+      try { rec = extClientStore.get(`ext:${key}`); } catch { rec = null; }
+    }
+    let forceDeny: any[] = [];
+    if (Array.isArray(snap?.forceDeny)) {
+      forceDeny = snap.forceDeny;
+    } else {
+      try {
+        const fd = capStore?.get?.()?.forceDeny;
+        if (Array.isArray(fd)) forceDeny = fd;
+      } catch { forceDeny = []; }
+    }
+    return extActiveNow({ id: key, installed, clientRec: rec, forceDeny });
+  }
+
+  /**
    * 踢一次异步预热。失败只记 debug 日志，绝不往上抛——
    * 一个扩展写坏不该让她的正常回话变成报错。
    */
   function scheduleExtWarm(ext) {
     const id = ext.id;
     if (warming.has(id)) return;
+    /** 048（P2-10）：停用 / 撤回 / 已卸载的扩展直接跳过（不写退避、不占 warming） */
+    if (!extActiveOf(id)) {
+      log.debug(`扩展 ${id} 已停用或撤回，跳过预热`);
+      return;
+    }
     /**
      * U52：先查扩展间依赖（纯逻辑在 `ext-requires`）。
      *
@@ -14217,6 +14562,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       cfg,
       /** 037：扩展激活预热时把钩子注册表交给工厂，扩展可经 hooks.on 注册 group/decide */
       hookRegistry: extHookRegistry,
+      /** 048（P2-10/P2-11）：初始化前与提交钩子前都检查启用/撤回状态 */
+      isActive: extActiveOf,
       log: (m) => log.debug(`扩展 ${id} 预热：${m}`),
     })
       .then((r) => {
@@ -16646,6 +16993,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       }
     }
 
+    flushBySenderPersonaPendingForTurn(chat);
     try {
       const pid = String(personas.resolve(chat.chatId, personaCfgFor(chat))?.id || '');
       personaByChat.set(chat.sessionKey, pid);
@@ -17265,9 +17613,11 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
 
       /**
        * 170 / 027：强制委派主轮短提示（仅显式 forceDelegate:true 的 forced 轮注入；
-       * 默认非强制轮不注入，避免缓存抖动与「啥都派」，靠 roost_task 工具描述按需引导）
+       * 默认非强制轮不注入，避免缓存抖动与「啥都派」，靠 roost_task 工具描述按需引导）。
+       * 047 P3-2：按实际权限选择默认强制提示（未保留只读）或保留只读版本
+       * （taskTurnHintOf），keepReadOnly 时不再误称「已无本机/联网/MCP 工具」。
        */
-      if (delegationTurn.forced) text = `${TASK_TURN_HINT}\n\n${text}`;
+      if (delegationTurn.forced) text = `${taskTurnHintOf(delegationTurn) || TASK_TURN_HINT}\n\n${text}`;
 
       /**
        * 上次收在哪（第 1 条：对话收尾）。
@@ -17823,6 +18173,10 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /** U34 批 3：清掉本轮 AbortController（同引用才删，避免误删下一轮） */
       try {
         if (turnAborts.get(tcKey) === turnAbort) turnAborts.delete(tcKey);
+      } catch {}
+      /** 049：轮末兜底释放本批未结算 pending（qq_send 失败重试/整轮未发成功） */
+      try {
+        (payload as any).__settleRoostBatch?.();
       } catch {}
       /**
        * 照 aurabot 的 release()：这一轮（含回话落盘）真的结束了，
@@ -20287,6 +20641,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
                     runtime: 'inprocess',
                     /** 037：面板动作懒建动作表时同样交出钩子注册表（与预热同一份） */
                     hookRegistry: extHookRegistry,
+                    /** 048：面板动作懒建动作表同样受启用/撤回门控 */
+                    isActive: extActiveOf,
                     /** 扩展侧按函数用；宿主内部是对象，这一层必须换掉 */
                     log: (m) => log.warn?.(m),
                   });
@@ -29289,9 +29645,10 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         /** 指定或清除后按最终人格收尾：清临时选择、同步人格缓存、按开关重置对应会话 */
         const aftermath = runBySenderPersonaChange({
           prevCfg, cfg, keywordPick, keywordNote,
-          resolveKeys: resolveChatKeys, sessionBases: logicalSessionBases,
+          resolveKeys: resolveChatKeys, sessionEntries: logicalSessionEntriesForKeys,
           switchEnabled: cfg.persona?.switchNewSession === true,
           resetSession: (personaKey, sk, ids) => resetSessionFor(personaKey, sk, ids),
+          pending: bySenderPersonaPending,
         }, senderId, chatIdInput, id);
         for (const it of aftermath.affected) rememberPersonaForSession(it.sessionKey, it.nextId);
         return send(res, 200, {

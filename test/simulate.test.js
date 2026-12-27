@@ -10,7 +10,7 @@ const cfgBase = {
   roostHost: {
     decide: {
       _schema: 2,
-      policy: { ...DEFAULT_POLICY, interjectChance: 0.22 },
+      policy: { ...DEFAULT_POLICY, interjectChance: 0.22, quietHours: [0, 0] },
       triggers: { private: true, mention: true, quote: true, name: true, poke: false },
       responseMode: 'chat',
       ignoreWords: ['/'],
@@ -156,6 +156,49 @@ test('新建模拟实例没有历史：cooling 恒 false，delayMs 0', () => {
   const d = r.steps.find((s) => s.layer === 'decide');
   assert.equal(d.detail.cooling, false);
   assert.equal(d.detail.delayMs, 0);
+});
+
+/** 固定静默时段夹具：只改 policy.quietHours，其余与 cfgBase 一致（不依赖墙上时钟）。 */
+function runGroupSim(quietHours, now) {
+  const cfg = {
+    ...cfgBase,
+    roostHost: {
+      ...cfgBase.roostHost,
+      decide: {
+        ...cfgBase.roostHost.decide,
+        policy: { ...cfgBase.roostHost.decide.policy, quietHours },
+      },
+    },
+  };
+  const r = simulate({
+    input: { text: '今天好热', kind: 'group', mentioned: false },
+    cfg,
+    random: 0.5,
+    now,
+  });
+  return { r, d: r.steps.find((s) => s.layer === 'decide') };
+}
+
+test('静默时段：本地凌晨 3:30 固定 now 下 [1,8) 拦截，[0,0] 回到本次旁听', () => {
+  const now = new Date(2026, 0, 1, 3, 30).getTime();
+  const on = runGroupSim([1, 8], now);
+  assert.equal(on.d.ok, false);
+  assert.equal(on.d.reason, '静默时段');
+  assert.match(on.r.summary, /静默时段/);
+  assert.equal(on.r.verdict, 'silent');
+
+  const off = runGroupSim([0, 0], now);
+  assert.equal(off.d.ok, false);
+  assert.equal(off.d.reason, '本次旁听');
+  assert.equal(off.d.detail.chance, 0.22);
+  assert.doesNotMatch(off.r.summary, /静默时段/);
+});
+
+test('静默时段：跨零点 [23,2) 在本地 0:30 也命中', () => {
+  const now = new Date(2026, 0, 1, 0, 30).getTime();
+  const { d } = runGroupSim([23, 2], now);
+  assert.equal(d.ok, false);
+  assert.equal(d.reason, '静默时段');
 });
 
 test('summary 是给顶栏看的一句话，不回时要带原因', () => {

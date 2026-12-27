@@ -88,6 +88,15 @@ test('guestQuietSkip：reason 里带出窗口，排障时能直接看到是哪�
   assert.match(v.reason, /22:00–07:00/);
 });
 
+test('047 P2-5：第二位框架主人（ownerIds 第二人）窗口内豁免；unknown 非主人仍拦', () => {
+  const owners = ['OWNER1', 'OWNER2'];
+  assert.equal(guestQuietSkip(at(23), QUIET, 'member', { kind: 'group', ownerIds: owners, senderId: 'OWNER2' }).skip, false, '第二位框架主人豁免');
+  assert.equal(guestQuietSkip(at(23), QUIET, 'unknown', { kind: 'group', ownerIds: owners, senderId: 'OWNER2' }).skip, false, '解析失败但命中主人列表也豁免');
+  assert.equal(guestQuietSkip(at(23), QUIET, 'unknown', { kind: 'group', ownerIds: owners, senderId: 'GUEST' }).skip, true, 'unknown 非主人仍拦');
+  assert.equal(guestQuietSkip(at(23), QUIET, 'member', { kind: 'group', ownerIds: owners, senderId: 'GUEST' }).skip, true, '普通成员仍拦');
+  assert.equal(guestQuietSkip(at(23), QUIET, 'owner', { kind: 'group', ownerIds: [], senderId: 'OTHER' }).skip, false, 'bucket=owner 仍豁免');
+});
+
 test('guestQuietSkip：resolveGroupPolicy 读出全局 policy 的对外静默窗口；覆写只认 4 键', () => {
   const cfg = {
     roostHost: {

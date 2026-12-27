@@ -334,6 +334,21 @@ export function skipInboundImagePrepare({ buf, mime = '', maxBytes = MAX_BYTES }
 }
 
 /**
+ * 图片下载最终失败的原因：重试过记 `download`（日志里计入「已重试」），
+ * 首轮确定性失败（404/403 等）记 `error`（不混进重试统计）。
+ */
+function downloadFailReason(retried: boolean): string {
+  return retried ? 'download' : 'error';
+}
+
+/** 某候选图一个条目都没产出时补一条失败占位；已有条目（成功/失败/不支持/多段部分成功）不重复补 */
+function ensureImagePlaceholder(out: any[], before: number, cand: any, url: string): void {
+  if (out.length === before) {
+    out.push({ index: cand.index, from: cand.from, url, failed: true, reason: 'error' });
+  }
+}
+
+/**
  * 造 payload 工厂。
  *
  * @param {object} o
@@ -672,7 +687,10 @@ export function createPayloadBuilder({
     for (let i = 0; i < cands.length; i++) {
       const cand = cands[i];
       const url = cand.url;
+      /** 该候选是否已有条目（成功/失败/不支持）：多段部分成功时不再重复补占位 */
+      const before = out.length;
       let saved = false;
+      let retried = false;
       let buf = null;
       let declared = '';
       let downloaded = false;
@@ -713,6 +731,7 @@ export function createPayloadBuilder({
             const retry = again() && RETRY_STATUS.has(status);
             log(`图片下载失败（HTTP ${status}，第 ${attempt}/${IMAGE_TRIES} 次）${retry ? '，稍后重试' : ''}`);
             if (!retry) break;
+            retried = true;
             await wait();
             continue;
           }
@@ -723,6 +742,7 @@ export function createPayloadBuilder({
           /** fetch 抛错 / arrayBuffer 中途断流，都算可恢复的网络问题 */
           log(`图片下载出错（第 ${attempt}/${IMAGE_TRIES} 次）：${e?.message ?? e}${again() ? '，稍后重试' : ''}`);
           if (!again()) break;
+          retried = true;
           await wait();
         }
       }
@@ -739,6 +759,8 @@ export function createPayloadBuilder({
         }
       }
       if (!downloaded || !buf) {
+        /** 失败也留占位：后续图的原始序号不因前面失败而前移 */
+        out.push({ index: cand.index, from: cand.from, url, failed: true, reason: downloadFailReason(retried) });
         failed += 1;
         continue;
       }
@@ -852,6 +874,8 @@ export function createPayloadBuilder({
         log(`图片预处理出错（${e?.message ?? e}），跳过这一张`);
         out.push({ index: cand.index, from: cand.from, url, failed: true, reason: 'error' });
       }
+      /** 非图片/无可用分段等没产出任何条目的路径统一补失败占位 */
+      ensureImagePlaceholder(out, before, cand, url);
       if (!saved) failed += 1;
     }
     if (failed) {

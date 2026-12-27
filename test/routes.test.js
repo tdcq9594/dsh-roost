@@ -2178,7 +2178,7 @@ test('路由：宿主没有 ctx.llm 时清单给一句人话，不是 500', asyn
  * 断言返回 6 层、私聊会回、群里没 @ 不回、响应里带假身份清单。
  */
 test('路由：/simulate/run 跑通六层，私聊会回、群里没 @ 不回', async () => {
-  const { call, off } = await bootHost({ roostHost: { decide: { _schema: 2, policy: { proactiveEnabled: false } } } });
+  const { call, off } = await bootHost({ roostHost: { decide: { _schema: 2, policy: { proactiveEnabled: false, quietHours: [0, 0] } } } });
 
   const c2c = await call('/simulate/run', { method: 'POST', body: { text: '在吗', kind: 'c2c' } });
   assert.equal(c2c.status, 200);
