@@ -22,6 +22,8 @@ import {
   planForcedMainDeny,
   registerTaskTool,
   TASK_TURN_HINT,
+  TASK_TURN_HINT_KEEP_READ_ONLY,
+  taskTurnHintOf,
 } from '../src/delegation-tool.js';
 import { TASK_TOOL_DESCRIPTION } from '../src/delegation-model.js';
 import { featureDef } from '../src/features.js';
@@ -269,28 +271,34 @@ test('027-4 hint 注入：仅 forced 轮注入 TASK_TURN_HINT；默认非强制�
   for (const [label, src] of [['ts-src/host.ts', HOST_TS], ['src/host.js', HOST_JS]]) {
     const hits = src.match(/TASK_TURN_HINT/g) || [];
     assert.ok(hits.length <= 3, `${label}: TASK_TURN_HINT 仅应出现在 import/注释/注入点（实际 ${hits.length}）`);
-    const m = src.match(/if \(delegationTurn\.forced\)\s*\{?\s*text = `\$\{TASK_TURN_HINT\}\\n\\n\$\{text\}`;?\s*\}?/);
-    assert.ok(m, `${label}: 找不到 forced 守卫的 TASK_TURN_HINT 注入语句`);
-    // 用真实注入语句跑 forced=false / true 两种轮次
+    const m = src.match(/if \(delegationTurn\.forced\)\s*\{?\s*text = `\$\{taskTurnHintOf\(delegationTurn\) \|\| TASK_TURN_HINT\}\\n\\n\$\{text\}`;?\s*\}?/);
+    assert.ok(m, `${label}: 找不到 forced 守卫的 taskTurnHintOf 注入语句`);
+    // 用真实注入语句跑 forced=false / true 两种轮次（047 P3-2：按 keepReadOnly 选提示）
     const stmt = m[0];
-    const run = (forced, text = '原话') => {
-      const fn = new Function('delegationTurn', 'TASK_TURN_HINT', 'text', `${stmt}\nreturn text;`);
-      return fn({ forced }, TASK_TURN_HINT, text);
+    const run = (turn, text = '原话') => {
+      const fn = new Function('delegationTurn', 'taskTurnHintOf', 'TASK_TURN_HINT', 'text', `${stmt}\nreturn text;`);
+      return fn(turn, taskTurnHintOf, TASK_TURN_HINT, text);
     };
-    assert.equal(run(false), '原话', `${label}: 非强制轮不得注入 hint`);
-    assert.equal(run(true), `${TASK_TURN_HINT}\n\n原话`, `${label}: 强制轮仍按原样注入 hint`);
+    assert.equal(run({ forced: false, keepReadOnly: false }), '原话', `${label}: 非强制轮不得注入 hint`);
+    assert.equal(run({ forced: false, keepReadOnly: true }), '原话', `${label}: 非强制轮即使 keepReadOnly 也不得注入 hint`);
+    assert.equal(run({ forced: true, keepReadOnly: false }), `${TASK_TURN_HINT}\n\n原话`, `${label}: 强制轮仍按原样注入 hint`);
+    assert.equal(run({ forced: true, keepReadOnly: true }), `${TASK_TURN_HINT_KEEP_READ_ONLY}\n\n原话`, `${label}: 保留只读时注入只读准确提示`);
   }
   assert.ok(TASK_TURN_HINT.includes('roost_task') && TASK_TURN_HINT.includes('结束本轮'));
   assert.match(TASK_TURN_HINT, /主会话已无本机\/联网\/MCP 工具/, '034：强制轮提示明确主会话已无本机/联网/MCP 工具');
   assert.match(TASK_TURN_HINT, /一律用 roost_task/, '034：强制轮要求脚本/文件/长命令/多步任务一律派活');
   assert.equal(/直接自己做/.test(TASK_TURN_HINT), false, '034：强制轮提示不得再说短任务直接自己做');
+  assert.equal(/已无本机\/联网\/MCP 工具/.test(TASK_TURN_HINT_KEEP_READ_ONLY), false, '047：保留只读时不得宣称无本机工具');
+  assert.match(TASK_TURN_HINT_KEEP_READ_ONLY, /只读探索工具/);
+  assert.match(TASK_TURN_HINT_KEEP_READ_ONLY, /仍须用 roost_task start/);
 });
 
 test('027-4 工具描述 / 功能项 / 面板 / 文档同步为长任务按需语义', () => {
   assert.match(TASK_TOOL_DESCRIPTION, /后台长任务工具/);
   assert.match(TASK_TOOL_DESCRIPTION, /耗时较长/);
   assert.match(TASK_TOOL_DESCRIPTION, /直接自己做/);
-  assert.match(TASK_TOOL_DESCRIPTION, /强制委派生效时主会话已无本机\/联网\/MCP 工具/, '034：描述同时给出强制委派语义，避免强制轮被旧文案误导');
+  assert.match(TASK_TOOL_DESCRIPTION, /强制委派生效时主会话默认已无本机\/联网\/MCP 工具/, '034/047：描述同时给出强制委派语义，避免强制轮被旧文案误导');
+  assert.match(TASK_TOOL_DESCRIPTION, /若开启保留只读工具，仅保留只读探索工具/, '047：描述区分保留只读工具的情况');
   assert.match(TASK_TOOL_DESCRIPTION, /一律用 roost_task 派给后台子会话/);
   for (const a of ['start', 'status', 'steer', 'cancel', 'resume', 'retry', 'accept', 'rework']) {
     assert.ok(TASK_TOOL_DESCRIPTION.includes(a), `描述保留 action ${a}`);

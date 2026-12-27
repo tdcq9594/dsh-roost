@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 
 import {
   createDecider, decideGroupReply, groupBudgetReason, groupBurstReached,
-  guestQuietSkip, parseMentions, DEFAULT_POLICY,
+  guestQuietSkip, parseMentions, DEFAULT_POLICY, collectOwnerIds,
 } from '../src/roost-decide.js';
 import { createActionRunner } from '../src/outbound-actions.js';
 
@@ -127,6 +127,73 @@ test('038-2：guestQuietSkip 第四参对象带主人身份（别名 / 主号）
   );
   assert.equal(guestQuietSkip(at(12), QUIET, 'member', { kind: 'group', ownerIds: owners, senderId: 'ALIAS' }).skip, false);
   assert.equal(guestQuietSkip(at(23), QUIET, 'member', { kind: 'c2c', ownerIds: owners, senderId: 'GUEST' }).skip, false);
+});
+
+/* ------------------------------------------------------------------ */
+/* 2b. 047 P2-5：全部框架主人（roostOwners 第二人）+ 角色解析顺序        */
+/* ------------------------------------------------------------------ */
+
+test('047-2 collectOwnerIds：多来源汇总、去空白去重、异常来源容错', () => {
+  const ids = collectOwnerIds(
+    () => 'OWNER1',
+    () => ['ALIAS', ' OWNER1 ', '', null, 42],
+    () => ['OWNER2', '  '],
+    () => { throw new Error('roostOwners 读盘失败'); },
+    null,
+    undefined,
+  );
+  assert.deepEqual(ids, ['OWNER1', 'ALIAS', '42', 'OWNER2']);
+  assert.deepEqual(collectOwnerIds(), []);
+  assert.deepEqual(collectOwnerIds('', [], () => { throw new Error('x'); }), []);
+});
+
+test('047-2 第二位框架主人静默窗口内 check 放行；普通成员 / unknown 解析失败仍拒', () => {
+  const QUIET = { guestQuietFrom: '22:00', guestQuietTo: '07:00' };
+  const at = (h) => new Date(2026, 10, 19, h, 0, 0).getTime();
+  const owners = collectOwnerIds(() => 'OWNER1', () => ['ALIAS'], () => ['OWNER1', 'OWNER2']);
+  assert.deepEqual(owners, ['OWNER1', 'ALIAS', 'OWNER2']);
+  const cfg = decideCfg(QUIET);
+  const d = mk(cfg, { now: () => at(23), ownerIds: () => owners });
+
+  const second = d.check(group('G', { msgId: 'q1', sender: { openid: 'OWNER2', name: '二主人' }, content: '叫她', mentioned: true }));
+  assert.equal(second.go, true, '第二位框架主人（roostOwners 第二人）窗口内不得被拒');
+  assert.notEqual(second.reason, '对外静默窗口');
+  assert.equal(second.mode, 'must');
+
+  const alias = d.check(group('G', { msgId: 'q2', sender: { openid: 'ALIAS', name: '别名' }, content: '叫她', mentioned: true }));
+  assert.equal(alias.go, true, 'ownerAliases 仍豁免');
+
+  const guest = d.check(group('G', { msgId: 'q3', sender: { openid: 'GUEST', name: '群友' }, content: '叫她', mentioned: true }));
+  assert.equal(guest.go, false, '普通成员仍拦');
+  assert.equal(guest.reason, '对外静默窗口');
+
+  const unknown = d.check(group('G', {
+    msgId: 'q4', sender: { openid: 'UNKNOWN_USER', bucket: 'unknown', name: '未知' }, content: '叫她', mentioned: true,
+  }));
+  assert.equal(unknown.go, false, 'roles.resolve 失败/unknown 的非主人不得误放行');
+  assert.equal(unknown.reason, '对外静默窗口');
+
+  // check() 同步入口已带 bucket==='owner' 时仍直接豁免（即使不在 ownerIds 列表）
+  const bucketOwner = d.check(group('G', {
+    msgId: 'q5', sender: { openid: 'FRAMEWORK_OWNER', bucket: 'owner', name: '框架主人' }, content: '叫她', mentioned: true,
+  }));
+  assert.equal(bucketOwner.go, true, '已解析 bucket=owner 的发送者仍豁免');
+
+  // guestQuietSkip 同口径：第二主人豁免 / unknown 非主人拦
+  assert.equal(guestQuietSkip(at(23), QUIET, 'member', { kind: 'group', ownerIds: owners, senderId: 'OWNER2' }).skip, false);
+  assert.equal(guestQuietSkip(at(23), QUIET, 'unknown', { kind: 'group', ownerIds: owners, senderId: 'GUEST' }).skip, true);
+  assert.equal(guestQuietSkip(at(23), QUIET, 'unknown', { kind: 'group', ownerIds: owners, senderId: 'OWNER2' }).skip, false);
+});
+
+test('047-2 host 接线：createDecider ownerIds 与静默早退均汇总 ownerId + ownerAliases + roostOwners', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
+  assert.match(src, /const allOwnerIds = \(\) => collectOwnerIds\(/, 'host 汇总主人集合 helper');
+  assert.match(src, /setup\?\.roostOwners/, '纳入全部框架主人（roostOwners）');
+  assert.match(src, /ownerIds: \(\) => allOwnerIds\(\)/, 'createDecider ownerIds 使用完整主人集合');
+  assert.match(src, /const quietOwnerIds = allOwnerIds\(\)/, '静默早退使用完整主人集合');
+  assert.match(src, /Array\.isArray\(cfg\.ownerAliases\) \? cfg\.ownerAliases : \[\]/, 'ownerAliases 仍参与汇总');
+  assert.match(src, /payload\.sender\.bucket = 'owner'/, 'ownerAliases 提升逻辑保留');
 });
 
 /* ------------------------------------------------------------------ */

@@ -32,6 +32,17 @@ export const ALWAYS_DENY_MAIN = Object.freeze([
 export const TASK_TURN_HINT = '【后台任务·强制委派】主会话已无本机/联网/MCP 工具：脚本、文件读写、长命令、多步任务一律用 roost_task start 派给后台子会话，不要自己尝试调用本机/联网/MCP 工具；'
     + '先用一句普通回复告诉用户已安排，goal 只传必要目标、材料与验收标准；接单成功或失败都结束本轮，不轮询、不重派、不换工具试探；'
     + '闲聊和能直接回答的问题不要派活。宿主不支持时会自动退回直接处理。';
+/**
+ * 强制委派 + 保留只读探索工具（keepReadOnly=true）时的主轮短提示（047 P3-2）：
+ * 不得再宣称「已无本机工具」，只说明保留只读、写入/命令/联网/MCP/多步仍须派活。
+ */
+export const TASK_TURN_HINT_KEEP_READ_ONLY = '【后台任务·强制委派】主会话只保留只读探索工具（读文件/列目录/搜索等）：写入、命令、联网、MCP 与多步任务仍须用 roost_task start 派给后台子会话，不要自己尝试写文件、跑命令或调用联网/MCP 工具；'
+    + '先用一句普通回复告诉用户已安排，goal 只传必要目标、材料与验收标准；接单成功或失败都结束本轮，不轮询、不重派、不换工具试探；'
+    + '闲聊和能直接回答的问题不要派活。宿主不支持时会自动退回直接处理。';
+/** 按本轮实际权限选择强制委派提示（仅 forced 轮注入；默认非强制轮不注入） */
+export function taskTurnHintOf(turn = {}) {
+    return turn?.keepReadOnly === true ? TASK_TURN_HINT_KEEP_READ_ONLY : TASK_TURN_HINT;
+}
 export const TASK_TOOL_OUTPUT = {
     schema: { type: 'object', additionalProperties: true },
     render: (_args, value) => [{

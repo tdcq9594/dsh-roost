@@ -888,6 +888,30 @@ function cleanText(v: unknown): string {
   return String(v ?? '').trim();
 }
 
+/** 确认提示里的来源展示名：清洗控制字符/换行、折叠空白、截断 ≤30 字（只用于展示，不参与授权） */
+export function sanitizeSourceLabel(v: unknown): string {
+  const s = String(v ?? '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return [...s].slice(0, 30).join('');
+}
+
+/** 来源会话短编号：取非空来源 chatId 的前 8 位（兜底展示，不参与授权） */
+function shortSourceId(v: unknown): string {
+  return String(v ?? '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim()
+    .slice(0, 8);
+}
+
+/** 确认提示来源后缀：可信 label 优先，缺失时退回「来自会话 短id」 */
+function sourceNoteOf(sourceLabel: string, sourceChatId: string): string {
+  if (sourceLabel) return `来自「${sourceLabel}」`;
+  const shortId = shortSourceId(sourceChatId);
+  return shortId ? `来自会话 ${shortId}` : '';
+}
+
 function normalizeAskInput(danger: any) {
   const d = danger || {};
   return {
@@ -896,11 +920,18 @@ function normalizeAskInput(danger: any) {
     kind: String(d.kind || 'danger'),
     reason: String(d.reason || '危险操作'),
     sourceChatId: cleanText(d.sourceChatId),
+    sourceLabel: sanitizeSourceLabel(d.sourceLabel),
   };
 }
 
-function askPromptText(reason: string, id: string): string {
-  return `这条命令有风险（${reason}），要我执行就回复「确认」（编号 #${id}）；有多条待确认时请回复「确认 #${id}」；5 分钟内有效，只放这一次。`;
+/** 确认提示文案（来源仅展示，不改变确认编号/票据校验） */
+export function formatAskPrompt(reason: string, id: string, sourceNote = ''): string {
+  const src = sourceNote ? `，${sourceNote}` : '';
+  return `这条命令有风险（${reason}${src}），要我执行就回复「确认」（编号 #${id}）；有多条待确认时请回复「确认 #${id}」；5 分钟内有效，只放这一次。`;
+}
+
+function askPromptText(reason: string, id: string, sourceNote = ''): string {
+  return formatAskPrompt(reason, id, sourceNote);
 }
 
 function ticketFpMatches(ticket: any, wantFp: string): boolean {
@@ -1015,7 +1046,7 @@ export function createConfirmGate({
 
   function ask(chatId, danger) {
     const slot = String(chatId);
-    const { key, fp, kind, reason, sourceChatId } = normalizeAskInput(danger);
+    const { key, fp, kind, reason, sourceChatId, sourceLabel } = normalizeAskInput(danger);
     /** 来源会话缺省按槽位兼容旧调用；跨群/跨类型各自独立，绝不合并去重 */
     const source = sourceChatId || slot;
     const list = prune(pending, slot);
@@ -1039,7 +1070,7 @@ export function createConfirmGate({
       list.push(rec);
       pending.set(slot, list);
     }
-    send(slot, askPromptText(reason, rec.id));
+    send(slot, askPromptText(reason, rec.id, sourceNoteOf(sourceLabel, source)));
     return { id: rec.id };
   }
 
@@ -1268,7 +1299,9 @@ export function adminFileConfirmApplies({ cfg, name, bucket, ours }: any = {}) {
  * 文案与审计只带工具名与路径 basename（脱敏/截断），绝不带文件内容原文或完整敏感路径。
  */
 /** 发管理员文件确认提示并返回给模型的待确认文案（失败也返回拒绝文案） */
-function askAdminFileConfirm({ gate, owner, sourceChatId, key, label, fingerprint, warn, audit }: any): string {
+function askAdminFileConfirm({ gate, owner, sourceChatId, key, label, fingerprint, warn, audit, sourceLabel = '' }: any): string {
+  const safeSource = sanitizeSourceLabel(sourceLabel);
+  const sourceNote = sourceNoteOf(safeSource, sourceChatId);
   let ticket: any;
   try {
     ticket = gate.ask(owner, {
@@ -1277,6 +1310,7 @@ function askAdminFileConfirm({ gate, owner, sourceChatId, key, label, fingerprin
       fingerprint,
       kind: 'adminFile',
       sourceChatId,
+      sourceLabel: safeSource,
     });
   } catch (e: any) {
     try { warn(`管理员文件确认提示发送失败（${e?.message || e}）：${key}`); } catch {}
@@ -1284,7 +1318,8 @@ function askAdminFileConfirm({ gate, owner, sourceChatId, key, label, fingerprin
     return `已拒绝：管理员请求修改文件（${label}），确认请求发不出去。`;
   }
   const idNote = ticket?.id ? `（编号 #${ticket.id}）` : '';
-  return `需要确认：管理员请求修改文件（${label}）${idNote}。已在主人私聊里问你，回复「确认」后这条操作才执行。`;
+  const srcNote = sourceNote ? `，${sourceNote}` : '';
+  return `需要确认：管理员请求修改文件（${label}${srcNote}）${idNote}。已在主人私聊里问你，回复「确认」后这条操作才执行。`;
 }
 
 /** 管理员文件写入的来源会话：发起写入的会话 chatId（可能是群）；缺省回落 owner 兼容旧直接调用 */
@@ -1293,7 +1328,7 @@ function adminFileSourceOf(chatId: unknown, owner: string): string {
 }
 
 export function decideAdminFileWrite({
-  name, args, tools = [], ownerId = '', chatId = '', askable = false,
+  name, args, tools = [], ownerId = '', chatId = '', askable = false, sourceLabel = '',
   gate, audit = () => {}, warn = () => {},
 }: any = {}) {
   const tool = String(name ?? '').trim().toLowerCase();
@@ -1330,7 +1365,7 @@ export function decideAdminFileWrite({
     return `已拒绝：管理员请求修改文件（${label}），但当前会话没有可回确认的主人私聊窗口。`;
   }
 
-  return askAdminFileConfirm({ gate, owner, sourceChatId, key, label, fingerprint, warn, audit });
+  return askAdminFileConfirm({ gate, owner, sourceChatId, key, label, fingerprint, warn, audit, sourceLabel });
 }
 
 /**
@@ -1339,7 +1374,7 @@ export function decideAdminFileWrite({
  * `result === undefined` 表示本次已获准放行，字符串则是要给模型的拒绝/待确认文案。
  */
 export function runAdminFileConfirmGuard({
-  cfg, name, args, bucket, ours, chatId = '', ownerId = '',
+  cfg, name, args, bucket, ours, chatId = '', ownerId = '', sourceLabel = '',
   gate, audit = () => {}, warn = () => {},
 }: any = {}) {
   if (!adminFileConfirmApplies({ cfg, name, bucket, ours })) return { handled: false };
@@ -1352,6 +1387,7 @@ export function runAdminFileConfirmGuard({
     tools: cfg?.security?.adminFileConfirm?.tools,
     ownerId: owner,
     chatId: cid,
+    sourceLabel,
     askable,
     gate,
     audit,

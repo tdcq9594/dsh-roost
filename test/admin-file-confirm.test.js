@@ -332,6 +332,47 @@ test('不可问会话（无主人 / 伪地址或非 c2c 可问判据不成立）
   assert.equal(gate.hasPending('owner-A'), false);
 });
 
+test('047 P3-1 管理员文件确认提示带可信来源：label 清洗截断 / 无 label 退回会话短编号 / 批准流程不变', () => {
+  const state = freshState();
+  const { gate, sent } = makeGate(state);
+  const dirtyLabel = ' 家庭群\n\t' + '长'.repeat(40);
+  const out = decideAdminFileWrite({
+    name: 'write',
+    args: { path: 'a.txt', content: 'x' },
+    ownerId: state.owner,
+    askable: true,
+    gate,
+    chatId: 'GROUP_ABCDEF1234567890',
+    sourceLabel: dirtyLabel,
+  });
+  assert.match(out, /需要确认：管理员请求修改文件（write a\.txt，来自「家庭群 长/);
+  const cap = /来自「([^」]*)」/.exec(out);
+  assert.ok(cap, '返回文案含来源段');
+  assert.ok([...cap[1]].length <= 30, '来源名截断 ≤30 字');
+  assert.equal(/[\r\n\t]/.test(out), false, '来源不得带入换行/控制符');
+  assert.match(sent[0].text, /来自「家庭群 长/, '主人私聊提示也带来源');
+  assert.equal(/[\r\n\t]/.test(sent[0].text), false);
+  assert.equal(confirmAsOwner(gate, state), true, '原「确认」批准流程不变');
+  assert.equal(decideAdminFileWrite({
+    name: 'write', args: { path: 'a.txt', content: 'x' }, ownerId: state.owner, askable: true, gate,
+    chatId: 'GROUP_ABCDEF1234567890', sourceLabel: dirtyLabel,
+  }), undefined, '同指纹放行一次不变');
+
+  const state2 = freshState();
+  const { gate: gate2, sent: sent2 } = makeGate(state2);
+  const out2 = decideAdminFileWrite({
+    name: 'write',
+    args: { path: 'b.txt', content: 'y' },
+    ownerId: state2.owner,
+    askable: true,
+    gate: gate2,
+    chatId: 'GROUP_ABCDEF1234567890',
+  });
+  assert.match(out2, /来自会话 GROUP_AB/, '无 label 时退回来源会话短编号');
+  assert.match(sent2[0].text, /来自会话 GROUP_AB/);
+  assert.equal(confirmAsOwner(gate2, state2), true);
+});
+
 test('接线：host guard 在危险命令分支之后、quota 早退之前调用管理员文件分支', () => {
   const host = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
   const dangerAt = host.search(/if \(cfg\.security\?\.dangerousConfirm !== false && isCommandTool\(name\)\)/);
@@ -340,10 +381,14 @@ test('接线：host guard 在危险命令分支之后、quota 早退之前调用
   assert.ok(dangerAt > 0, '危险命令分支锚点');
   assert.ok(adminAt > dangerAt, '管理员文件分支必须在危险命令分支之后');
   assert.ok(quotaAt > adminAt, '管理员文件分支必须在 quota 早退之前');
-  const block = host.slice(adminAt - 600, adminAt + 700);
+  const condAt = host.indexOf('if (cfg.security?.adminFileConfirm?.enabled === true && !confirmPassed)');
+  assert.ok(condAt > dangerAt && condAt < adminAt, '管理员文件分支入口条件锚点');
+  const block = host.slice(condAt, adminAt + 700);
   assert.match(block, /if \(cfg\.security\?\.adminFileConfirm\?\.enabled === true && !confirmPassed\)/, '默认关：非显式开启整段跳过');
   assert.match(block, /speaker\.get\(aSid\)/, '只按当前会话说话人判 admin 档');
   assert.match(block, /agentV1\.list\?\.\(\) \|\| \[\]\)\.some/, '会话归属复用 Roost 判据（非 Roost 交回 DSH）');
+  assert.match(block, /const aSourceLabel = String\(aSp\?\.payload\?\.chat\?\.name \|\| aMine\?\.title \|\| ''\)\.trim\(\)/, '047：来源展示名取宿主可信字段');
+  assert.match(block, /sourceLabel: aSourceLabel,/, '047：来源展示名传入 guard');
   assert.match(block, /gate: confirmGate/, '复用 confirmGate');
   assert.match(block, /audit,/, '失败要写审计');
   assert.match(block, /if \(afcRes\.handled\) \{/, '拦截/待确认/批准统一进分支');

@@ -211,7 +211,7 @@ import { createDelegationStore } from './delegation-store.js';
 import { createDelegationRuntime, createDelegationLiveVerifier, buildReviewPrompt as buildDelegationReviewPrompt } from './delegation-runtime.js';
 import {
   registerTaskTool, resolveTaskActor, isForcedDelegationActive, planForcedMainDeny,
-  rankOfBucket, TASK_TURN_HINT,
+  rankOfBucket, TASK_TURN_HINT, taskTurnHintOf,
 } from './delegation-tool.js';
 import { createRoundGuard, roundStep, TASK_TOOL_NAME } from './delegation-model.js';
 import { RAW_SUBAGENT_DENY } from './subagent-bridge.js';
@@ -350,7 +350,7 @@ import { classifyIncoming } from './interrupt-policy.js';
 import { createRecalledStore, normalizeRecallNotice, buildRecallSteerPrompt } from './recalled-store.js';
 import { buildSentContextBlock, clampSentWindowSec } from './sent-context.js';
 import { createInboundDedupe } from './inbound-dedupe.js';
-import { createDecider, guestQuietSkip, resolvePolicy as resolveDecidePolicy, responseModeOf, stripAwaitReply } from './roost-decide.js';
+import { createDecider, collectOwnerIds, guestQuietSkip, resolvePolicy as resolveDecidePolicy, responseModeOf, stripAwaitReply } from './roost-decide.js';
 import { createMutes } from './roost-mutes.js';
 import { HOST_COMMANDS, createChatCommands, hostCommandGate, extCommandGate, noteCommandCooldown } from './chat-commands.js';
 import {
@@ -3224,8 +3224,13 @@ export function apply(ctx) {
                 audit({ op: 'approval.deny', note: `danger ${verdictCode}` });
                 return `这条确认已失效（${verdictCode}：安全开关、主人身份或配置在执行前变了），请重新发起。`;
               }
-              /** 确认提示固定私聊 ownerId()（不是当前群 chatId）；票据绑定来源会话与类型 */
-              confirmGate.ask(dOwner, { ...danger, kind: 'danger', sourceChatId: dChat });
+              /**
+               * 确认提示固定私聊 ownerId()（不是当前群 chatId）；票据绑定来源会话与类型。
+               * 047 P3-1：来源展示名只取宿主可信字段（payload.chat.name / 会话标题），
+               * 仅用于提示展示，不参与授权与票据绑定。
+               */
+              const dSourceLabel = String(dSp?.payload?.chat?.name || dMine?.title || '').trim();
+              confirmGate.ask(dOwner, { ...danger, kind: 'danger', sourceChatId: dChat, sourceLabel: dSourceLabel });
               return `需要确认：${danger.reason}。已在主人私聊里问你，回复「确认」后这条命令才执行。`;
             }
             /** 批准放行：不 return，继续落到下方配额段正常扣减 */
@@ -3246,6 +3251,8 @@ export function apply(ctx) {
           const aMine = aSid ? (sessions.list?.() || []).find((x) => x?.sessionId === aSid) : null;
           const aSp = aSid ? speaker.get(aSid) : null;
           const aChat = String(aMine?.chatId || aSp?.payload?.chat?.chatId || '');
+          /** 047 P3-1：来源展示名只取宿主可信字段，仅用于确认提示展示 */
+          const aSourceLabel = String(aSp?.payload?.chat?.name || aMine?.title || '').trim();
           const aOurs = !aSid
             || Boolean(aMine || aSp)
             || /^(?:system:|consolidate)/i.test(aSid)
@@ -3257,6 +3264,7 @@ export function apply(ctx) {
             bucket: aSp?.bucket,
             ours: aOurs,
             chatId: aChat,
+            sourceLabel: aSourceLabel,
             ownerId: ownerId(),
             gate: confirmGate,
             audit,
@@ -3570,6 +3578,17 @@ export function apply(ctx) {
     const fromRoost = String(setup?.roostOwner?.() || '').trim();
     return fromRoost || learnedOwner;
   };
+
+  /**
+   * 全部主人 openid 集合（047 P2-5）：首选主人 ownerId() + 手动别名 ownerAliases +
+   * 框架 `config/bots/*.json` 的 owners[]（setup.roostOwners()，跨 bot 全部主人）。
+   * 只用于主人身份豁免（接话判定 / 对外静默窗口），不改变 ownerAliases 提升或其它权限口径。
+   */
+  const allOwnerIds = () => collectOwnerIds(
+    () => ownerId(),
+    () => (Array.isArray(cfg.ownerAliases) ? cfg.ownerAliases : []),
+    () => (typeof setup?.roostOwners === 'function' ? setup.roostOwners() : []),
+  );
 
   /** 这个 id 是从哪来的（面板要说清楚，不然人以为是自己填的） */
   const ownerFrom = () => {
@@ -9659,8 +9678,8 @@ export function apply(ctx) {
 
   const roostDecider = createDecider({
     cfg: () => cfg,
-    /** 主人豁免：mustMaxPerHour / 对外静默 */
-    ownerIds: () => [ownerId(), ...(Array.isArray(cfg.ownerAliases) ? cfg.ownerAliases : [])],
+    /** 主人豁免：mustMaxPerHour / 对外静默（047 P2-5：含全部框架主人 roostOwners） */
+    ownerIds: () => allOwnerIds(),
     /**
      * 引用判定：这条被引用的消息是不是她自己发的（V2 `quotedBot` 直接判，不再有「最近 8 条」开关）。
      * 数据源是出站动作层的独立归属记录 `isOwnSent`（有界、长于展示用 recent 8 环；
@@ -10417,9 +10436,7 @@ export function apply(ctx) {
      */
     const quietBucket = bucketOf(payload);
     const quietSenderId = String(payload?.sender?.id ?? '').trim();
-    const quietOwnerIds = [ownerId(), ...aliases]
-      .map((x) => String(x ?? '').trim())
-      .filter(Boolean);
+    const quietOwnerIds = allOwnerIds();
     const quietIsOwner = quietBucket === 'owner'
       || (quietSenderId !== '' && quietOwnerIds.includes(quietSenderId));
     const quiet = guestQuietSkip(
@@ -17525,9 +17542,11 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
 
       /**
        * 170 / 027：强制委派主轮短提示（仅显式 forceDelegate:true 的 forced 轮注入；
-       * 默认非强制轮不注入，避免缓存抖动与「啥都派」，靠 roost_task 工具描述按需引导）
+       * 默认非强制轮不注入，避免缓存抖动与「啥都派」，靠 roost_task 工具描述按需引导）。
+       * 047 P3-2：按实际权限选择默认强制提示（未保留只读）或保留只读版本
+       * （taskTurnHintOf），keepReadOnly 时不再误称「已无本机/联网/MCP 工具」。
        */
-      if (delegationTurn.forced) text = `${TASK_TURN_HINT}\n\n${text}`;
+      if (delegationTurn.forced) text = `${taskTurnHintOf(delegationTurn) || TASK_TURN_HINT}\n\n${text}`;
 
       /**
        * 上次收在哪（第 1 条：对话收尾）。

@@ -154,6 +154,36 @@ export function guestQuietActive(ts, from, to) {
   return a < b ? cur >= a && cur < b : cur >= a || cur < b;
 }
 
+/** 单个主人来源展开为列表；函数来源抛错按空处理（容错空/异常） */
+function ownerSourceOf(src: any): any[] {
+  try {
+    const value = typeof src === 'function' ? src() : src;
+    return Array.isArray(value) ? value : [value];
+  } catch {
+    return [];
+  }
+}
+
+/** 追加一个主人 id：忽略非字符串/数字、去首尾空白、去空、去重 */
+function addOwnerId(out: string[], raw: any): void {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return;
+  const id = String(raw).trim();
+  if (id && !out.includes(id)) out.push(id);
+}
+
+/**
+ * 汇总主人 openid 集合（047 P2-5）：接受多个来源（数组 / 单值 / 返回它们的函数），
+ * 去首尾空白、去空、去重；单个来源抛错不影响其它来源（容错空/异常）。
+ * 仅用于主人身份豁免（接话判定 / 对外静默），不改变其它权限口径。
+ */
+export function collectOwnerIds(...sources: any[]): string[] {
+  const out: string[] = [];
+  for (const src of sources) {
+    for (const raw of ownerSourceOf(src)) addOwnerId(out, raw);
+  }
+  return out;
+}
+
 /** 第四参兼容：旧调用传 kind 字符串；需要解析后的主人身份时传 `{ kind, owner, ownerIds, senderId }` */
 function ownerExtraOf(opts) {
   const o = opts || {};
