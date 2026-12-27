@@ -152,7 +152,7 @@ import { createUpdater, changelogSection, changelogVersions, markdownToPlain } f
 import { createDepsCheck } from './deps.js';
 import { pathAllowed, MAX_FILE_BYTES } from './send-file.js';
 import { createStickers } from './stickers.js';
-import { createGallery, GALLERY_HINT } from './gallery.js';
+import { createGallery, stickersHintText } from './gallery.js';
 import { createStickerSync } from './sticker-sync.js';
 import { createStickerPost } from './sticker-post.js';
 import { registerMemoryTools, setToolRecorder, PERSONA_REFS_HINT, shapeTool, loadDefineTool, BG_TOOLS } from './tools.js';
@@ -409,7 +409,7 @@ import { createLocalReranker } from './local-rerank.js';
 import { createDebouncer } from './debouncer-small.js';
 import { parseTemporal } from './temporal.js';
 import { createTurnScenes, sceneClock } from './turn-scene.js';
-import { turnVolatileContext, qqToolsStablePrompt } from './turn-context.js';
+import { turnVolatileContext, qqToolsStablePrompt, toolUsableThisTurn, hasBusinessToolsThisTurn } from './turn-context.js';
 import { applyWeights, createGptSovits, shouldAutoStartGpt, startOptsFromConfig, weightReadyConfig } from './gpt-sovits.js';
 import { probeGptFeatures } from './tts-providers.js';
 import { ackAuthReset, applyPendingRestore, authResetStatus, cancelRestore, createBackup, failedRestore, isFullBackupName, listBackups, pendingRestore, recoverInterruptedRestore, restoreRetentionRows, stageRestore, versionGapText, } from './backup.js';
@@ -4013,6 +4013,8 @@ export function apply(ctx) {
                 return base;
             return new Set([...base, ...l.deferredNames()]);
         };
+        /** 054：本轮工具可用性快照（挂载 / denied / 注册清单），供提示词按可用性门控 */
+        const turnToolAvail = (agent) => ({ mounted: qqToolRegistry.mountedOf(agent), denied: qqToolRegistry.deniedOf(agent), registered: promptToolNames(agent) });
         /**
          * 167：把 `agent` 的 `ctx.tools.register` 包一层代理。
          *
@@ -15243,13 +15245,9 @@ export function apply(ctx) {
                  */
                 const hits = (persona.lore || []).filter((l) => l.keys.some((k) => k && lastMsgText.includes(k)));
                 const memeHits = memeStore.lookup(lastMsgText, { limit: MEME_LIMITS.inject });
-                const teachHint = !override
-                    && !masterOff()
-                    && p.teach?.enabled !== false
-                    && isTeachEligibleBucket(cur?.bucket)
-                    && isSupportedTeachKind(cur?.payload?.chat?.kind || chat.kind)
-                    ? TEACH_REMINDER
-                    : '';
+                const teachHint = [!override, !masterOff(), p.teach?.enabled !== false,
+                    isTeachEligibleBucket(cur?.bucket), isSupportedTeachKind(cur?.payload?.chat?.kind || chat.kind),
+                    toolUsableThisTurn(turnToolAvail(agent), 'persona_supplement')].every(Boolean) ? TEACH_REMINDER : '';
                 /**
                  * 好感度只注入当前说话人那一行；拿不到 openid 就不注入。
                  */
@@ -15311,7 +15309,8 @@ export function apply(ctx) {
                     mood: { toneText: mood.text(), state: mood.get(), effects: cfg.mood?.effects === true },
                     persona: { hits, memeHits, teachHint },
                     speaker: cur
-                        ? { payload: cur.payload, bucket: cur.bucket, affinityLine, subscriptionQuoteLine }
+                        ? { payload: cur.payload, bucket: cur.bucket, affinityLine, subscriptionQuoteLine,
+                            toolsAvailable: hasBusinessToolsThisTurn(turnToolAvail(agent), persona.tools) }
                         : null,
                     marker,
                     output: {
@@ -16951,13 +16950,7 @@ export function apply(ctx) {
                      * 表情包总开关关着时整段都不给：用户关掉的是「配图」这件事本身，
                      * 不该只关掉清单、还留着「你可以存图」的引导。
                      */
-                    text: () => {
-                        if (cfg.stickers?.enabled === false)
-                            return '';
-                        if (galleryToolsOn)
-                            return GALLERY_HINT;
-                        return stickers.prompt(cfg.stickers);
-                    },
+                    text: () => stickersHintText({ enabled: cfg.stickers?.enabled !== false, galleryToolsOn, mounted: qqToolRegistry.mountedOf(agent), denied: qqToolRegistry.deniedOf(agent), registered: promptToolNames(agent), fallback: () => stickers.prompt(cfg.stickers) }),
                 }));
             }
             catch (e) {

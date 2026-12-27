@@ -454,7 +454,9 @@ test('B31-11 907 稳定说明门控：挂上且输出通道可用才给，且不
   assert.equal(qqToolsStablePrompt({ ok: true, names: ['qq_send', 'qq_close'] }, new Set(['qq_send'])), '', '输出通道被收走不能注入');
   assert.equal(QQ_TOOLS_STABLE_HINT.includes('· 想说话就调'), false, '稳定说明不重复完整发言方式');
   assert.ok(QQ_TOOLS_STABLE_HINT.includes('说话要走工具'));
-  assert.ok(QQ_TOOLS_STABLE_HINT.includes('本轮动态上下文'));
+  assert.ok(QQ_TOOLS_STABLE_HINT.startsWith('【发言方式·摘要】\n'), '稳定段改为摘要标题，避免与详细段同名');
+  assert.ok(QQ_TOOLS_STABLE_HINT.includes('见下方【发言方式】'), '摘要应指向下方完整发言方式');
+  assert.equal(QQ_TOOLS_STABLE_HINT.includes('动态上下文'), false, '不得引用不存在的「动态上下文」分区');
 });
 
 /* ------------------------------------------------------------------ */
