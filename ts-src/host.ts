@@ -343,7 +343,7 @@ export const SELF_CONFIG_METHODS = new Map([
     desc: '删面板（不可逆，需要 manage scope）', args: ['<panel_id>'],
   }],
 ]);
-import { createMerger, textOf } from './roost-merge.js';
+import { batchOf, createMerger, textOf } from './roost-merge.js';
 import { RETYPE_MS } from './roost-merge.js';
 import { createTurnControl } from './turn-control.js';
 import { classifyIncoming } from './interrupt-policy.js';
@@ -9890,6 +9890,13 @@ export function apply(ctx) {
           } catch { /* 回执发不出去不影响取消 */ }
         }
         log.debug(`新消息命中任务取消（${inc.cancelId || '唯一活跃任务'}），已吞掉该条消息`);
+        /** 049：被吞掉的消息不会走 deliverBatch，释放本批 pending 避免残留成旧 continuing */
+        try {
+          roostDecider.noteSkipped(keyId, {
+            mode: String(batch?.mode ?? '').trim(),
+            pendingIds: batchPendingIdsOf(batch),
+          });
+        } catch {}
         return true;
       }
       if (inc.kind === 'correction') {
@@ -9948,6 +9955,13 @@ export function apply(ctx) {
         } catch (e) {
           log.warn(`插话工具收紧出错（不影响这一轮）：${e?.message ?? e}`);
         }
+        /** 049：插话成功已接走本批消息，释放 pending（不记回复）避免旧 continuing 残留 */
+        try {
+          roostDecider.noteSkipped(keyId, {
+            mode: String(batch?.mode ?? '').trim(),
+            pendingIds: batchPendingIdsOf(batch),
+          });
+        } catch {}
       }
       return steered;
     },
@@ -10029,16 +10043,25 @@ export function apply(ctx) {
      * 不写日记 / 不进 payload；事件被冻结挂不上时退回浅拷贝，仍不影响其它字段。
      */
     const verdictMode = String(verdict.mode ?? '').trim();
+    const verdictPendingId = String(verdict.pendingId ?? '').trim();
     let queued = evt;
-    if (verdictMode) {
+    /**
+     * 049：本次判定的 pending 标识与 mode 一样以非枚举只读属性挂到入站事件上，
+     * 由 `batchOf()` 汇总进 `batch.pendingIds`，回复/跳过时按实际批次结算。
+     * 不写日记 / 不进 payload；事件被冻结挂不上时退回浅拷贝，仍不影响其它字段。
+     */
+    const attach = (key, value) => {
+      if (!value) return;
       try {
-        Object.defineProperty(evt, 'mode', {
-          value: verdictMode, enumerable: false, writable: false, configurable: true,
+        Object.defineProperty(queued, key, {
+          value, enumerable: false, writable: false, configurable: true,
         });
       } catch {
-        queued = { ...evt, mode: verdictMode };
+        queued = { ...queued, [key]: value };
       }
-    }
+    };
+    attach('mode', verdictMode);
+    attach('pendingId', verdictPendingId);
     roostMerger.add(queued, {
       force: Boolean(verdict.force),
       delayMs: Number(verdict.delayMs) || 0,
@@ -10057,6 +10080,42 @@ export function apply(ctx) {
    * 这里给 `__channel.send`（同进程通道）。`postReply` 已经有这个分支了
    * （扩展投递 `/v1/message` 走的就是它），所以不用改它。
    */
+  /** 049：合并批的 pending 标识去重归一（按实际批次结算用） */
+  function batchPendingIdsOf(batch: any) {
+    const list = Array.isArray(batch?.pendingIds) ? batch.pendingIds : [];
+    return [...new Set(list.map((v: any) => String(v ?? '').trim()).filter(Boolean))];
+  }
+
+  /**
+   * 049：一次成功发送的结算步骤。
+   * 首段成功（任意 seg）计次并交付场景；后续成功正文段只更新等待期望（count:false）。
+   */
+  function batchSendStep(o: any) {
+    const { chatId, batchMode, batchPendingIds, meta, strippedText, rawText, bodyOk } = o;
+    let { replyNoted, batchSceneId } = o;
+    const bodySent = meta?.seg === 'body' && meta?.dryRun !== true;
+    if (!replyNoted) {
+      replyNoted = true;
+      batchSceneId = roostDecider.noteReplied(chatId, {
+        text: strippedText,
+        mode: batchMode,
+        rawText: bodySent && bodyOk ? rawText : '',
+        pendingIds: batchPendingIds,
+      });
+      return { replyNoted, batchSceneId };
+    }
+    if (!bodySent || !bodyOk) return { replyNoted, batchSceneId };
+    roostDecider.noteReplied(chatId, {
+      text: strippedText,
+      mode: batchMode,
+      rawText,
+      count: false,
+      sceneId: batchSceneId,
+      pendingIds: batchPendingIds,
+    });
+    return { replyNoted, batchSceneId };
+  }
+
   async function deliverBatch(batch) {
     /** B3a：已撤回消息不进模型 / 不进引用候选（pending 移除后的兜底过滤） */
     const itemRecalled = (chatId: string, it: any) => recalledStore.hasAny(chatId, [it?.msgId, it?.id, it?.eventId, it?.messageId]);
@@ -10065,23 +10124,17 @@ export function apply(ctx) {
       const kept = batch.items.filter((it: any) => !itemRecalled(rawChatId, it));
       if (!kept.length) {
         log.info(`整批消息已撤回，跳过处理（${rawChatId.slice(0, 8)}）`);
+        try {
+          roostDecider.noteSkipped(rawChatId, {
+            mode: String(batch?.mode ?? '').trim(),
+            pendingIds: batchPendingIdsOf(batch),
+          });
+        } catch {}
         return;
       }
       if (kept.length !== batch.items.length) {
-        const refs = kept.map((it: any, i: number) => ({ n: i + 1, refIdx: String(it?.scene?.msgIdx ?? '') }));
-        batch = {
-          ...batch,
-          items: kept,
-          msg: kept[kept.length - 1],
-          count: kept.length,
-          multi: kept.length > 1,
-          refs,
-          text: kept.length === 1 ? textOf(kept[0]) : kept.map((it: any) => textOf(it)).join('\n'),
-          steerText: kept.map((it: any) => textOf(it)).join('\n'),
-          attachments: kept.flatMap((it: any) => it?.attachments ?? []),
-          elements: kept.flatMap((it: any) => it?.elements ?? []),
-          senders: [...new Set(kept.map((it: any) => it?.sender?.name).filter(Boolean))],
-        };
+        /** 049：撤回过滤后按剩余条目重算整批派生字段（mode/numberedText/pendingIds 等） */
+        batch = { ...batch, ...batchOf(kept) };
       }
     }
     const last = batch?.msg;
@@ -10150,11 +10203,16 @@ export function apply(ctx) {
      * 因为它们用的是别的调用点。
      */
     /**
-     * 本轮真实触发模式（合批取触发条；空串时由 decider 回退 pending 推断）。
-     * 一次回复可能分段/带卡片/带媒体多次触发 onSent，限额只按这一轮结算一次。
+     * 本轮真实触发模式（049：合批取整批最高优先级 must > engaged > interject；
+     * 空串时由 decider 回退 pending 推断）。
+     * 一次回复可能分段/带卡片/带媒体多次触发 onSent：限额只按首次成功结算一次，
+     * 后续成功正文段只更新等待期望。
      */
     const batchMode = String(batch?.mode ?? '').trim();
+    /** 049：本批 pending 标识（按实际批次结算，避免误清下一批） */
+    const batchPendingIds = batchPendingIdsOf(batch);
     let replyNoted = false;
+    let batchSceneId = '';
     const send = async (text, extra) => {
       /** 原始模型文本（未剥离 `<await-reply>`）只用于成功发送后解析等待状态 */
       const rawText = String(extra?.rawText ?? text ?? '');
@@ -10200,15 +10258,14 @@ export function apply(ctx) {
          * 拿不到就是空串 → 走默认额度，不会误给高配额。
          */
         bucket: turnBucket.get(chatId) || '',
-        /** 真的发出去了才记：按本轮真实模式只结算一次；等待状态只认真实正文发送 */
+        /** 049：首次成功发送结算一次（计次 + 场景 deliver/expect）；后续成功正文段只更新等待期望 */
         onSent: (meta) => {
-          if (replyNoted) return;
-          replyNoted = true;
-          roostDecider.noteReplied(chatId, {
-            text: strippedText,
-            mode: batchMode,
-            rawText: meta?.seg === 'body' && meta?.dryRun !== true && bodyOk ? rawText : '',
+          const next = batchSendStep({
+            chatId, batchMode, batchPendingIds, replyNoted, batchSceneId,
+            meta, strippedText, rawText, bodyOk,
           });
+          replyNoted = next.replyNoted;
+          batchSceneId = next.batchSceneId;
         },
         /** `<<quote:>>` 留空时的兜底索引；不写标记时完全用不到 */
         replyTo: String(last?.replyTo ?? ''),
@@ -10229,7 +10286,11 @@ export function apply(ctx) {
       if (wantQuote && !r?.sent) quoteSpent = false;
       /** 跳过 / 空回复 / 发送失败：本轮没真发出去，释放未发送 pending，不扣额度也不进连聊 */
       if (r?.sent !== true && !replyNoted) {
-        try { roostDecider.noteSkipped(chatId, { mode: batchMode }); } catch {}
+        /** 049：qq_send 分段失败可能重试成功，pending 留到轮末兜底释放；其余路径立即释放 */
+        const isQqSend = String(extra?.requestId ?? '').startsWith('qs-');
+        if (!isQqSend) {
+          try { roostDecider.noteSkipped(chatId, { mode: batchMode, pendingIds: batchPendingIds }); } catch {}
+        }
       }
       return r;
     };
@@ -10242,6 +10303,14 @@ export function apply(ctx) {
      */
     const merged = { ...last, attachments: batch.attachments, elements: batch.elements };
     const payload = await buildFromRoost(merged, { send });
+    /**
+     * 049：轮末兜底释放本批未结算 pending（qq_send 首段失败后重试成功仍能按批交付场景；
+     * 整轮都没发成功时由 handleTurn finally 释放，不留旧 continuing）。
+     */
+    (payload as any).__settleRoostBatch = () => {
+      if (replyNoted) { return; }
+      try { roostDecider.noteSkipped(chatId, { mode: batchMode, pendingIds: batchPendingIds }); } catch {}
+    };
     /**
      * 订阅中心 S2b：入站引用消息 ID 透传到 payload（`roost-payload` 不产这个字段）。
      * 供本轮触发判定（引用播报 → 挂三工具）与系统提示里的「引用来源提示」读取；
@@ -10361,6 +10430,7 @@ export function apply(ctx) {
     );
     if (quiet.skip) {
       log.info(`外接消息不接（${quiet.reason}）：${String(payload?.text ?? '').slice(0, 30)}`);
+      try { roostDecider.noteSkipped(chatId, { mode: batchMode, pendingIds: batchPendingIds }); } catch {}
       return;
     }
     onInbound(payload);
@@ -10378,6 +10448,15 @@ export function apply(ctx) {
    *   · active 轮 `turns.steer` 追加系统提示（**不含原文**；可保持沉默）；
    *   · 设 2s 重打窗口（同用户下一条消息合并等待取 RETYPE_MS）。
    */
+  /** 049：撤回时同步移除合并批与判定器 pending / 场景 expectation */
+  function dropRecalledMessage(chatId: string, mid: string, matches: any) {
+    let removed = 0;
+    let forgotten = 0;
+    try { removed = roostMerger.removePending(chatId, matches); } catch {}
+    try { forgotten = roostDecider.forgetMessage(chatId, mid); } catch {}
+    return { removed, forgotten };
+  }
+
   function handleRecallNotice(notice: any) {
     const chatId = String(notice?.chatId ?? '').trim();
     const mid = String(notice?.messageId ?? '').trim();
@@ -10388,10 +10467,8 @@ export function apply(ctx) {
       const id = String(mid);
       return [x?.msgId, x?.id, x?.eventId, x?.messageId].some((v) => String(v ?? '') === id);
     };
-    let removed = 0;
-    try {
-      removed = roostMerger.removePending(chatId, matches);
-    } catch {}
+    /** 049：同步清合并批与判定器 pending / 场景 expectation，避免撤回消息继续触发连聊或等待 */
+    const { removed, forgotten } = dropRecalledMessage(chatId, mid, matches);
     try {
       recallWindows.set(chatId, { userId, until: Date.now() + RETYPE_MS });
       roostMerger.holdForRetype(chatId);
@@ -10430,7 +10507,7 @@ export function apply(ctx) {
         } catch { /* 撤回提示插不进去不影响遗忘与过滤 */ }
       }
     }
-    log.info(`收到撤回通知：${chatId.slice(0, 8)} 消息 ${mid.slice(0, 12)}（pending 移除 ${removed} 条）`);
+    log.info(`收到撤回通知：${chatId.slice(0, 8)} 消息 ${mid.slice(0, 12)}（pending 移除 ${removed} 条，判定器清理 ${forgotten} 条）`);
     return true;
   }
 
@@ -18006,6 +18083,10 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /** U34 批 3：清掉本轮 AbortController（同引用才删，避免误删下一轮） */
       try {
         if (turnAborts.get(tcKey) === turnAbort) turnAborts.delete(tcKey);
+      } catch {}
+      /** 049：轮末兜底释放本批未结算 pending（qq_send 失败重试/整轮未发成功） */
+      try {
+        (payload as any).__settleRoostBatch?.();
       } catch {}
       /**
        * 照 aurabot 的 release()：这一轮（含回话落盘）真的结束了，

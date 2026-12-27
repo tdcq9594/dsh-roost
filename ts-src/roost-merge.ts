@@ -40,8 +40,22 @@ export const SUPPLEMENT_MAX_MS = 10000;
 /** 撤回 / 纠正后的重打窗口 2s（同用户继续发的修正合并进同一批） */
 export const RETYPE_MS = 2000;
 
+/** 批次 mode 优先级：整批取最高（must > engaged > interject > 空串），忽略缺失/未知值 */
+const MODE_RANK = { must: 3, engaged: 2, interject: 1 };
+
+function batchModeOf(items) {
+  let best = '';
+  let rank = 0;
+  for (const it of items) {
+    const m = String(it?.mode ?? '').trim();
+    const r = MODE_RANK[m] || 0;
+    if (r > rank) { rank = r; best = m; }
+  }
+  return best;
+}
+
 /** 一批消息里，附件要跨条合并——用户先发图、再补一句话，图不能凭空消失 */
-function batchOf(items) {
+export function batchOf(items) {
   const last = items[items.length - 1];
   return {
     items,
@@ -77,10 +91,13 @@ function batchOf(items) {
     steerText: items.map(lineOf).join('\n'),
     /**
      * G1-24：入站判定的只读 `mode`（`must` / `engaged` / `interject` / `none`）。
-     * 取末条（真正触发这次合并的消息）；缺失归一为空串，不伪造 `must`。
-     * 只随批次传给 `onSteer`，不写日记 / 不进 payload / 不持久化。
+     * 049：整批取最高优先级（先 @ 的 must 不能被后补的普通消息冲掉），
+     * 缺失/未知值忽略，全无有效模式时为空串（不伪造 `must`）。
+     * 只随批次传给 `onSteer` / `deliverBatch`，不写日记 / 不进 payload / 不持久化。
      */
-    mode: String(last?.mode ?? '').trim(),
+    mode: batchModeOf(items),
+    /** 049：本批各条在判定器里的 pending 标识，回复/跳过按批结算，避免误清下一批 */
+    pendingIds: items.map((it) => String(it?.pendingId ?? '').trim()).filter(Boolean),
     count: items.length,
     /** 多条就算「批次」。上层据此不再在外面套统一的发送者标签 */
     multi: items.length > 1,
@@ -395,7 +412,7 @@ export function createMerger({
   function restoreWaiting(chatId, items) {
     let b = pending.get(chatId);
     if (!b) {
-      b = { items: [], waitTimer: null, maxTimer: null, firstAt: now(), notBefore: 0, waiting: false };
+      b = { items: [], waitTimer: null, maxTimer: null, firstAt: now(), notBefore: 0, waiting: false, judging: false };
       pending.set(chatId, b);
     }
     b.items.unshift(...items);
@@ -416,7 +433,53 @@ export function createMerger({
   /** 031：递增判定序号，作废在飞的模型判定（新消息 / flush / 移除消息时调用） */
   function bumpJudgeToken(b) {
     b.judgeToken = (b.judgeToken || 0) + 1;
+    b.judging = false;
     return b.judgeToken;
+  }
+
+  /** 去抖开关现读（允许传函数） */
+  function completenessOn() {
+    return typeof checkCompleteness === 'function' ? checkCompleteness() === true : checkCompleteness === true;
+  }
+
+  /** 命令（/ 或 \ 开头）或空白文本不交给模型去抖 */
+  function isCommandOrBlank(text) {
+    return !text.trim() || /^\s*[/\\]/.test(text);
+  }
+
+  /** 批内最后一条的文本（模型判定输入） */
+  function lastTextOf(b) {
+    const last = b.items[b.items.length - 1];
+    return String(last?.content ?? last?.text ?? '');
+  }
+
+  function isGroupKind(kind) {
+    return kind !== 'c2c' && kind !== 'dm';
+  }
+
+  /** 可放行定时器：回调校验批次身份，旧批回调不得误伤新批 */
+  function setWaitTimer(chatId, b, delay) {
+    b.waitTimer = setTimeout(() => {
+      if (pending.get(chatId) !== b) return;
+      flush(chatId);
+    }, Math.max(0, delay));
+    b.waitTimer.unref?.();
+  }
+
+  /** 硬上限定时器：同样校验批次身份；overflow 时标记补合并溢出 */
+  function setMaxTimer(chatId, b, delay, overflow = false) {
+    b.maxTimer = setTimeout(() => {
+      if (pending.get(chatId) !== b) return;
+      if (overflow) b.overflow = true;
+      flush(chatId);
+    }, Math.max(0, delay));
+    b.maxTimer.unref?.();
+  }
+
+  /** 从 firstAt 算的硬上限定时器：只在缺失时补设，不无限延长 */
+  function ensureMaxTimer(chatId, b, leftMax) {
+    if (b.maxTimer || leftMax <= 0) return;
+    setMaxTimer(chatId, b, leftMax);
   }
 
   /** 031：模型结论才算数；unavailable / rule（回退规则）按完整处理 */
@@ -434,18 +497,8 @@ export function createMerger({
     const leftMax = Math.max(0, maxMs(isGroup) - (now() - b.firstAt));
     const extra = Math.min(Math.max(0, Number(extraMs) || 0), leftMax);
     clearTimeout(b.waitTimer);
-    b.waitTimer = setTimeout(() => {
-      if (pending.get(chatId) !== b) return;
-      flush(chatId);
-    }, extra);
-    b.waitTimer.unref?.();
-    if (!b.maxTimer) {
-      b.maxTimer = setTimeout(() => {
-        if (pending.get(chatId) !== b) return;
-        flush(chatId);
-      }, leftMax);
-      b.maxTimer.unref?.();
-    }
+    setWaitTimer(chatId, b, extra);
+    ensureMaxTimer(chatId, b, leftMax);
     log(`${chatId.slice(0, 8)}：判定还没说完，多等 ${Math.round(extra)}ms`);
   }
 
@@ -464,10 +517,12 @@ export function createMerger({
       flush(chatId);
       return;
     }
-    /** 判定期间由软超时兜底，旧的 waitTimer 不再抢跑 */
+    /** 判定期间由软超时兜底，旧的 waitTimer 不再抢跑；硬上限 maxTimer 同时补设 */
     clearTimeout(b.waitTimer);
     b.waitTimer = null;
+    ensureMaxTimer(chatId, b, leftMax);
     const token = bumpJudgeToken(b);
+    b.judging = true;
     let settled = false;
     let timer = null;
     const finish = (incomplete) => {
@@ -475,6 +530,7 @@ export function createMerger({
       settled = true;
       clearTimeout(timer);
       if (pending.get(chatId) !== b || b.judgeToken !== token) return;
+      b.judging = false;
       if (incomplete) extendIncomplete(chatId, b, isGroup, extra);
       else flush(chatId);
     };
@@ -491,6 +547,36 @@ export function createMerger({
       (r) => finish(isIncompleteVerdict(r)),
       () => finish(false),
     );
+  }
+
+  /** 049：判定挂起期间撤回后是否需要用剩余最后一条重新判定 */
+  function shouldRejudge(wasJudging, text) {
+    if (!wasJudging) return false;
+    if (!completenessOn()) return false;
+    if (isCommandOrBlank(text)) return false;
+    return typeof judgeFragment === 'function';
+  }
+
+  /**
+   * 049：撤回移除了部分消息后，为剩余条目重新安排判定/兜底放行。
+   * 判定在飞时旧 token 已作废（不会再来 flush），必须用剩余最后一条重判；
+   * 否则补一个 waitTimer，并保证从 firstAt 算的 maxTimer 硬上限存在。
+   */
+  function rescheduleAfterRemoval(chatId, b, wasJudging) {
+    const last = b.items[b.items.length - 1];
+    const isGroup = isGroupKind(String(last?.chat?.kind ?? ''));
+    const leftMax = Math.max(0, maxMs(isGroup) - (now() - b.firstAt));
+    if (leftMax <= 0) {
+      flush(chatId);
+      return;
+    }
+    const lastText = lastTextOf(b);
+    if (shouldRejudge(wasJudging, lastText)) {
+      scheduleModelJudge(chatId, b, lastText, isGroup);
+      return;
+    }
+    ensureMaxTimer(chatId, b, leftMax);
+    if (!b.waitTimer) setWaitTimer(chatId, b, Math.min(leftMax, waitMs(isGroup, 0)));
   }
 
   return {
@@ -513,7 +599,7 @@ export function createMerger({
 
       let b = pending.get(chatId);
       if (!b) {
-        b = { items: [], waitTimer: null, maxTimer: null, firstAt: now(), notBefore: 0, waiting: false };
+        b = { items: [], waitTimer: null, maxTimer: null, firstAt: now(), notBefore: 0, waiting: false, judging: false };
         pending.set(chatId, b);
       }
       b.items.push(evt);
@@ -539,17 +625,8 @@ export function createMerger({
       if (trackBusy && isBusy(chatId) && supplementOn()) {
         const wait = retypeActive(chatId) ? retypeWindow() : suppWaitMs();
         clearTimeout(b.waitTimer);
-        b.waitTimer = setTimeout(() => flush(chatId), Math.max(0, wait));
-        b.waitTimer.unref?.();
-        if (!b.maxTimer) {
-          const left = Math.max(0, suppMaxMs() - (now() - b.firstAt));
-          b.maxTimer = setTimeout(() => {
-            if (pending.get(chatId) !== b) return;
-            b.overflow = true;
-            flush(chatId);
-          }, left);
-          b.maxTimer.unref?.();
-        }
+        setWaitTimer(chatId, b, wait);
+        if (!b.maxTimer) setMaxTimer(chatId, b, Math.max(0, suppMaxMs() - (now() - b.firstAt)), true);
         return;
       }
 
@@ -571,12 +648,8 @@ export function createMerger({
          * 补上——否则话头一条接一条，会绕开原有的 `maxSec` 硬上限无限等。
          * 窗口到期照常 flush，期间再来消息由下面的 waitTimer 分支接管。
          */
-        const checkOn = typeof checkCompleteness === 'function'
-          ? checkCompleteness() === true
-          : checkCompleteness === true;
-        const lastText = String(b.items[b.items.length - 1]?.content ?? b.items[b.items.length - 1]?.text ?? '');
-        const commandOrBlank = !lastText.trim() || /^\s*[/\\]/.test(lastText);
-        if (checkOn && !commandOrBlank) {
+        const lastText = lastTextOf(b);
+        if (completenessOn() && !isCommandOrBlank(lastText)) {
           /** 同步规则优先：明显话头 / 未完整直接延长，不先 await 模型（保持即时性） */
           if (judgeIncomplete(lastText) || looksComplete(b.items).complete === false) {
             extendIncomplete(chatId, b, isGroup, secOf(incompleteWaitSec, 0.8) * 1000);
@@ -603,13 +676,11 @@ export function createMerger({
 
       /** 每来一条重新计时：说到一半就别急着回 */
       clearTimeout(b.waitTimer);
-      b.waitTimer = setTimeout(() => flush(chatId), Math.max(0, waitMs(isGroup, Number(sceneWaitMs) || 0), untilNotBefore));
-      b.waitTimer.unref?.();
+      setWaitTimer(chatId, b, Math.max(0, waitMs(isGroup, Number(sceneWaitMs) || 0), untilNotBefore));
       /** 从第一条算的最长等待，只设一次（但也不能早于冷却结束） */
       if (!b.maxTimer) {
         const left = Math.max(0, maxMs(isGroup) - (now() - b.firstAt));
-        b.maxTimer = setTimeout(() => flush(chatId), Math.max(left, untilNotBefore));
-        b.maxTimer.unref?.();
+        setMaxTimer(chatId, b, Math.max(left, untilNotBefore));
       }
     },
 
@@ -668,11 +739,15 @@ export function createMerger({
       if (!kept.length) {
         clearTimeout(b.waitTimer);
         clearTimeout(b.maxTimer);
+        bumpJudgeToken(b);
         pending.delete(k);
         return removed;
       }
       b.items = kept;
+      const wasJudging = b.judging === true;
       bumpJudgeToken(b);
+      if (b.waiting) return removed;
+      rescheduleAfterRemoval(k, b, wasJudging);
       return removed;
     },
 

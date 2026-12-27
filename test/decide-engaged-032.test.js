@@ -122,6 +122,22 @@ test('032 leaveTopic：立即失效，并清掉场景状态（forgetRoom）与�
   assert.equal(after.reason, '本次旁听');
 });
 
+test('032 leaveTopic 清零连续接话计数 engagedRun，重新 /active 后不被旧计数拒绝', () => {
+  const d = mkDecider({
+    cfg: decideCfg({ engagedEnabled: true, engagedMax: 4, interjectChance: 0, proactiveEnabled: false, quietHours: [] }),
+    random: () => 0.99,
+  });
+  for (let i = 0; i < 4; i += 1) d.noteReplied('G', { mode: 'engaged', text: '嗯' });
+  assert.equal(d.snapshot().G.engagedRun, 4, '连续接话达到 engagedMax');
+  d.leaveTopic('G');
+  assert.equal(d.snapshot().G.engagedRun, 0, '退出话题清零 engagedRun');
+  d.joinTopic('G');
+  const v = d.check(groupMsg({ msgId: 'm-after-active' }));
+  assert.equal(v.go, true, '/active 后普通消息不再因旧 engagedRun 被拒');
+  assert.equal(v.mode, 'engaged');
+  assert.equal(v.reason, '群内公开发言，等待查看机会');
+});
+
 test('032 非群聊（c2c/dm）joinTopic/leaveTopic 为空操作', () => {
   const d2 = mkDecider();
   d2.joinTopic('U2', 'c2c');

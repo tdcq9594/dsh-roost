@@ -243,9 +243,11 @@ test('038-4：合批按显式真实 mode 只结算一次，不按 stale pending 
 test('038-4：宿主发送侧接线（onSent 只结算一次 / skip 释放 / 真实 mode）', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
-  assert.match(src, /if \(replyNoted\) return;/, 'onSent 多次回调只结算一次');
-  assert.match(src, /roostDecider\.noteReplied\(chatId, \{\s*text: strippedText,\s*mode: batchMode,\s*rawText:/, 'onSent 带真实模式与原始文本（剥离后正文用于场景，rawText 供 expect 解析）');
-  assert.match(src, /roostDecider\.noteSkipped\(chatId, \{ mode: batchMode \}\)/);
+  assert.match(src, /if \(!replyNoted\) \{\s*replyNoted = true;/, 'onSent 首次成功只结算一次');
+  assert.match(src, /const bodySent = meta\?\.seg === 'body' && meta\?\.dryRun !== true;/, '后续仅正文成功段更新等待');
+  assert.match(src, /roostDecider\.noteReplied\(chatId, \{\s*text: strippedText,\s*mode: batchMode,\s*rawText: bodySent && bodyOk \? rawText : '',\s*pendingIds: batchPendingIds,/, '首次成功带真实模式、原始文本与批次标识');
+  assert.match(src, /if \(!bodySent \|\| !bodyOk\) return \{ replyNoted, batchSceneId \};\s*roostDecider\.noteReplied\(chatId, \{\s*text: strippedText,\s*mode: batchMode,\s*rawText,\s*count: false,\s*sceneId: batchSceneId,\s*pendingIds: batchPendingIds,/, '后续正文段只更新等待（count:false），不重复计次');
+  assert.match(src, /roostDecider\.noteSkipped\(chatId, \{ mode: batchMode, pendingIds: batchPendingIds \}\)/);
   assert.match(src, /if \(r\?\.sent !== true && !replyNoted\)/);
   assert.match(src, /outActions\.isOwnSent\(String\(chatId \?\? ''\), id\)/);
   assert.match(src, /quietIsOwner/);
