@@ -82,7 +82,7 @@
     "ext-health-view.ts": "87f7e8b20ee983eaf47dece0eb5a071c78d7f62d722087d680b7f81deb74081a",
     "ext-health.ts": "5a1883478f4ec383ea120c61705b3bbc440c4271ff4f5978bfcd98aa003cd346",
     "ext-host-actions.ts": "0d336c5f3c5e088071c4f45b83ba1f5226aaf112ecc06e2eddf2b8b32e9453d8",
-    "ext-inprocess.ts": "78867d30ad4e742a7df809d457f79de3e13edbaf4b1b87a0cd0465cae324c83d",
+    "ext-inprocess.ts": "9288ebd47a8bc4448ada079e6a000d724d40ebeb3b4a87b705e582d2bf2b07b2",
     "ext-llm.ts": "9e7fa4f133d0713ea6a20a438e94dda179575517d56c26d10bc65c600c07852b",
     "ext-market.ts": "a04d4d8b3c25179968dd4cc0a3763985d0dcc62bb9103469f5c855a44591f802",
     "ext-memory-edit.ts": "b566288712793a180372d66df98eb98b86b8b66dffe4981f46be40f475b82b0c",

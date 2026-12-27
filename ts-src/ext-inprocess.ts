@@ -722,6 +722,7 @@ function factoryArgsOf(opts: any) {
 
 /** 048：跑工厂并与超时竞争；抛错/非对象/超时统一归一为失败结果。 */
 async function runFactoryOnce(factory, args, timeoutMs) {
+  let timer: any = null;
   try {
     return await Promise.race([
       /**
@@ -737,18 +738,21 @@ async function runFactoryOnce(factory, args, timeoutMs) {
        * 工厂卡死（返回永不 settle 的 Promise）会让这个扩展**永久**占着
        * `building`，之后每次预热和动作都在 await 同一个死 Promise。
        * 2026-12-04 第二轮对抗测试实测：连续两次预热都卡满超时、动作也卡住。
+       * 定时器不 unref：工厂挂起时它是唯一存活的 handle，Node 22 提前抽空事件循环会
+       * 把等待中的测试判成「Promise 永远 pending」；race settle 后由 finally 清掉。
        */
       new Promise((_, reject) => {
-        const t = setTimeout(
+        timer = setTimeout(
           () => reject(new Error(`createActions 超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒没返回`)),
           timeoutMs,
         );
-        t.unref?.();
       }),
     ]);
   } catch (e: any) {
     /** 048：超时等 race reject 也走统一失败路径，必须回滚本次暂存钩子 */
     return { ok: false, reason: String(e?.message ?? e) };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

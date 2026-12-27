@@ -762,7 +762,7 @@ test('宿主切片：补全注入在 bodyText 后 demos 前；安全边界 910 �
 
 test('宿主切片：本轮 batch 来源保存进 speaker；registerMemoryTools 传入 persona_supplement 回调', () => {
   const host = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
-  assert.match(host, /import \{ createMerger, textOf \} from '\.\/roost-merge\.js';/);
+  assert.match(host, /import \{ batchOf, createMerger, textOf \} from '\.\/roost-merge\.js';/);
   assert.match(host, /\(payload as any\)\.turnMessages = \(Array\.isArray\(batch\.items\) \? batch\.items : \[merged\]\)\.map/);
   assert.match(host, /senderId: String\(it\?\.sender\?\.openid \?\? it\?\.sender\?\.id \?\? ''\),/);
   assert.match(host, /text: textOf\(it\),/);

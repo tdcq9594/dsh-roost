@@ -90,12 +90,13 @@ test('163-2c host 接线：deliverFromRoost 把 verdict.mode 写成只读字段�
   const deliver = between(HOST, 'function deliverFromRoost(evt) {', 'async function deliverBatch(batch) {', 'deliverFromRoost');
   const dec = deliver.indexOf('roostDecider.check(evt)');
   assert.ok(dec >= 0, '缺 roostDecider.check(evt)');
-  const modeAt = deliver.indexOf("Object.defineProperty(evt, 'mode'");
-  assert.ok(modeAt > dec, 'mode 必须在 verdict 之后挂到事件上');
+  const attachModeAt = deliver.indexOf("attach('mode', verdictMode)");
+  assert.ok(attachModeAt > dec, 'mode 必须在 verdict 之后挂到事件上');
   const addAt = deliver.indexOf('roostMerger.add(');
-  assert.ok(addAt > modeAt, 'mode 必须在 roostMerger.add 之前挂上');
-  const prop = deliver.slice(modeAt, deliver.indexOf('});', modeAt) + 3);
-  assert.match(prop, /writable:\s*false/, 'mode 必须只读（writable:false）');
+  assert.ok(addAt > attachModeAt, 'mode 必须在 roostMerger.add 之前挂上');
+  const prop = deliver.slice(deliver.indexOf('const attach ='), addAt);
+  assert.match(prop, /Object\.defineProperty\(queued, key,\s*\{[\s\S]*?writable:\s*false/, 'mode 必须只读（writable:false）');
+  assert.match(prop, /enumerable:\s*false/, 'mode 非枚举');
   const seg = between(HOST, 'onSteer: async (chatId, batch) =>', 'onFlush: (_chatId, batch) =>', 'onSteer');
   assert.match(seg, /batch\?\.mode\s*\?\?/, 'onSteer 必须读 batch.mode');
   const bmAt = seg.indexOf('batch?.mode');
