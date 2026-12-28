@@ -2116,7 +2116,7 @@ test('T22 P1 生命周期：reset 停进行中 delta 并清资产，close 后无
 /* ------------------------------------------------------------------ */
 /* T23 P1 静态契约与文档                                                */
 /* ------------------------------------------------------------------ */
-test('T23 P1 静态契约与文档：页面 P1 元素/安全渲染、服务端契约、文档 P1 能力与边界、发版版本 1.5.1/不进包', async () => {
+test('T23 P1 静态契约与文档：页面 P1 元素/安全渲染、服务端契约、文档 P1 能力与边界、发版版本 1.5.2/不进包', async () => {
   const html = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
   const js = fs.readFileSync(path.join(WEB_DIR, 'sandbox.js'), 'utf8');
   const css = fs.readFileSync(path.join(WEB_DIR, 'sandbox.css'), 'utf8');
@@ -2172,7 +2172,7 @@ test('T23 P1 静态契约与文档：页面 P1 元素/安全渲染、服务端�
   assert.ok(/P2/.test(section), '文档应写明 P2 边界');
 
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.5.1', '发版后版本应为 1.5.1');
+  assert.equal(pkg.version, '1.5.2', '发版后版本应为 1.5.2');
   assert.equal(pkg.scripts.sandbox, 'node scripts/sandbox.mjs');
   assert.ok(!pkg.files.some((f) => f.includes('sandbox')), 'files 白名单不应包含 sandbox');
 });
