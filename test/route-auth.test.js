@@ -4,18 +4,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { PEER } from '../src/fence.js';
+import { PEER } from '../src/peer.js';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'roost-route-auth-'));
 
 /**
  * 假宿主：只收 route 对象，不跑任何鉴权。
- *
- * `connection` 传什么就决定 `fence()` 走哪条路：
- *   - 不传 / undefined → 宿主没有 connection 服务，降级为本地回环判定
- *   - 传 `{ admit }` → 旧宿主的真实鉴权入口
+ * DSH 0.4 的 webServer 在 `auth: 'required'` 路由上会把准入 Peer 作为 handler 第三参数交回。
  */
-function makeCtx(dir, routes, connection, cleanups) {
+function makeCtx(dir, routes, cleanups) {
   const noop = () => () => {};
   return {
     agents: { get: () => null, list: () => [], create: async () => ({ id: 'a', ctx: {} }) },
@@ -35,7 +32,7 @@ function makeCtx(dir, routes, connection, cleanups) {
       return noop;
     },
     on: () => noop,
-    get: (name) => (name === 'connection' ? connection : undefined),
+    get: () => undefined,
     dataDir: join(dir, 'data'),
     dir,
   };
@@ -54,17 +51,16 @@ function makeRes() {
   };
 }
 
-/** 按宿主的方式调 handler：传 peer 就是新版，不传就是旧版。 */
+/** 按 DSH 0.4 的方式调 handler：第三参数传宿主交回的 Peer。 */
 function call(route, req, peer) {
   const res = makeRes();
-  const out = peer === undefined ? route.handler(req, res) : route.handler(req, res, peer);
+  const out = route.handler(req, res, peer);
   return Promise.resolve(out).then(() => res);
 }
 
 const loopbackReq = () => ({ headers: { host: '127.0.0.1:8931' }, url: '/roost/api/status' });
-const foreignReq = () => ({ headers: { host: 'evil.example.com' }, url: '/roost/api/status' });
 
-async function withHost(fn, connection) {
+async function withHost(fn) {
   const host = await import('../src/host.js');
   const dir = tmp();
   const oldEnv = process.env.DSH_ROOST_DATA;
@@ -72,7 +68,7 @@ async function withHost(fn, connection) {
   const routes = new Map();
   const cleanups = [];
   try {
-    host.apply(makeCtx(dir, routes, connection, cleanups));
+    host.apply(makeCtx(dir, routes, cleanups));
     await fn(routes);
   } finally {
     if (oldEnv === undefined) delete process.env.DSH_ROOST_DATA;
@@ -99,34 +95,18 @@ test('路由声明：面板 API 是 required，扩展静态页是 anonymous', as
   });
 });
 
-test('旧宿主（handler 只收两个参数）：仍然走 fence，回环放行', async () => {
+test('面板 API：拿不到宿主 Peer 时 fail-closed 403', async () => {
   await withHost(async (routes) => {
     const status = routes.get('/roost/api/status');
-    const res = await call(status, loopbackReq());
-    assert.equal(res.statusCode, 200, `状态 ${res.statusCode}：${JSON.stringify(res.body)}`);
+    const res = await call(status, loopbackReq(), undefined);
+    assert.equal(res.statusCode, 403, '没有 Peer 不得放行');
   });
 });
 
-test('旧宿主：fence 仍然能拒掉非回环来源', async () => {
+test('面板 API：用宿主交回的 peer，并挂到 req 上给审计用', async () => {
   await withHost(async (routes) => {
     const status = routes.get('/roost/api/status');
-    const res = await call(status, foreignReq());
-    assert.equal(res.statusCode, 403, '非回环 Host 必须被拒');
-  });
-});
-
-test('旧宿主 + 有 connection 服务：admit 拒绝时照样 403', async () => {
-  await withHost(async (routes) => {
-    const status = routes.get('/roost/api/status');
-    const res = await call(status, loopbackReq());
-    assert.equal(res.statusCode, 403, 'connection.admit 拒绝必须生效');
-  }, { admit: () => ({ rejection: 403 }) });
-});
-
-test('新宿主：用宿主交回的 peer，不再调 fence', async () => {
-  await withHost(async (routes) => {
-    const status = routes.get('/roost/api/status');
-    const req = foreignReq();
+    const req = loopbackReq();
     const peer = { id: 'peer-owner-1', principal: { kind: 'owner' } };
     const res = await call(status, req, peer);
     assert.equal(res.statusCode, 200, `状态 ${res.statusCode}：${JSON.stringify(res.body)}`);
@@ -134,7 +114,19 @@ test('新宿主：用宿主交回的 peer，不再调 fence', async () => {
   });
 });
 
-test('新宿主：非 owner 的 peer 仍然 403', async () => {
+test('面板 API：peer 没有 principal 或 kind 未定义时沿用历史语义放行', async () => {
+  await withHost(async (routes) => {
+    const status = routes.get('/roost/api/status');
+    for (const peer of [{ id: 'peer-legacy-1' }, { id: 'peer-legacy-2', principal: {} }]) {
+      const req = loopbackReq();
+      const res = await call(status, req, peer);
+      assert.equal(res.statusCode, 200, `状态 ${res.statusCode}：${JSON.stringify(res.body)}`);
+      assert.equal(req[PEER], peer, 'peer 要挂到 req 上给审计用');
+    }
+  });
+});
+
+test('面板 API：非 owner 的 peer 仍然 403', async () => {
   await withHost(async (routes) => {
     const status = routes.get('/roost/api/status');
     const res = await call(status, loopbackReq(), { id: 'p-member', principal: { kind: 'member' } });
@@ -142,13 +134,11 @@ test('新宿主：非 owner 的 peer 仍然 403', async () => {
   });
 });
 
-test('扩展静态页：两代宿主都不走 fence', async () => {
+test('扩展静态页：anonymous 路由不走 owner 校验', async () => {
   await withHost(async (routes) => {
     const ext = routes.get('/roost/api/ext-pages');
-    const req = () => ({ headers: { host: 'evil.example.com' }, url: '/roost/api/ext-pages?id=x&file=y' });
-    const oldHost = await call(ext, req());
-    const newHost = await call(ext, req(), undefined);
-    assert.notEqual(oldHost.statusCode, 403, `旧宿主把静态页拦了：${JSON.stringify(oldHost.body)}`);
-    assert.notEqual(newHost.statusCode, 403, `新宿主把静态页拦了：${JSON.stringify(newHost.body)}`);
+    const req = { headers: { host: 'evil.example.com' }, url: '/roost/api/ext-pages?id=x&file=y' };
+    const res = await call(ext, req, undefined);
+    assert.notEqual(res.statusCode, 403, `静态页被拦了：${JSON.stringify(res.body)}`);
   });
 });

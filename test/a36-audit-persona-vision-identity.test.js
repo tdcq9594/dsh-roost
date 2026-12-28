@@ -71,7 +71,7 @@ async function bootHost({ cfg = {}, sessions = {}, ownership = null } = {}) {
       headers: { host: '127.0.0.1:17321', 'sec-fetch-site': 'same-origin' },
       [Symbol.asyncIterator]: async function* () { if (body) yield Buffer.from(JSON.stringify(body)); },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     const raw = Buffer.concat(chunks);
     return { status: res.statusCode, json: raw.length ? JSON.parse(raw.toString('utf8')) : null };
   };

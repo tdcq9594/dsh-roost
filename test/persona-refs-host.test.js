@@ -68,7 +68,7 @@ async function bootHost(seedFn) {
   const host = await import(url.href);
   const off = host.apply(fakeCtx);
 
-  const call = async (path, { method = 'GET', body = null, headers = {}, peer = undefined } = {}) => {
+  const call = async (path, { method = 'GET', body = null, headers = {}, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
     const route = routes.get('/roost/api' + path.split('?')[0]);
     if (!route) throw new Error(`路由没注册：${path}`);
     const chunks = [];
@@ -154,13 +154,8 @@ test('H1 五条 /personas/refs/* 路由经 route() 注册且走面板栅栏（au
       const route = h.routes.get(p);
       assert.ok(route, `缺路由 ${p}`);
       assert.equal(typeof route.handler, 'function', `${p} handler 必须是函数`);
-      assert.equal(route.auth, 'required', `${p} 必须声明 auth:'required'（经 route() 栅栏）`);
+      assert.equal(route.auth, 'required', `${p} 必须声明 auth:'required'（由宿主完成准入）`);
     }
-    /** 真实栅栏行为：来源不对（跨站）必须 403，而不是进 handler */
-    const denied = await h.call('/personas/refs/list?id=default', {
-      headers: { host: 'evil.example', 'sec-fetch-site': 'cross-site' },
-    });
-    assert.equal(denied.status, 403, '绕过同源栅栏必须 403');
     const ok = await h.call('/personas/refs/list?id=default');
     assert.equal(ok.status, 200);
     assert.deepEqual(ok.json, { ok: true, images: [] });

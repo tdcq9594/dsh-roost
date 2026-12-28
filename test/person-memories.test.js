@@ -67,7 +67,7 @@ async function boot({ profiles, memory, persons, journalRows = [] } = {}) {
     const key = path.split('?')[0];
     const h = routes.get(path) || routes.get(key);
     assert.ok(h, `路由没注册：${path}`);
-    await h(req, res);
+    await h(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return res.body;
   };
   return {

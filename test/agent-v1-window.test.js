@@ -155,8 +155,8 @@ test('独立会话按 modelOf 带上 provider/model，且不传未校验的 thin
   });
   const r = await a.createOne({ sessionId: 'bili-duty', clientId: 'bili' });
   assert.equal(r.ok, true);
-  assert.equal(created[0].provider, 'deepseek');
-  assert.equal(created[0].model, 'deepseek-chat');
+  assert.deepEqual(created[0].agentOptions, { provider: 'deepseek', model: 'deepseek-chat' });
+  assert.equal(created[0].provider, undefined, '不再携带旧版顶层字段');
   assert.equal(created[0].reasoningEffort, undefined,
     'reasoningEffort 是 adapter 私有值，没经 resolveModelInfo 校验不许硬塞');
   assert.deepEqual(selections[0], ['select', { provider: 'deepseek', model: 'deepseek-chat' }]);

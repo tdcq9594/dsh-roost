@@ -56,8 +56,8 @@ export function audit(entry: any = {}) {
 /**
  * 把宿主交回的 Peer 压成可记录的一行。
  *
- * `principal` 缺席按 owner——**必须和 `fence.js` 的判定一致**，
- * 否则会出现「fence 放行了、审计却记成 unknown」的自相矛盾。
+ * `principal` 缺席按 owner——**和路由层 `route()` 的判定一致**，
+ * 否则会出现「路由放行了、审计却记成 unknown」的自相矛盾。
  *
  * id 只留前 8 位：够区分是谁，又不至于把完整标识写进日志。
  *

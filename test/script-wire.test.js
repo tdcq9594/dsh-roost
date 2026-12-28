@@ -190,7 +190,7 @@ async function bootHost({ dataDir, scripts = { enabled: true }, port = 0, extraC
     };
     const h = routes.get(path);
     assert.ok(h, `路由没注册：${path}`);
-    await h(req, res);
+    await h(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return res;
   };
   const quick = (op, arg) => call('/roost/api/quick', { viaExt: '@panel', op, arg });

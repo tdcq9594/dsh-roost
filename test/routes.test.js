@@ -209,7 +209,7 @@ async function bootHost(cfgPatch = {}, seed = {}) {
    * `preBody` 模拟「宿主自己的 webServer 已经把请求体读完并挂到 req.body 上」。
    * 我们不知道 DSH 到底预不预读，所以两种形态都要测（见文件末尾 /autotelic/* 那组）。
    */
-  const call = async (path, { method = 'GET', body = null, headers = {}, preBody = undefined } = {}) => {
+  const call = async (path, { method = 'GET', body = null, headers = {}, preBody = undefined, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
     const handler = routes.get('/roost/api' + path.split('?')[0]);
     if (!handler) throw new Error(`路由没注册：${path}`);
     /**
@@ -249,15 +249,14 @@ async function bootHost(cfgPatch = {}, seed = {}) {
       ...(preBody !== undefined ? { body: preBody } : {}),
       /**
        * 真实面板请求就是这样：回环 Host + 同源标记。
-       * 路由层现在统一过栅栏（`fence.js`），少了这两个头会被 403——
-       * 那不是测试噪音，正是要断言的行为（见文件末尾那两条）。
+       * DSH 0.4 的 webServer 会按 `auth: 'required'` 完成准入后把 Peer 交给 handler。
        */
       headers: { host: '127.0.0.1:17321', 'sec-fetch-site': 'same-origin', ...headers },
       [Symbol.asyncIterator]: async function* () {
         if (body) yield Buffer.from(JSON.stringify(body));
       },
     };
-    await handler(req, res);
+    await handler(req, res, peer);
     /**
      * 等响应真的写完。
      *
@@ -1652,30 +1651,28 @@ test('移除 ai-chat：/setup/plugin、/setup/configure、/setup/sync 三条路�
 });
 
 /**
- * 栅栏接没接上 —— 这一层最容易"写了但没挂"。
- *
- * 单测（`fence.test.js`）只证明判定表是对的；这里证明 `route()` 真的调了它。
- * 两条都用同一份真实数据，只换请求头，排除别的变量。
+ * 路由鉴权：宿主按 `auth: 'required'` 准入后把 Peer 作为第三参数交给 handler；
+ * 本插件只负责校验 Peer 是否为本机所有者，以及拦截 opaque origin（Origin: null）。
  */
-test('路由：非回环 Host 一律 403（局域网网页打不到本机面板）', async () => {
+test('路由：非 owner Peer 一律 403（面板 API 只认本机所有者）', async () => {
   const { call, off } = await bootHost({}, SEED);
-  const ok = await call('/mind', { headers: { host: '127.0.0.1:17321' } });
-  assert.equal(ok.status, 200, '前提：本机请求是通的');
+  const ok = await call('/mind');
+  assert.equal(ok.status, 200, '前提：owner Peer 请求是通的');
 
-  const bad = await call('/mind', { headers: { host: '192.168.1.9:17321' } });
-  assert.equal(bad.status, 403, '换成本机以外的 Host 必须被拒');
+  const bad = await call('/mind', { peer: { id: 'p-member', principal: { kind: 'member' } } });
+  assert.equal(bad.status, 403, '非 owner 必须被拒');
   assert.equal(bad.json.ok, false);
   off?.();
 });
 
-test('路由：跨站标记 403，写接口同样拦住', async () => {
+test('路由：opaque origin（Origin: null）一律 403', async () => {
   const { call, off } = await bootHost({}, SEED);
   const bad = await call('/journal', {
     method: 'POST',
     body: { id: 'whatever' },
-    headers: { 'sec-fetch-site': 'cross-site' },
+    headers: { origin: 'null' },
   });
-  assert.equal(bad.status, 403, 'POST /journal 是删日记的入口，跨站必须拒');
+  assert.equal(bad.status, 403, 'POST /journal 是删日记的入口，opaque origin 必须拒');
   off?.();
 });
 

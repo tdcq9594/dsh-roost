@@ -353,7 +353,7 @@ async function bootHost(cfgPatch = {}) {
         if (body) yield Buffer.from(JSON.stringify(body));
       },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     const raw = Buffer.concat(chunks);
     const isJson = String(headers['content-type'] || '').includes('json');
     return { status: res.statusCode, headers, text: raw.toString('utf8'), json: isJson && raw.length ? JSON.parse(raw.toString('utf8')) : null };

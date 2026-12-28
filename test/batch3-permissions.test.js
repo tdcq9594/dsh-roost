@@ -112,7 +112,7 @@ test('guard 真的挂到 systemPrompt.context：name / order / text 都是运行
       headers: { host: '127.0.0.1:8931' },
       async *[Symbol.asyncIterator]() { yield '{}'; },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
 
     const g = registered.find((c) => c.name === 'roost-guard');
     assert.ok(g, 'guard 没挂上');

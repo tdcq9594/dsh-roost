@@ -405,7 +405,7 @@ async function bootHost(t, prepare) {
     };
     const h = routes.get(path);
     assert.ok(h, `路由没注册：${path}`);
-    await h(req, res);
+    await h(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return res;
   };
   return { data, logs, call, status: () => call('/roost/api/backup/status') };

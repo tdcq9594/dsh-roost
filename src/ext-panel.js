@@ -616,10 +616,9 @@ export function createExtPanel({ dir = dataDir(), extRoot = dir, registry, clien
         /**
          * §7「最小授权」/ §12「prompt:write / say:write 单独授权、默认关」。
          * 高权限 scope 要「主人 + 二次确认」两道，默认值什么都不给。
-         * ⚠️ confirm 是 **UX / 纵深层，不是安全边界**：fence 降级时
-         * （§11 坑 5 / fence.js:166-170）本机进程本就能调全部 /quick op、读
-         * secrets 明文，自己把 confirm 勾成 true 也拦不住。要真挡需要会话凭证，
-         * 那是既有边界、不属本阶段范围，别把这条写成硬承诺。
+         * ⚠️ confirm 是 **UX / 纵深层，不是安全边界**：本机进程本就能调全部
+         * /quick op、读 secrets 明文，自己把 confirm 勾成 true 也拦不住。要真挡
+         * 需要会话凭证，那是既有边界、不属本阶段范围，别把这条写成硬承诺。
          */
         const sensitive = want.filter((s) => SENSITIVE_SCOPES.includes(s));
         if (sensitive.length) {
@@ -627,7 +626,7 @@ export function createExtPanel({ dir = dataDir(), extRoot = dir, registry, clien
                 return { ok: false, reason: 'needs_confirm', message: `高权限 scope 需要二次确认：${sensitive.join('、')}` };
             }
             /**
-             * 只挡**明确**的低权档。`fence.js` 已经保证 /quick 的调用方是 owner；
+             * 只挡**明确**的低权档。`route()` 已经保证 /quick 的调用方是 owner；
              * 无 PEER 时 `peerSummary()` 返回 'unknown'（§11 坑 5：无 principal 按
              * owner 放行），拿 'unknown' 硬判非 owner 会把正常面板一起挡掉。
              */
@@ -892,7 +891,7 @@ export function createExtPanel({ dir = dataDir(), extRoot = dir, registry, clien
             recent: rejections?.recent?.(limit) ?? [],
             layers: [
                 layer('fence', [
-                    `面板 /quick 走 fence() 与 principal 判定；无 principal 按 owner`,
+                    `面板 /quick 走 route() 宿主鉴权与 principal 判定；无 principal 按 owner`,
                     `/v1 独立 Bearer 令牌体系，401/403/429 均记这一层`,
                 ]),
                 layer('capabilities', [

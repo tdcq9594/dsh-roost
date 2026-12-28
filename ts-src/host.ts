@@ -184,7 +184,7 @@ import { createExternalAnnotations } from './gallery-annotations.js';
 import { createSpeakUp, shouldFire, DEFAULTS as SPEAKUP_DEFAULTS } from './speakup.js';
 import { createProactiveQueue, createProactiveDispatcher } from './ext-proactive.js';
 import { createWakeupLedger, wakeupPlan, wakeupCycleOf, WAKEUP_DEFAULTS, WAKEUP_WINDOWS } from './wakeup.js';
-import { createFence, PEER } from './fence.js';
+import { PEER } from './peer.js';
 import { audit, peerSummary } from './audit.js';
 import { createGroupAdmin } from './group-admin.js';
 import {
@@ -4001,7 +4001,7 @@ export function apply(ctx) {
    *
    * `/v1` 挂在 `createInboundServer` 的同一个端口上（受管块的
    * `ROOST_API_URL` 就是按 `server.port` 生成的），**不走 `route()` 的
-   * `fence()` 面板鉴权**：扩展拿的是 Bearer 客户端令牌，不是面板密钥。
+   * 面板鉴权**：扩展拿的是 Bearer 客户端令牌，不是面板会话。
    * 独立会话的 `agent.*` 由 `agentV1` 提供，其余 `/v1` 业务端点按方案
    * 排在阶段 4 / 5，骨架阶段未接线时明确回 501。
    */
@@ -12827,7 +12827,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
    * 给会话套模型：**按聊天覆盖 > DSH 全局默认**（E6）。
    *
    * 写入口优先用官方 `agent.model.select({provider, model, reasoningEffort?})`；
-   * 桌面版的 `remote.session.selectModel` 保留作回退（老部署没有前者）。
+   * 拿不到 agent 时回退 0.4 的 `sessionController.selectModel`。
    *
    * E8：写之前先问 `ctx.llm.resolveModelInfo` 这个模型支持哪几档思考强度，
    * 不支持就不传——官方文档明确「显式 effort 会在任何 provider I/O 之前校验，
@@ -12876,12 +12876,12 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         ...(effort ? { reasoningEffort: effort } : {}),
       };
 
-      /** 官方入口优先；拿不到 agent（刚建的会话还没 resolve）再走 0.4 sessionController / 桌面版 remote */
+      /** 官方入口优先；拿不到 agent（刚建的会话还没 resolve）再走 0.4 sessionController */
       const agent = ctx.agents?.get?.(sessionId) || ctx.agents?.get?.('session-' + sessionId);
       if (typeof agent?.model?.select === 'function') {
         await agent.model.select(choice);
       } else {
-        if (!(await selectModelFallback(sessionId, choice))) { modelFailed.add(sessionId); warnOnce('no-select', '宿主没有暴露 agent.model.select / sessionController.selectModel / session.selectModel，新会话可能拿不到模型'); return; }
+        if (!(await selectModelFallback(sessionId, choice))) { modelFailed.add(sessionId); warnOnce('no-select', '宿主没有暴露 agent.model.select / sessionController.selectModel，新会话可能拿不到模型'); return; }
       }
       modelApplied.add(sessionId);
       modelFailed.delete(sessionId);
@@ -12895,11 +12895,11 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
     }
   }
 
-  /** 0.4 sessionController.selectModel 优先，旧桌面版 remote.session.selectModel 保留；都无返回 false */
+  /** DSH 0.4 的 sessionController.selectModel；拿不到返回 false */
   async function selectModelFallback(sessionId, choice) {
     let ctl = null; try { ctl = controller(); } catch { ctl = null; }
-    if (typeof ctl?.selectModel === 'function') { await ctl.selectModel({ sessionId, ...choice }); return true; }
-    const remote = ctl?.remote?.session; if (typeof remote?.selectModel !== 'function') return false; await remote.selectModel({ sessionId, ...choice }); return true;
+    if (typeof ctl?.selectModel !== 'function') return false;
+    await ctl.selectModel({ sessionId, ...choice }); return true;
   }
 
   async function agentFor(rawChat) {
@@ -18420,18 +18420,6 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
      * 代价是那一两个接口 404，但插件整体能起来，比全死强。
      */
     /**
-     * 面板 API 的请求栅栏（详见 `fence.js` 顶部）。
-     *
-     * 为什么放在 `route()` 这一层而不是每条路由各写一遍：这里有 **48 条**路由，
-     * 逐条写必漏（上一轮我就漏了二十多条）。包在注册口上一次覆盖全部，
-     * 也不会因为以后新加路由而忘掉。
-     */
-    const fence = createFence({
-      connection: () => (typeof ctx.get === 'function' ? ctx.get('connection') : null),
-      log: (m) => log.warn(m),
-    });
-
-    /**
      * 注册一条面板 API。
      *
      * `skipFence` 只给扩展自带的静态页面用：iframe 导航请求带不了自定义头，
@@ -18457,7 +18445,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           auth: skipFence ? 'anonymous' : 'required',
           handler: (req, res, peer) => {
             /**
-             * 先过栅栏再进 handler。
+             * 先过 Origin 检查与 Peer 校验再进 handler。
              *
              * 注意这里**包括读接口**：`GET /journal` 能翻出全部日记原文，
              * 读和写一样是隐私。宿主自己的 API 也是这么做的。
@@ -18481,39 +18469,18 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             }
             if (!skipFence) {
               /**
-               * **新宿主：Peer 由宿主交回，直接用，别再二次鉴权。**
-               *
-               * 0.2.3 起 webServer 已经按 `auth` 做完准入，handler 第三参数就是
-               * 那个 Peer。以前这里会再调一次 `fence(req)` → `connection.admit()`，
-               * 等于对同一个请求鉴权两次；新版 `admit()` 要求
-               * `ConnectionTrustRequest` 形状，与裸 `IncomingMessage` 不完全一致，
-               * 会误判成未授权 → 面板所有接口 403，前端只看到「读不到宿主状态」。
+               * 宿主按 `auth: 'required'` 完成准入后，handler 第三参数就是调用方 Peer。
+               * 拿不到 Peer 就无法确认身份，直接拒绝（fail-closed）。
                */
-              if (peer) {
-                req[PEER] = peer;
-                const kind = peer?.principal?.kind;
-                if (kind !== undefined && kind !== 'owner') {
-                  log.warn(`面板 API 拒绝 ${path}：调用方不是本机所有者`);
-                  return send(res, 403, { ok: false, message: '调用方不是本机所有者' });
-                }
-              } else {
-                /**
-                 * **旧宿主：没有 Peer 参数，走原来的栅栏。**
-                 *
-                 * 0.2.2-rc.1 及之前 `handler` 只收 `(req, res)`，第三参数恒为
-                 * `undefined`；这条路必须原样保留，否则旧版 DSH 上的面板会
-                 * 失去唯一一道鉴权。
-                 */
-                let bad = null;
-                try {
-                  bad = fence(req);
-                } catch (e) {
-                  bad = { status: 403, why: `请求栅栏异常：${e?.message ?? e}` };
-                }
-                if (bad) {
-                  log.warn(`面板 API 拒绝 ${path}：${bad.why}`);
-                  return send(res, bad.status, { ok: false, message: bad.why });
-                }
+              if (!peer) {
+                log.warn(`面板 API 拒绝 ${path}：宿主未交回调用方身份`);
+                return send(res, 403, { ok: false, message: '无法确认调用方身份' });
+              }
+              req[PEER] = peer;
+              const kind = peer?.principal?.kind;
+              if (kind !== undefined && kind !== 'owner') {
+                log.warn(`面板 API 拒绝 ${path}：调用方不是本机所有者`);
+                return send(res, 403, { ok: false, message: '调用方不是本机所有者' });
               }
             }
             return Promise.resolve(handler(req, res)).catch((e) => send(res, 500, { ok: false, message: e.message }));
@@ -19434,7 +19401,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /**
        * F2 B1：后台任务台账只读列表（`GET /background/tasks`）。
        *
-       * 走 `route()` 自动过 fence（非 owner 403）；响应只含 `viewOf` 白名单字段
+       * 走 `route()` 自动校验 Peer（缺 Peer / 非 owner 403）；响应只含 `viewOf` 白名单字段
        * （id/kind/status/时间/进度/摘要/错误），不含 params、dedupeKey、正文。
        * `enabled=false` 时也可查询（返回历史台账或空列表）。
        */
@@ -19476,7 +19443,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        * 只返回脱敏摘要白名单：id / state / created / endedAt / ms / notice。
        * 绝不返回 goal / result / instruction / 子级路径 / 完整 chatId / openid / room；
        * notice 只取 state 与 attempts（不含 reason 文本）。活跃优先，最多 20 条。
-       * 仅 GET（其它方法 405），无任何写操作；走 route() 自动过 fence（非 owner 403）。
+       * 仅 GET（其它方法 405），无任何写操作；走 route() 自动校验 Peer（缺 Peer / 非 owner 403）。
        */
       route('/tasks', (req, res) => {
         if ((req.method || 'GET').toUpperCase() !== 'GET') {
@@ -19525,7 +19492,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /**
        * U61（P1）待批准授权票据只读摘要（`GET /approvals`）。
        *
-       * 走 `route()` 自动过 fence（非 owner 403）。响应只有脱敏白名单：
+       * 走 `route()` 自动校验 Peer（缺 Peer / 非 owner 403）。响应只有脱敏白名单：
        * `{ id 前 8 位, op, summary, createdAt, expiresAt, state }`——**不含**
        * 参数原文 / URL / owner / chatId / digest；只列 pending。仅 GET（其它 405）。
        * `security.approval.viaPanel=false` 时整条路由 403（不暴露任何票据信息）。
@@ -19543,7 +19510,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /**
        * U61（P1）面板结算授权票据（`POST /approvals/resolve {id, decision, nonce?}`）。
        *
-       * 仅 owner 会话（`route()` 自动过 fence）；与 QQ 按钮**先到先赢**：后到
+       * 仅 owner 会话（`route()` 自动校验 Peer）；与 QQ 按钮**先到先赢**：后到
        * 返回 `{ ok:false, code:'E_SETTLED' }` 回执（不抛、不重复执行）。非法请求
        * 400；`viaPanel=false` 403；结算业务失败统一 200 + ok:false + code。
        */
@@ -19584,7 +19551,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /**
        * F2 B2：后台任务取消（`POST /background/tasks/cancel {id}`）。
        *
-       * 同样在 `route()` 里注册 → 自动过 fence（非 owner 403）；仅 POST（其它 405）。
+       * 同样在 `route()` 里注册 → 自动校验 Peer（缺 Peer / 非 owner 403）；仅 POST（其它 405）。
        * 缺 id 400 / 未找到 404；`enabled=false` 也允许取消已有任务（止血操作）。
        * runner 的取消语义：queued 立即 cancelled；running 只标 cancelRequested
        * 并 abort，等生产方确认或 `cancelGraceSec` 后按 cancel-timeout 收尾。
@@ -19727,11 +19694,10 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           listening: Boolean(server?.server?.listening),
           serverError: server?.lastError || '',
           /**
-           * 宿主没有 `connection` 服务时的降级状态：面板 API 只剩
-           * 「回环 Host + 同源」这道本地判定，**没有浏览器会话鉴权**。
-           * 面板要据此显式提示，不能静默降级。
+           * 旧版本地栅栏降级标记：DSH 0.4 宿主按 `auth: 'required'` 完成鉴权，
+           * 面板 API 不再需要本地降级判定，恒为 false（字段保留给前端读取）。
            */
-          fenceDegraded: safe('fence', () => Boolean(fence.isDegraded?.()), false),
+          fenceDegraded: false,
           wantPort: cfg.server.port,
           // actualPort 是个函数，忘了加括号会得到「函数本身」（JSON 里直接消失）
           actualPort: safe('actualPort', () => server?.actualPort?.() ?? 0, 0),
@@ -19859,8 +19825,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /**
        * 快捷操作：面板/按钮点完由 ai-chat 转发到这里执行。
        *
-       * **鉴权只有一道，在 `route()` 外面那层 `fence()` 里**：它问宿主的
-       * `connection.admit()` 要 Peer，`peer.principal.kind !== 'owner'` 直接 403。
+       * **鉴权只有一道，在 `route()` 里**：宿主按 `auth: 'required'` 准入后把
+       * Peer 交给 handler，`peer.principal.kind !== 'owner'` 直接 403。
        * 所以这里不再校验任何身份字段——以前校验的是 `body.actor`，那是调用方
        * 自己填的，写 `{bucket:'owner'}` 就能自称主人，看着像第二道锁，其实是
        * 一道没上锁的门。
@@ -19872,12 +19838,12 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         const body = await readBody(req);
 
         /**
-         * 鉴权已经在 `fence()` 里做完了：`peer.principal.kind !== 'owner'` 直接 403。
+         * 鉴权已经在 `route()` 里做完了：`peer.principal.kind !== 'owner'` 直接 403。
          *
          * **不要再读 `body.actor`。** 那是调用方自己填的字段，写
          * `{"actor":{"bucket":"owner"}}` 就能自称主人；以前的实现信的正是它，
          * 注释却写着「不能只信转发方」——两句话互相矛盾，而且看不出错，
-         * 因为 fence 在上面已经挡过一道，它从来没被真正考验过。
+         * 因为 `route()` 在上面已经挡过一道，它从来没被真正考验过。
          */
         const who = peerSummary(req[PEER]);
 
@@ -23104,7 +23070,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        * `db` 缺省 = `journal`：031 的调用点一个都不用改。
        *
        * 信任模型沿用面板现状：这些路由与 `/memory`、`/journal` 同处，
-       * 过同一道 `fence`，不额外发明鉴权层。
+       * 过同一道 `route()` 宿主鉴权，不额外发明鉴权层。
        */
 
       /**
@@ -23571,7 +23537,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /**
        * U45 B2：按人「按记忆重写档案」。
        *
-       * 走 `route()` 自动过 fence（非 owner 403、旧宿主令牌栅栏）；
+       * 走 `route()` 自动过宿主鉴权（缺 Peer / 非 owner 403）；
        * **不新增 `/quick` op**（不进 ext-quick-scopes，扩展无法触发模型花费）。
        * 闸门顺序：缺 key 400 → 开关/总开关 409 → 档案不存在 404 → 冷却 429
        * → 全局单飞 409 → 素材 <3 明确拒绝（不调模型）。
@@ -25509,8 +25475,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        *   · WebUI：`webui.port`，被占用还会往后顺延（`listenWithFallback`），
        *     真正应答的端口只有 `setup` 的探活知道（`activePort`）
        *
-       * 为什么返回地址而不是 302：面板 API 有请求栅栏（`fence.js`），而**浏览器
-       * 顶层导航带不了自定义头**，`window.open` 一条插件路由会直接 403。
+       * 为什么返回地址而不是 302：面板 API 走宿主 `auth: 'required'` 鉴权，而**浏览器
+       * 顶层导航带不了会话凭据**，`window.open` 一条插件路由会直接 403。
        * 所以让前端按正常 `fetch` 取地址、再打开。
        *
        * 地址里可能带访问密钥（`setup.webuiUrl()` 本来就带 key，向导那一屏也是
@@ -26288,7 +26254,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       /**
        * U56：保存单条指令覆盖（POST JSON，≤64KB）。
        *
-       * 写操作只认本机所有者（`route()` 的 `fence()` 统一挡）；成功写审计、
+       * 写操作只认本机所有者（`route()` 统一校验 Peer）；成功写审计、
        * 立刻触发一次 `reportExtCatalog()` 让别名/禁用生效；读走
        * `GET /panel/chat-commands`。状态码：400 字段/JSON 不合法、403 栅栏、
        * 404 未知命令、405 非 POST、409 revision/别名/保留名冲突、413 超体、
@@ -27368,7 +27334,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         });
         res.end(buf);
       /**
-       * **不过 fence**：iframe 导航请求带不了自定义头，过栅栏会被 403。
+       * **不校验 Peer**：iframe 导航请求带不了凭据，由宿主 `anonymous` 策略放行。
        * 这里发的是扩展目录里、清单声明过的 HTML，本身就是给面板画的页面；
        * 路径已经卡在扩展目录内，读不到宿主的任何文件。
        */
@@ -29615,7 +29581,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
        * 路由用模板字面量注册：`routes.test.js` 的前后端对齐正则只采集单引号
        * `route('...')`，而这里 5 条路由与面板调用点成对出现，避免既有对齐
        * 断言把「模板注册 + 模板调用」误判成漂移。
-       * 全部走 `route()` 默认栅栏（auth:'required' + Peer owner / fence）；
+       * 全部走 `route()` 默认鉴权（auth:'required' + Peer owner）；
        * 上传只收 PNG/JPEG/WebP 的 dataURL，落盘目录与文件名由 store 生成，
        * `/refs/file` 只按 imageId 查表、`Content-Type` 取魔数并带 nosniff。
        */

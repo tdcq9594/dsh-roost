@@ -778,7 +778,7 @@ async function bootHost({ cfgPatch = {}, seedFn = null } = {}) {
         if (body !== null) yield Buffer.from(JSON.stringify(body));
       },
     };
-    await Promise.resolve(route.handler(req, res));
+    await Promise.resolve(route.handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } }));
     let fallback = null;
     await Promise.race([
       finished,

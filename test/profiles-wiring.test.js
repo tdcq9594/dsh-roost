@@ -150,7 +150,7 @@ async function boot({ enabled = false, seedProfile = true, seed = null } = {}) {
     };
     const key = routes.has(path) ? path : [...routes.keys()].find((k) => k.endsWith(path));
     assert.ok(key, `路由没注册：${path}`);
-    await routes.get(key)(req, res);
+    await routes.get(key)(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return res;
   };
   const quick = (op, arg) => call('/roost/api/quick', { viaExt: '@panel', op, arg });

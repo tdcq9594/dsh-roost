@@ -201,7 +201,7 @@ test('4.3：host 定时备份落盘 + keep 删旧（备份一条龙）', async (
   assert.ok(key, '/backup/run-now 没注册');
   const res = { statusCode: 0, setHeader() {}, end(s) { this.body = JSON.parse(s); } };
   /** Host 必须是回环地址——面板围栏（防 DNS rebinding）会拒绝 'x' 这类占位值 */
-  await routes.get(key)({ method: 'POST', url: '/backup/run-now', headers: { host: '127.0.0.1:8931' } }, res);
+  await routes.get(key)({ method: 'POST', url: '/backup/run-now', headers: { host: '127.0.0.1:8931' } }, res, { id: 'test-owner', principal: { kind: 'owner' } });
   assert.equal(res.body.ok, true, '立即备份要成功');
   assert.ok(res.body.name?.endsWith('.zip'), '要返回备份文件名');
   const left = listBk(bdir).filter((n) => n.startsWith('dsh-roost-backup-') && n.endsWith('.zip'));

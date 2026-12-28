@@ -53,7 +53,7 @@ async function boot({ effects = false, valence = 0 } = {}) {
       headers: { host: '127.0.0.1:8931' },
       async *[Symbol.asyncIterator]() { yield JSON.stringify({ viaExt: '@panel', ...body }); },
     };
-    await routes.get('/roost/api/quick')(req, res);
+    await routes.get('/roost/api/quick')(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return res;
   };
   return {

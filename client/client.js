@@ -2636,10 +2636,6 @@ window.__ModuleLoader__.load({
                     + (st.serverError ? `原因：${st.serverError}。` : '')
                     + ' 常见是端口被占或上一轮没退干净——重启 DSH 让端口释放。'));
             }
-            if (st.fenceDegraded) {
-                return h('div', { className: 'roost-banner bad' }, h('b', null, '面板接口没有会话鉴权。'), h('i', null, '当前宿主没有 connection 服务，面板只剩「本机 + 同源」校验——'
-                    + '本机上的任何程序都能调这些接口。功能不受影响，但别在共用机器上长期这样跑。'));
-            }
             if (st.pathErrorCount) {
                 /**
                  * 链路错误：消息进来了但没处理成一轮，或者轮次成了但回话发不出去。

@@ -113,7 +113,7 @@ test('D10：/mind 能看到峰谷状态，但调度没被它改动', async (t) =
   const key = [...routes.keys()].find((k) => k.endsWith('/mind'));
   assert.ok(key, '/mind 路由没注册');
   const res = { statusCode: 0, setHeader() {}, end(s) { this.body = JSON.parse(s); } };
-  await routes.get(key)({ method: 'GET', url: '/mind', headers: { host: '127.0.0.1:8931' } }, res);
+  await routes.get(key)({ method: 'GET', url: '/mind', headers: { host: '127.0.0.1:8931' } }, res, { id: 'test-owner', principal: { kind: 'owner' } });
 
   const s = res.body.offpeak;
   assert.ok(s && typeof s === 'object', '/mind 要给出峰谷状态');

@@ -203,7 +203,7 @@ async function boot({
         if (body !== undefined && body !== null) yield JSON.stringify(body);
       },
     };
-    await h(req, res);
+    await h(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return { status: res.statusCode, body: res.body };
   };
 
@@ -783,7 +783,7 @@ async function bootInbound({ config = {}, shortTerm = null, event = null } = {})
       method, url: `/roost/api${path}`, headers: { host: '127.0.0.1:8931' },
       async *[Symbol.asyncIterator]() { if (body !== undefined && body !== null) yield JSON.stringify(body); },
     };
-    await h(req, res);
+    await h(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return { status: res.statusCode, body: res.body };
   };
 

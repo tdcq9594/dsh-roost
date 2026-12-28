@@ -547,7 +547,7 @@ async function bootHost({ ledger = null, chatProfiles = null, reply = null } = {
         if (body !== undefined && body !== null) yield JSON.stringify(body);
       },
     };
-    await h(req, res);
+    await h(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return { status: res.statusCode, body: res.body };
   };
 

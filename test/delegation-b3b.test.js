@@ -306,7 +306,7 @@ test('B3b-⑦ GET /tasks 已注册，仅 GET，返回脱敏字段，无写方法
         res.setHeader = noop;
         res.writeHead = (code) => { res.statusCode = Number(code); return res; };
         const req = { url: '/tasks', method, headers: { host: '127.0.0.1:17321', 'sec-fetch-site': 'same-origin' } };
-        await handler(req, res);
+        await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
         const raw = Buffer.concat(chunks).toString('utf8');
         return { status: res.statusCode, json: raw ? JSON.parse(raw) : null };
       };
@@ -443,7 +443,7 @@ test('B3b-⑦ /tasks 非空运行时：返回脱敏摘要白名单，不泄漏 g
       await handler({
         url: '/tasks', method: 'GET',
         headers: { host: '127.0.0.1:17321', 'sec-fetch-site': 'same-origin' },
-      }, res);
+      }, res, { id: 'test-owner', principal: { kind: 'owner' } });
       const raw = Buffer.concat(chunks).toString('utf8');
       assert.equal(res.statusCode, 200);
       const json = JSON.parse(raw);

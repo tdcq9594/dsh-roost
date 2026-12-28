@@ -406,11 +406,13 @@ test('接线：面板 API 拒绝 Origin: null，/ext-pages 豁免', () => {
 
   assert.match(block, /req\.headers\?\.origin === 'null'/, '要判 Origin: null');
   assert.match(block, /if \(!skipFence && req\.headers\?\.origin === 'null'\)/, '只在走栅栏的路由上拦');
-  /** 顺序：Origin 判断必须在 fence 之前，否则栅栏先放行了 */
+  /** 顺序：Origin 判断必须在 Peer 校验之前 */
   assert.ok(
-    block.indexOf("origin === 'null'") < block.indexOf('fence(req)'),
-    'Origin 判断要在 fence 之前',
+    block.indexOf("origin === 'null'") < block.indexOf('if (!peer)'),
+    'Origin 判断要在 Peer 校验之前',
   );
+  assert.match(block, /if \(!peer\)/, '缺宿主 Peer 时 fail-closed 403');
+  assert.equal(block.includes('fence(req)'), false, '不再回退旧宿主本地栅栏');
   /** /ext-pages 走 skipFence，天然豁免（路由体很长，窗口要够大） */
   const ep = SRC.indexOf("route('/ext-pages'");
   assert.ok(ep > 0, '找不到 /ext-pages');

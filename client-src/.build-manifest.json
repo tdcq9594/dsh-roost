@@ -64,7 +64,7 @@
     "modules/star-map.mts": "7b189e1e9639abf3897f48c454470a0e41dba195dc853a479a1f9ab5c9b0a4cb",
     "modules/styles.mts": "741878376b97c1b3324c2834c00b451615b2cd6da8b1e05b581362d0a4ffdd64",
     "modules/subscriptions.mts": "c6c7c0dac986422ed8450a70fd11756770269b51c5862e891805cbb6068b745f",
-    "modules/summary-ui.mts": "263bd28ec42c82de6c654d64411f8c90cae432e37c3c29cbf5767612477bb00b",
+    "modules/summary-ui.mts": "fc65767d12deaa7a1ec593cc77b1832ed85a4deab43c3bf3d9a85d392083f785",
     "modules/support.mts": "63fa1571845e4c9b2a42c970a031eb62036f3df5c4d572823f9ddbc92c2727a9",
     "modules/talk.mts": "188cce5e4cf50f1f54ca773d3162c2304c9fd7289f9f6dccd499c18a80fc0e10",
     "modules/target-picker.mts": "587596187ac7fbf417be040c7d019caa5c15d83e542901d50aa773db0aac6627",
@@ -77,6 +77,6 @@
     "../scripts/build-ts.mjs": "48d2a57ea1e9f0642323b0fc9da41cb1d6a1c7dc60f867308a0434bfb32f7169"
   },
   "outputs": {
-    "client.js": "5f8b6636e60bf9e3eeba7671b31e247770010b36156f331afbe73895dde175ea"
+    "client.js": "3e63281b8ccd63c52a2a6c4243dc29e3985f103baff118b38f8d8fbcb5de5276"
   }
 }
