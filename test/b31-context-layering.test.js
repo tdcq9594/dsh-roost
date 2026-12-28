@@ -89,7 +89,7 @@ async function bootHost() {
     headers: { host: '127.0.0.1:8931' },
     async *[Symbol.asyncIterator]() { yield '{}'; },
   };
-  await handler(req, res).catch(() => {});
+  await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } }).catch(() => {});
   await new Promise((r) => setTimeout(r, 60));
   return {
     registered,

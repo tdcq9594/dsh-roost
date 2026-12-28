@@ -671,7 +671,7 @@ async function bootHost(cfgPatch = {}) {
   const host = await import(url.href);
   const off = host.apply(fakeCtx);
 
-  const call = async (path, { method = 'GET', body = null, headers = {}, peer = undefined } = {}) => {
+  const call = async (path, { method = 'GET', body = null, headers = {}, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
     const handler = routes.get('/roost/api' + path.split('?')[0]);
     if (!handler) throw new Error(`路由没注册：${path}`);
     const chunks = [];
@@ -695,8 +695,7 @@ async function bootHost(cfgPatch = {}) {
         if (body) yield Buffer.from(JSON.stringify(body));
       },
     };
-    if (peer !== undefined) await handler(req, res, peer);
-    else await handler(req, res);
+    await handler(req, res, peer);
     let fallback = null;
     await Promise.race([finished, new Promise((r) => { fallback = setTimeout(r, 2000); })]);
     if (fallback) clearTimeout(fallback);

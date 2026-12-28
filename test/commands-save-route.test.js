@@ -106,7 +106,7 @@ async function bootHost({ cfg = {}, ext = false, runServer = false } = {}) {
         if (payload) yield Buffer.from(String(payload));
       },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     let fallback = null;
     await Promise.race([finished, new Promise((r) => { fallback = setTimeout(r, 2000); })]);
     if (fallback) clearTimeout(fallback);
@@ -288,7 +288,7 @@ test('POST /commands/save：保存覆盖、整条替换、override:null 与 rese
     const first = saveAudits.find((x) => String(x.note || '').includes('host:model aliases=1'));
     assert.ok(first, '审计 note 带 key 与计数');
     assert.equal(first.chatId, 'panel');
-    assert.equal(first.peer, 'unknown');
+    assert.equal(first.peer, 'owner');
     assert.ok(saveAudits.some((x) => String(x.note).includes('host:model reset')));
   } finally { h.off?.(); }
 });

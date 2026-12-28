@@ -86,7 +86,7 @@ async function boot({ marker = null } = {}) {
     };
     const h = routes.get(path);
     assert.ok(h, `路由没注册：${path}`);
-    await h(req, res);
+    await h(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return res;
   };
   const status = () => call('/roost/api/backup/status');

@@ -235,7 +235,7 @@ async function boot({
     globalThis.setInterval = realSI;
   }
 
-  const call = async (path, { method = 'GET', body = undefined, peer = undefined } = {}) => {
+  const call = async (path, { method = 'GET', body = undefined, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
     const res = {
       statusCode: 0,
       headers: {},

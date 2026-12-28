@@ -45,79 +45,19 @@ const chunkText = (c) => {
 };
 /** 旧会话不可恢复时最多尝试的确定性新 id 数（`-v2` … `-v9`，之后再加短随机后缀） */
 const MAX_REBUILD_SUFFIX = 9;
-/**
- * create 参数形状兜底：只有「未知字段 / 参数校验」类错误才值得换一套参数重试。
- * `already exists` 由调用方走复用/重建路径，绝不能被当成形状错误吞掉；
- * `invalid options: meta.cwd is required` 这类参数缺失也不该盲目换形状重试。
- */
-function looksLikeOptionShapeError(msg) {
-    const s = String(msg ?? '');
-    if (/already exists/i.test(s))
-        return false;
-    return /unknown (?:option|property|field|key)|unexpected (?:option|property|field|key)|unrecognized (?:option|property|field|key)|additional propert|not allowed|unsupported (?:option|property|field)|invalid (?:option|property|field|key)\b|option .*?(?:unknown|invalid|unsupported)/i.test(s);
-}
 /** 只认「会话不存在 / 无 cwd」类恢复失败；IPC 超时、权限等错误不能当成旧会话不可恢复 */
 function isSessionNotFoundError(err) {
     const s = String(err?.message ?? err ?? '');
     return /not\s*found|no such|no[-_ ]cwd|_no-cwd|不存在/i.test(s);
 }
-/** 从报错里解析被内核点名拒绝的字段名，避免把「合法字段列表」误判成被拒字段 */
-function rejectedFieldsOf(msg) {
-    const s = String(msg ?? '');
-    const out = new Set();
-    const patterns = [
-        /(?:unknown|unexpected|unrecognized|unsupported|not allowed|invalid)\s+(?:option|property|field|key)?\s*[:=]?\s*["'`]?(meta|agentOptions|persist|preset|provider|model)\b/gi,
-        /["'`]?(meta|agentOptions|persist|preset|provider|model)["'`]?\s+(?:option|property|field|key)?\s*(?:is\s+)?(?:not allowed|unsupported|unknown|unexpected|unrecognized)/gi,
-    ];
-    for (const re of patterns) {
-        let m;
-        while ((m = re.exec(s)) !== null)
-            out.add(m[1]);
-    }
-    return out;
-}
-/** 报错点名了被拒的新字段 → 只用旧参数；点名被拒的旧字段 → 只用新参数 */
-function fallbackCreateModes(msg) {
-    const rejected = rejectedFieldsOf(msg);
-    const modernRejected = rejected.has('meta') || rejected.has('agentOptions');
-    const legacyRejected = rejected.has('persist') || rejected.has('preset') || rejected.has('provider') || rejected.has('model');
-    if (modernRejected && !legacyRejected)
-        return ['legacy'];
-    if (legacyRejected && !modernRejected)
-        return ['modern'];
-    return ['legacy', 'modern'];
-}
-function legacyCreateFields(persist, preset, choice) {
-    const out = { persist: !!persist, preset };
-    if (choice) {
-        out.provider = choice.provider;
-        out.model = choice.model;
-    }
-    return out;
-}
-function metaOfCreate(preset, cwd) {
-    return preset ? { cwd, agentPreset: preset } : { cwd };
-}
-function modernCreateFields(preset, choice, cwd) {
-    const out = {};
-    if (cwd)
-        out.meta = metaOfCreate(preset, cwd);
-    if (choice)
-        out.agentOptions = { provider: choice.provider, model: choice.model };
-    return out;
-}
-/**
- * 同时携带两套 create 参数：旧版 DSH 只读顶层旧字段，0.4 只读 `meta`/`agentOptions`
- * （已从 0.4.0-rc.1 app.asar 的 dsh-agent 核实：它只解构 sessionId/meta/agentOptions/setup/signal，
- * 其余字段直接忽略不报错）。`legacy`/`modern` 仅用于内核严格校验未知字段时的回退重试。
- */
-function buildCreateOpts(sessionId, state, mode = 'dual') {
-    const { persist, preset, choice, cwd } = state;
+/** DSH 0.4 `agents.create()` 只读 sessionId / meta / agentOptions / setup / signal */
+function buildCreateOpts(sessionId, state) {
+    const { preset, choice, cwd } = state;
     const opts = { sessionId };
-    if (mode !== 'modern')
-        Object.assign(opts, legacyCreateFields(persist, preset, choice));
-    if (mode !== 'legacy')
-        Object.assign(opts, modernCreateFields(preset, choice, cwd));
+    if (cwd)
+        opts.meta = preset ? { cwd, agentPreset: preset } : { cwd };
+    if (choice)
+        opts.agentOptions = { provider: choice.provider, model: choice.model };
     return opts;
 }
 /**
@@ -224,36 +164,6 @@ resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：�
         catch { /* 取不到就退回宿主默认，别让建会话失败 */ }
         return null;
     }
-    /** 两套参数一起发；只有内核明确报「未知字段/参数校验」才按错误里点名的字段回退重试一次 */
-    async function createWithCompat(svc, id, state) {
-        try {
-            return await svc.create(buildCreateOpts(id, state, 'dual'));
-        }
-        catch (e) {
-            const msg = String(e?.message ?? e);
-            if (!looksLikeOptionShapeError(msg))
-                throw e;
-            return await retryCreateModes({ svc, id, state, msg, firstErr: e });
-        }
-    }
-    async function tryCreateMode(svc, id, state, mode) {
-        return await svc.create(buildCreateOpts(id, state, mode));
-    }
-    async function retryCreateModes({ svc, id, state, msg, firstErr }) {
-        let lastErr = firstErr;
-        for (const mode of fallbackCreateModes(msg)) {
-            try {
-                log?.warn?.(`agents.create() 参数形状回退（${mode}）：${msg}`);
-                return await tryCreateMode(svc, id, state, mode);
-            }
-            catch (e2) {
-                if (!looksLikeOptionShapeError(String(e2?.message ?? e2)))
-                    throw e2;
-                lastErr = e2;
-            }
-        }
-        throw lastErr;
-    }
     async function getLiveBySvc(svc, id) {
         if (typeof svc.get !== 'function')
             return { live: null, err: null };
@@ -288,10 +198,7 @@ resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：�
      * 只尽力拿活 agent，拿不到**也不报错**：宿主注入的 `promptFn` 会
      * 自己走 `resolveAgent(sid)`（`ctx.agents.get` →
      * `controller().resolveAgent`），那是宿主里最完整的会话恢复路径。
-     *
-     * 注意不能靠 `svc.resume(sessionId)`：运行时要的是
-     * `{resumeSessionId, agentOptions, ...}`，传字符串会失败（已从
-     * app.asar 里核过）。以前这里一拿不到就抛，结果就是 400。
+     * 以前这里一拿不到就抛，结果就是 400。
      */
     async function recoverLive(svc, id) {
         const first = await getLiveBySvc(svc, id);
@@ -324,7 +231,7 @@ resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：�
     }
     async function createRebuildHandle(svc, id, state) {
         try {
-            return await createWithCompat(svc, id, state);
+            return await svc.create(buildCreateOpts(id, state));
         }
         catch (e) {
             if (!/already exists/i.test(String(e?.message ?? e)))
@@ -361,22 +268,9 @@ resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：�
         log?.warn?.(`会话 ${requestedId} 在 DSH 里已存在，暂由 promptFn 自行恢复（${err?.message ?? err}）`);
         return { handle: null, actualId, reused: true };
     }
-    async function openHandle(svc, requestedId, actualId, { resume, state }) {
-        let handle = null;
-        let reused = false;
-        if (resume && typeof svc.resume === 'function') {
-            try {
-                handle = await svc.resume(actualId);
-                reused = Boolean(handle);
-            }
-            catch {
-                handle = null;
-            }
-        }
-        if (handle)
-            return { handle, actualId, reused };
+    async function openHandle(svc, requestedId, actualId, { state }) {
         try {
-            return { handle: await createWithCompat(svc, actualId, state), actualId, reused: false };
+            return { handle: await svc.create(buildCreateOpts(actualId, state)), actualId, reused: false };
         }
         catch (e) {
             if (!/already exists/i.test(String(e?.message ?? e)))
@@ -384,24 +278,22 @@ resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：�
             return await resolveExisting({ svc, requestedId, actualId, state, err: e });
         }
     }
-    async function dispatchAgentChoice(agent, choice, svc) {
+    async function dispatchAgentChoice(agent, choice) {
         if (typeof agent.model?.select === 'function')
             return await agent.model.select(choice);
         if (typeof agent.session?.append === 'function')
             return agent.session.append('model/selection', choice);
-        if (typeof svc.selectForNextRequest === 'function')
-            return svc.selectForNextRequest(agent, choice);
         log?.warn?.('独立会话没有可用的模型选择入口，第一轮可能报 no provider/model');
     }
-    async function applyAgentChoice(agent, choice, svc) {
+    async function applyAgentChoice(agent, choice) {
         try {
-            await dispatchAgentChoice(agent, choice, svc);
+            await dispatchAgentChoice(agent, choice);
         }
         catch (e) {
             log?.warn?.(`独立会话套用模型失败：${e?.message ?? e}`);
         }
     }
-    async function prepareAgent(handle, actualId, choice, svc) {
+    async function prepareAgent(handle, actualId, choice) {
         const agent = handle?.agent ?? handle;
         if (!agent)
             return;
@@ -419,7 +311,7 @@ resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：�
             catch { /* 同上 */ }
         }
         if (choice)
-            await applyAgentChoice(agent, choice, svc);
+            await applyAgentChoice(agent, choice);
     }
     function requireSectionName(one) {
         if (!one || typeof one.name !== 'string' || !one.name)
@@ -491,7 +383,7 @@ resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：�
             registeredSections: names, filtered: ['mcp:*'], usageRegistered: false,
         };
     }
-    async function createOne({ clientId = '', persist = false, preset = null, sections = [], sessionId: given = '', resume = false, actualSessionId: givenActual = '', } = {}) {
+    async function createOne({ clientId = '', persist = false, preset = null, sections = [], sessionId: given = '', actualSessionId: givenActual = '', } = {}) {
         const svc = agentsOf();
         if (!svc || typeof svc.create !== 'function')
             throw new Error('ctx.agents 服务不可用');
@@ -510,26 +402,25 @@ resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：�
         if (prev)
             sessions.delete(prev.requestedId ?? requestedId);
         const choice = pickChoiceOf();
-        const state = { persist: !!persist, preset, choice, cwd: cwdForCreate() };
+        const state = { preset, choice, cwd: cwdForCreate() };
         const initialId = typeof givenActual === 'string' && givenActual ? givenActual : requestedId;
-        // 官方 create 是 async；同步调用只会拿 Promise。备份还原走 resume 优先，
-        // 老版本没有 resume 时退回 create（§6.3「恢复后按 id 拉回」）。
-        const opened = await openHandle(svc, requestedId, initialId, { resume, state });
+        // 官方 create 是 async；同步调用只会拿 Promise。已有会话由 already exists 兜底恢复。
+        const opened = await openHandle(svc, requestedId, initialId, { state });
         const actualId = opened.actualId;
         const handle = opened.handle;
         const reused = opened.reused;
         const agentCtx = ctxOf(handle);
         if (!agentCtx && !reused)
-            throw new Error('agents.create()/resume() 返回的 handle 上没有会话 ctx');
+            throw new Error('agents.create() 返回的 handle 上没有会话 ctx');
         /** 复用 `get()` 兜底路径时可能没有 per-agent ctx：跳过注册，但仍让 prompt 走通 */
         if (!agentCtx)
             log?.warn?.(`复用会话 ${actualId} 拿不到 agent.ctx，跳过 sections 与指令过滤注册`);
         /**
          * `src/turn.js` 的 `run()` 靠 `agent.session.id ?? agent.sessionId` 认会话，
          * 还要 `ctx.sessions.flush(agent.session)`。多数 DSH 版本的 handle 本来就带，
-         * 这里只在缺的时候补一个 id，不覆盖宿主给的值（resume 出来的会话尤其别动）。
+         * 这里只在缺的时候补一个 id，不覆盖宿主给的值。
          */
-        await prepareAgent(handle, actualId, choice, svc);
+        await prepareAgent(handle, actualId, choice);
         const { offs, names } = mountSections(agentCtx, sections);
         // 官方 practices：per-agent 注册要包在 agent.ctx.effect() 里，插件卸载时
         // 才不会把 listener 留在活着的 agent 上。老版本没有 effect 就跳过，靠自己
@@ -667,7 +558,7 @@ resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：�
             for (const row of rows) {
                 try {
                     await createOne({
-                        ...row, persist: true, resume: true,
+                        ...row, persist: true,
                         sessionId: row.sessionId, actualSessionId: row.actualSessionId,
                     });
                     n++;

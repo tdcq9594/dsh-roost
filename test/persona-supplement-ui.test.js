@@ -59,7 +59,7 @@ async function bootHost(seedFn) {
   const host = await import(url.href);
   const off = host.apply(fakeCtx);
 
-  const call = async (path, { method = 'GET', body = null, headers = {}, peer = undefined } = {}) => {
+  const call = async (path, { method = 'GET', body = null, headers = {}, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
     const route = routes.get('/roost/api' + path.split('?')[0]);
     if (!route) throw new Error(`路由没注册：${path}`);
     let raw = '';
@@ -388,7 +388,7 @@ test('审计：成功与失败都写 audit，op 区分 get/remove/undo，整份 
   } finally { h.close(); }
 });
 
-test('鉴权：既有 route() 栅栏拦非 owner——旧宿主跨站/非回环 Host 403，新宿主非 owner Peer 403', async () => {
+test('鉴权：面板路由只认 owner Peer——无 Peer 或非 owner Peer 403', async () => {
   const h = await bootHost((dir) => {
     const store = createPersonaSupplementStore({ dataDir: dir });
     store.apply({ personaId: 'default', action: 'append', content: '规则一' });
@@ -396,10 +396,8 @@ test('鉴权：既有 route() 栅栏拦非 owner——旧宿主跨站/非回环 
   try {
     const before = readFileSync(supFile(h.dir, 'default'), 'utf8');
 
-    const oldForeign = await h.call('/personas/supplement?id=default', {
-      headers: { host: 'evil.example.com' },
-    });
-    assert.equal(oldForeign.status, 403, '非回环 Host 必须被拒');
+    const noPeer = await h.call('/personas/supplement?id=default', { peer: null });
+    assert.equal(noPeer.status, 403, '没有 Peer 必须被拒');
 
     const newMember = await h.call('/personas/supplement/remove', {
       method: 'POST',
@@ -408,7 +406,7 @@ test('鉴权：既有 route() 栅栏拦非 owner——旧宿主跨站/非回环 
     });
     assert.equal(newMember.status, 403, '非 owner Peer 必须被拒');
     assert.equal(readFileSync(supFile(h.dir, 'default'), 'utf8'), before, '被拒请求不得改文件');
-    assert.equal(existsSync(join(h.dir, 'audit.log')), false, '被栅栏拦下的请求不进 handler，不写审计');
+    assert.equal(existsSync(join(h.dir, 'audit.log')), false, '被拒请求不进 handler，不写审计');
   } finally { h.close(); }
 });
 

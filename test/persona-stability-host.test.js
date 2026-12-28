@@ -70,7 +70,7 @@ async function bootHost({ cfgPatch = {}, seedFn = null } = {}) {
   const host = await import(url.href);
   const off = host.apply(fakeCtx);
 
-  const call = async (path, { method = 'GET', body = null, headers = {}, peer = undefined } = {}) => {
+  const call = async (path, { method = 'GET', body = null, headers = {}, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
     const route = routes.get('/roost/api' + path.split('?')[0]);
     if (!route) throw new Error(`路由没注册：${path}`);
     const chunks = [];

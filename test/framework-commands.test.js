@@ -110,7 +110,7 @@ async function bootHost({ cfg = {}, ext = false } = {}) {
         if (payload) yield Buffer.from(String(payload));
       },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     let fallback = null;
     await Promise.race([finished, new Promise((r) => { fallback = setTimeout(r, 2000); })]);
     if (fallback) clearTimeout(fallback);

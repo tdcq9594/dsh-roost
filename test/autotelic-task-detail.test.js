@@ -98,7 +98,7 @@ async function bootHost(cfgPatch = {}) {
         if (body) yield Buffer.from(JSON.stringify(body));
       },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     let fallback = null;
     await Promise.race([finished, new Promise((r) => { fallback = setTimeout(r, 2000); })]);
     if (fallback) clearTimeout(fallback);

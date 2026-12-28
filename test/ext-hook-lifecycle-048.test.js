@@ -386,7 +386,7 @@ export function createActions() {
         headers: { host: '127.0.0.1:17321', 'sec-fetch-site': 'same-origin' },
         [Symbol.asyncIterator]: async function* () { yield Buffer.from(JSON.stringify(body)); },
       };
-      await handler(req, res);
+      await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
       return { status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') };
     };
     const retry = () => quick('extensions.retry', { id });

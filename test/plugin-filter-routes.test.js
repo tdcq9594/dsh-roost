@@ -105,7 +105,7 @@ async function bootHost({ cfg = {}, framework = null, plugins = SUPPORTED_PLUGIN
   const off = host.apply(fakeCtx);
   await new Promise((r) => setTimeout(r, 5));
 
-  const call = async (path, { method = 'GET', body = null, raw = undefined, headers = {}, peer = undefined } = {}) => {
+  const call = async (path, { method = 'GET', body = null, raw = undefined, headers = {}, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
     const handler = routes.get('/roost/api' + path.split('?')[0]);
     if (!handler) throw new Error(`路由没注册：${path}`);
     const chunks = [];
@@ -346,20 +346,20 @@ test('DELETE /panel/plugin-filters：405/400；body 或 query 带 pluginId 成�
   } finally { h.off?.(); }
 });
 
-test('栅栏：跨站 / opaque origin / 非 owner 403；body.actor 不参与判定（不能绕过也不能放行）', async () => {
+test('鉴权：opaque origin / 无 Peer / 非 owner 403；body.actor 不参与判定（不能绕过也不能放行）', async () => {
   const h = await bootHost();
   try {
     const before = h.fwCalls.length;
-    const cross = await h.call('/panel/plugin-filters/save', {
-      method: 'PUT',
-      headers: { 'sec-fetch-site': 'cross-site' },
-      body: { pluginId: 'p1', prompt: 'x', expression: "session.kind === 'group'", actor: 'owner' },
-    });
-    assert.equal(cross.status, 403, '跨站写请求必须 403，即使 body.actor=owner');
-    assert.equal(h.fwCalls.length, before, '被栅栏拒绝的请求不应触发框架调用');
-
     const opaque = await h.call('/panel/plugin-filters/plugins', { headers: { origin: 'null' } });
     assert.equal(opaque.status, 403);
+
+    const noPeer = await h.call('/panel/plugin-filters/save', {
+      method: 'PUT',
+      peer: null,
+      body: { pluginId: 'p1', prompt: 'x', expression: "session.kind === 'group'", actor: 'owner' },
+    });
+    assert.equal(noPeer.status, 403, '没有 Peer 必须 403，即使 body.actor=owner');
+    assert.equal(h.fwCalls.length, before, '被拒绝的请求不应触发框架调用');
 
     const peer403 = await h.call('/panel/plugin-filters/plugins', {
       peer: { id: 'p-other', principal: { kind: 'guest' } },

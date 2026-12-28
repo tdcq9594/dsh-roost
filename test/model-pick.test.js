@@ -97,7 +97,8 @@ test('接线：DEFAULTS 有 model.byChat；applyDefaultModel 用纯函数 + 官�
   assert.match(block, /defaultSel: cfg\.model\?\.default/, '要读「所有聊天的默认模型」这一层');
   assert.match(block, /cfg\.model\?\.effort/, '某一级没写 effort 时用全局思考强度兜底');
   assert.match(block, /agent\?\.model\?\.select/, '官方入口优先');
-  assert.match(block, /remote\?\.selectModel/, '桌面版旧接口作回退');
+  assert.match(block, /ctl\?\.selectModel/, '拿不到 agent 时回退 0.4 sessionController.selectModel');
+  assert.equal(/remote\?\.selectModel/.test(block), false, '不再回退旧桌面版 remote.session.selectModel');
   assert.match(src, /applyDefaultModel\(sid, chat\.chatId, chat\.kind\)/);
   assert.match(src, /applyDefaultModel\(newSid, chat\.chatId, chat\.kind\)/);
 });

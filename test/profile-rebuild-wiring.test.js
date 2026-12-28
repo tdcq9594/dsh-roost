@@ -151,7 +151,7 @@ async function boot({
     throw e;
   }
 
-  const call = async (path, body, method = 'POST', peer = undefined) => {
+  const call = async (path, body, method = 'POST', peer = { id: 'test-owner', principal: { kind: 'owner' } }) => {
     const res = {
       statusCode: 0,
       headers: {},

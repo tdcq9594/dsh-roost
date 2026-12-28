@@ -126,7 +126,7 @@ async function bootHost(cfgPatch = {}) {
       headers: { host: '127.0.0.1:17321', 'sec-fetch-site': 'same-origin' },
       [Symbol.asyncIterator]: async function* () { },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     let fallback = null;
     await Promise.race([finished, new Promise((r) => { fallback = setTimeout(r, 2000); })]);
     if (fallback) clearTimeout(fallback);

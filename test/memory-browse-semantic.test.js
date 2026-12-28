@@ -164,7 +164,7 @@ async function boot({ seed = null, embedding = null } = {}) {
     const key = path.split('?')[0];
     const h = routes.get(path) || routes.get(key);
     assert.ok(h, `路由没注册：${path}`);
-    await h(req, res);
+    await h(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return { status: res.statusCode, ...res.body };
   };
 

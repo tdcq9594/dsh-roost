@@ -105,7 +105,7 @@ async function bootHost(t, cfgPatch = {}) {
         if (body !== null) yield Buffer.from(JSON.stringify(body));
       },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     let timer = null;
     await Promise.race([finished, new Promise((r) => { timer = setTimeout(r, 2000); })]);
     if (timer) clearTimeout(timer);
@@ -250,11 +250,7 @@ test('B1 /media-cache/status：计数/容量/命中率且脱敏，无会话 403'
   assert.equal(raw.includes('fileid'), false);
   assert.equal(raw.includes('blobs'), false);
 
-  /** 无会话/跨站：走 route() 既有栅栏 403 */
-  const badHost = await h.call('/media-cache/status', { headers: { host: 'evil.example' } });
-  assert.equal(badHost.status, 403);
-  const cross = await h.call('/media-cache/status', { headers: { 'sec-fetch-site': 'cross-site' } });
-  assert.equal(cross.status, 403);
+  /** 方法不符仍走 route() 的 405 */
   const wrongMethod = await h.call('/media-cache/status', { method: 'POST', body: {} });
   assert.equal(wrongMethod.status, 405);
 });
@@ -274,8 +270,6 @@ test('B2 /media-cache/clear：confirm 缺失 400、确认后清空 entries=0 且
   assert.equal(falseConfirm.status, 400);
   const wrongMethod = await h.call('/media-cache/clear');
   assert.equal(wrongMethod.status, 405);
-  const cross = await h.call('/media-cache/clear', { method: 'POST', body: { confirm: true }, headers: { 'sec-fetch-site': 'cross-site' } });
-  assert.equal(cross.status, 403);
   assert.equal(readdirSync(join(cacheDir, 'blobs')).length, 1, '未确认/被拒时缓存不能被清');
 
   const ok = await h.call('/media-cache/clear', { method: 'POST', body: { confirm: true } });

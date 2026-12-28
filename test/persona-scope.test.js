@@ -199,7 +199,7 @@ async function bootHost() {
       headers: { host: '127.0.0.1:17321', 'sec-fetch-site': 'same-origin' },
       [Symbol.asyncIterator]: async function* () { if (body) yield Buffer.from(JSON.stringify(body)); },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return { status: res.statusCode, json: out ? JSON.parse(out) : null };
   };
   return { call, off, routes };

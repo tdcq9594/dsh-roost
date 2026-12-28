@@ -67,7 +67,7 @@ async function bootHost(seedFn) {
   const host = await import(url.href);
   const off = host.apply(fakeCtx);
 
-  const call = async (path, { method = 'GET', body = null, peer = undefined } = {}) => {
+  const call = async (path, { method = 'GET', body = null, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
     const route = routes.get('/roost/api' + path.split('?')[0]);
     if (!route) throw new Error(`路由没注册：${path}`);
     let raw = '';
@@ -682,7 +682,7 @@ test('B3 host 路由：POST /personas/supplement 的 replace/clear 复用 store.
       url.searchParams.set('t', String(Date.now()) + Math.random());
       const host = await import(url.href);
       const off = host.apply(fakeCtx);
-      const call = async (path, { method = 'GET', body = null, peer = undefined } = {}) => {
+      const call = async (path, { method = 'GET', body = null, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
         const route = routes.get('/roost/api' + path.split('?')[0]);
         if (!route) throw new Error(`路由没注册：${path}`);
         let raw = '';

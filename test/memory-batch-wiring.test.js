@@ -52,7 +52,7 @@ async function boot() {
     const req = { method: 'POST', url: path, headers: { host: '127.0.0.1:8931' }, async *[Symbol.asyncIterator]() { if (body) yield JSON.stringify(body); } };
     const h = routes.get(path);
     assert.ok(h, `路由没注册：${path}`);
-    await h(req, res);
+    await h(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     return res.body;
   };
   return {

@@ -852,7 +852,7 @@ async function bootHost({ background, jobs = null, withGet = true, sessionsChats
   const host = await import(`../src/host.js?dsh=${Date.now()}-${Math.random()}`);
   host.apply(ctx);
 
-  const call = async (path, { method = 'GET', body = undefined, peer = undefined } = {}) => {
+  const call = async (path, { method = 'GET', body = undefined, peer = { id: 'test-owner', principal: { kind: 'owner' } } } = {}) => {
     const res = {
       statusCode: 0,
       headers: {},

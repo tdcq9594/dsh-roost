@@ -377,7 +377,7 @@ async function bootHost(t, cfgPatch = {}) {
         if (body !== null && body !== undefined) yield Buffer.from(JSON.stringify(body));
       },
     };
-    await handler(req, res);
+    await handler(req, res, { id: 'test-owner', principal: { kind: 'owner' } });
     let fallback = null;
     await Promise.race([finished, new Promise((r) => { fallback = setTimeout(r, 2000); })]);
     if (fallback) clearTimeout(fallback);
@@ -478,17 +478,9 @@ test('A1 路由全链路：本地账本回填写回 images/<p>（字节/sha/0600
 
 /* ------------------------------------------------------------------ */
 test('A6 路由鉴权/参数白名单：403、405、非法参数 400、禁用 disabled、no-ref、未知字段拒绝', async (t) => {
-  // 403：非回环 Host（route() 既有栅栏）
+  // 403：opaque origin（route() 自带的 Origin: null 拦截）
   const h0 = await bootHost(t);
   try {
-    const bad403 = await h0.call('/image-refs/rehydrate', {
-      method: 'POST', body: { chatId: 'c', msgId: 'm', slot: 1 }, headers: { host: '192.168.1.9:17321' },
-    });
-    assert.equal(bad403.status, 403);
-    const cross403 = await h0.call('/image-refs/rehydrate', {
-      method: 'POST', body: { chatId: 'c', msgId: 'm', slot: 1 }, headers: { 'sec-fetch-site': 'cross-site' },
-    });
-    assert.equal(cross403.status, 403);
     const opaque403 = await h0.call('/image-refs/rehydrate', {
       method: 'POST', body: { chatId: 'c', msgId: 'm', slot: 1 }, headers: { origin: 'null' },
     });
