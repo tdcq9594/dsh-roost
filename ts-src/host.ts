@@ -4569,8 +4569,7 @@ export function apply(ctx) {
   const autotelicRun = async (prompt, { sessionId, allowAct = false }: any = {}) => {
     if (allowAct) log.info('自驱：allowAct 开着——仅放宽 prompt 措辞，工具仍走宿主全局守卫');
     const sid = String(sessionId || 'autotelic-main');
-    const actualSid = agentV1.resolveSessionId(sid);
-    if (agentV1.list().some((x) => x.sessionId === actualSid)) return await agentV1.prompt(actualSid, prompt);
+    const actualSid = agentV1.resolveSessionId(sid); if (agentV1.list().some((x) => x.sessionId === actualSid)) return await agentV1.prompt(actualSid, prompt);
     const created = await agentV1.createOne({
       sessionId: sid,
       clientId: 'autotelic',
@@ -12658,10 +12657,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
     throw new Error(r?.error?.message || '恢复 DSH 会话失败');
   }
 
-  function requireAgentSessionId(agent, sid) {
-    const id = agent?.session?.id ?? agent?.sessionId; if (!id) throw new Error(`独立会话 ${sid || '(未知)'} 没有可用 agent（旧会话不可恢复或创建失败）`);
-    return id;
-  }
+  function requireAgentSessionId(agent, sid) { const id = agent?.session?.id ?? agent?.sessionId; if (!id) throw new Error(`独立会话 ${sid || '(未知)'} 没有可用 agent（旧会话不可恢复或创建失败）`); return id; }
 
   /** 拿到这个 QQ 会话对应的活 agent（没有就建） */
   /* 标题逻辑在 ./chat-name.js：抽出去才测得动（原来埋在闭包里，改坏不报错） */
@@ -12885,9 +12881,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       if (typeof agent?.model?.select === 'function') {
         await agent.model.select(choice);
       } else {
-        if (!(await selectModelFallback(sessionId, choice))) {
-          modelFailed.add(sessionId); warnOnce('no-select', '宿主没有暴露 agent.model.select / sessionController.selectModel / session.selectModel，新会话可能拿不到模型'); return;
-        }
+        if (!(await selectModelFallback(sessionId, choice))) { modelFailed.add(sessionId); warnOnce('no-select', '宿主没有暴露 agent.model.select / sessionController.selectModel / session.selectModel，新会话可能拿不到模型'); return; }
       }
       modelApplied.add(sessionId);
       modelFailed.delete(sessionId);
@@ -12905,8 +12899,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
   async function selectModelFallback(sessionId, choice) {
     let ctl = null; try { ctl = controller(); } catch { ctl = null; }
     if (typeof ctl?.selectModel === 'function') { await ctl.selectModel({ sessionId, ...choice }); return true; }
-    const remote = ctl?.remote?.session; if (typeof remote?.selectModel !== 'function') return false;
-    await remote.selectModel({ sessionId, ...choice }); return true;
+    const remote = ctl?.remote?.session; if (typeof remote?.selectModel !== 'function') return false; await remote.selectModel({ sessionId, ...choice }); return true;
   }
 
   async function agentFor(rawChat) {
@@ -15016,8 +15009,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             menu: cfg.selfExpression?.menu?.enabled !== false && toolUsableThisTurn(av, 'qq_menu'), sign: cfg.selfExpression?.sign?.enabled !== false && toolUsableThisTurn(av, 'qq_sign'),
             name: cfg.selfExpression?.name?.enabled !== false && toolUsableThisTurn(av, 'qq_name'), avatar: cfg.selfExpression?.avatar?.enabled !== false && toolUsableThisTurn(av, 'qq_avatar'),
           };
-          if (!on.menu && !on.sign && !on.name && !on.avatar) return '';
-          return [buildMenuPrompt({ enabled: on.menu, cooldownMin: cfg.selfExpression?.menu?.cooldownMin ?? 0 }), buildProfilePrompt({ sign: on.sign, name: on.name, avatar: on.avatar })].filter(Boolean).join('\n');
+          return (!on.menu && !on.sign && !on.name && !on.avatar) ? '' : [buildMenuPrompt({ enabled: on.menu, cooldownMin: cfg.selfExpression?.menu?.cooldownMin ?? 0 }), buildProfilePrompt({ sign: on.sign, name: on.name, avatar: on.avatar })].filter(Boolean).join('\n');
         },
       }));
     } catch (e) {

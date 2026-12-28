@@ -13213,12 +13213,8 @@ export function apply(ctx) {
                 return r.agent;
             throw new Error(r?.error?.message || '恢复 DSH 会话失败');
         }
-        function requireAgentSessionId(agent, sid) {
-            const id = agent?.session?.id ?? agent?.sessionId;
-            if (!id)
-                throw new Error(`独立会话 ${sid || '(未知)'} 没有可用 agent（旧会话不可恢复或创建失败）`);
-            return id;
-        }
+        function requireAgentSessionId(agent, sid) { const id = agent?.session?.id ?? agent?.sessionId; if (!id)
+            throw new Error(`独立会话 ${sid || '(未知)'} 没有可用 agent（旧会话不可恢复或创建失败）`); return id; }
         /** 拿到这个 QQ 会话对应的活 agent（没有就建） */
         /* 标题逻辑在 ./chat-name.js：抽出去才测得动（原来埋在闭包里，改坏不报错） */
         /**
@@ -15796,9 +15792,7 @@ export function apply(ctx) {
                             menu: cfg.selfExpression?.menu?.enabled !== false && toolUsableThisTurn(av, 'qq_menu'), sign: cfg.selfExpression?.sign?.enabled !== false && toolUsableThisTurn(av, 'qq_sign'),
                             name: cfg.selfExpression?.name?.enabled !== false && toolUsableThisTurn(av, 'qq_name'), avatar: cfg.selfExpression?.avatar?.enabled !== false && toolUsableThisTurn(av, 'qq_avatar'),
                         };
-                        if (!on.menu && !on.sign && !on.name && !on.avatar)
-                            return '';
-                        return [buildMenuPrompt({ enabled: on.menu, cooldownMin: cfg.selfExpression?.menu?.cooldownMin ?? 0 }), buildProfilePrompt({ sign: on.sign, name: on.name, avatar: on.avatar })].filter(Boolean).join('\n');
+                        return (!on.menu && !on.sign && !on.name && !on.avatar) ? '' : [buildMenuPrompt({ enabled: on.menu, cooldownMin: cfg.selfExpression?.menu?.cooldownMin ?? 0 }), buildProfilePrompt({ sign: on.sign, name: on.name, avatar: on.avatar })].filter(Boolean).join('\n');
                     },
                 }));
             }
