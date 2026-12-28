@@ -225,6 +225,17 @@ let channelQqIndex = null;
  */
 let profileApply = null;
 /**
+ * 日志里的来源会话名：群聊取群名、私聊取对方昵称；都拿不到时退回会话 id 前 8 位。
+ * 用于「<会话名> 不接（理由）：正文」日志前缀，替代笼统的「外接消息」。
+ */
+function chatLogLabel(name, chatId) {
+    const n = String(name ?? '').trim();
+    if (n)
+        return n;
+    const id = String(chatId ?? '').trim();
+    return id ? id.slice(0, 8) : '未知会话';
+}
+/**
  * 频道方法名兜底名单：方法名 → 分组。
  *
  * 只有**框架的 `qq.methods` 没带 `group`** 时才用（旧框架 / 运行副本没同步）。
@@ -9985,7 +9996,9 @@ export function apply(ctx) {
                  * 而是用户自己关的——热门群里会一路刷屏，把真正要排查的其它理由冲掉。
                  * 所以只有它降到 debug。
                  */
-                const line = `外接消息不接（${verdict.reason}）：${String(evt?.content ?? '').slice(0, 30)}`;
+                const evtKind = String(evt?.chat?.kind ?? '');
+                const evtName = evtKind === 'c2c' || evtKind === 'dm' ? evt?.sender?.name : evt?.chat?.name;
+                const line = `${chatLogLabel(evtName, evt?.chat?.chatId)} 不接（${verdict.reason}）：${String(evt?.content ?? '').slice(0, 30)}`;
                 if (verdict.reason === '总开关关着')
                     log.debug(line);
                 else
@@ -10390,7 +10403,7 @@ export function apply(ctx) {
                 || (quietSenderId !== '' && quietOwnerIds.includes(quietSenderId));
             const quiet = guestQuietSkip(Date.now(), resolveDecidePolicy(cfg, chatId), quietBucket, { kind: chatKind, owner: quietIsOwner, ownerIds: quietOwnerIds, senderId: quietSenderId });
             if (quiet.skip) {
-                log.info(`外接消息不接（${quiet.reason}）：${String(payload?.text ?? '').slice(0, 30)}`);
+                log.info(`${chatLogLabel(payload?.chat?.name, payload?.chat?.chatId)} 不接（${quiet.reason}）：${String(payload?.text ?? '').slice(0, 30)}`);
                 try {
                     roostDecider.noteSkipped(chatId, { mode: batchMode, pendingIds: batchPendingIds });
                 }

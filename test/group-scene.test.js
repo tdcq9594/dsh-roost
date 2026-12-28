@@ -88,7 +88,7 @@ test('032 对拍：固定消息序列的场景归属 / 上下文与重构前记�
   assert.equal(dup.reason, '消息已观察');
   const media = obs({ mid: 'e', uid: 'U1', text: '', hasImage: true, mediaOnly: true, at: T0 + 6000 });
   assert.equal(media.kind, 'background');
-  assert.equal(media.reason, '没有指向小绘的独立媒体');
+  assert.equal(media.reason, '没有指向ta的独立媒体');
   const quoted = obs({ mid: 'f', uid: 'U3', quotedBot: true, replyId: 'x', at: T0 + 7000 });
   assert.equal(quoted.kind, 'direct');
   assert.equal(quoted.sceneId, 's5');

@@ -830,7 +830,7 @@ export function createGroupScenes() {
       }
     }
     if (botJustSpoke(room, input, ctx)) {
-      const result = decision('candidate', '小绘说完后未转场，可能在评价她', ctx.botScene)
+      const result = decision('candidate', 'ta说完后未转场，可能在评价ta', ctx.botScene)
       result.anchored = true
       return { result, batchContext: false }
     }
@@ -866,7 +866,7 @@ export function createGroupScenes() {
     if (ctx.collecting && isCollectingSpeakerKind(ctx)) {
       return decision('continue', '同一人给正在收集的发言补充媒体', ctx.previous)
     }
-    return decision('background', '没有指向小绘的独立媒体', newScene(room, input.at))
+    return decision('background', '没有指向ta的独立媒体', newScene(room, input.at))
   }
 
   function uncalledOutcome(room: Room, input: SceneInput, ctx: ObserveContext) {
@@ -882,7 +882,7 @@ export function createGroupScenes() {
     }
     if (ctx.expectations.length === 1) {
       return {
-        result: decision('continue', '对方回应了小绘正在等的消息', ctx.expectations[0]),
+        result: decision('continue', '对方回应了ta正在等的消息', ctx.expectations[0]),
         batchContext: false,
         strong: true,
       }
