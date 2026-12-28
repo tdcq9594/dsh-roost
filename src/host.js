@@ -4011,10 +4011,7 @@ export function apply(ctx) {
             return new Set([...base, ...l.deferredNames()]);
         };
         /** 054/057：本轮工具可用性快照（挂载/denied/注册清单）；mountedOf 缺失但注册清单可读时以清单为准，读不到仍 fail-closed */
-        const turnToolAvail = (agent) => {
-            const registered = promptToolNames(agent);
-            return { mounted: qqToolRegistry.mountedOf(agent) ?? (registered ? { ok: true } : undefined), denied: qqToolRegistry.deniedOf(agent), registered };
-        };
+        const turnToolAvail = (agent) => { const registered = promptToolNames(agent); return { mounted: qqToolRegistry.mountedOf(agent) ?? (registered ? { ok: true } : undefined), denied: qqToolRegistry.deniedOf(agent), registered }; };
         /**
          * 167：把 `agent` 的 `ctx.tools.register` 包一层代理。
          *
@@ -4654,26 +4651,25 @@ export function apply(ctx) {
             if (allowAct)
                 log.info('自驱：allowAct 开着——仅放宽 prompt 措辞，工具仍走宿主全局守卫');
             const sid = String(sessionId || 'autotelic-main');
-            let actualSid = agentV1.resolveSessionId(sid);
-            if (!agentV1.list().some((x) => x.sessionId === actualSid)) {
-                const created = await agentV1.createOne({
-                    sessionId: sid,
-                    clientId: 'autotelic',
-                    persist: true,
-                    sections: [{
-                            name: 'autotelic-self',
-                            order: 901,
-                            /**
-                             * 这段只在这个会话里生效。写的是「你有自己的时间」，
-                             * 不是「你是助手」——她在 QQ 里那套人格不该把这里也填满。
-                             */
-                            text: () => '这是你自己的时间，没人在跟你说话。你可以琢磨自己感兴趣的事，'
-                                + '想清楚就说清楚；不要客套，不要汇报自己在做什么，也不要提到「用户」或「主人」。',
-                        }],
-                });
-                actualSid = created.sessionId;
-            }
-            return await agentV1.prompt(actualSid, prompt);
+            const actualSid = agentV1.resolveSessionId(sid);
+            if (agentV1.list().some((x) => x.sessionId === actualSid))
+                return await agentV1.prompt(actualSid, prompt);
+            const created = await agentV1.createOne({
+                sessionId: sid,
+                clientId: 'autotelic',
+                persist: true,
+                sections: [{
+                        name: 'autotelic-self',
+                        order: 901,
+                        /**
+                         * 这段只在这个会话里生效。写的是「你有自己的时间」，
+                         * 不是「你是助手」——她在 QQ 里那套人格不该把这里也填满。
+                         */
+                        text: () => '这是你自己的时间，没人在跟你说话。你可以琢磨自己感兴趣的事，'
+                            + '想清楚就说清楚；不要客套，不要汇报自己在做什么，也不要提到「用户」或「主人」。',
+                    }],
+            });
+            return await agentV1.prompt(created.sessionId, prompt);
         };
         /**
          * 三段决策运行时（阶段 4）：三个 turn 全走同一条 autotelicRun 通道，
@@ -9984,8 +9980,7 @@ export function apply(ctx) {
                  * 而是用户自己关的——热门群里会一路刷屏，把真正要排查的其它理由冲掉。
                  * 所以只有它降到 debug。
                  */
-                const k = String(evt?.chat?.kind ?? '');
-                const line = `${chatLogLabel(k === 'c2c' || k === 'dm' ? evt?.sender?.name : evt?.chat?.name, evt?.chat?.chatId)} 不接（${verdict.reason}）：${String(evt?.content ?? '').slice(0, 30)}`;
+                const line = `${chatLogLabel(/^(c2c|dm)$/.test(String(evt?.chat?.kind ?? '')) ? evt?.sender?.name : evt?.chat?.name, evt?.chat?.chatId)} 不接（${verdict.reason}）：${String(evt?.content ?? '').slice(0, 30)}`;
                 if (verdict.reason === '总开关关着')
                     log.debug(line);
                 else
@@ -15307,8 +15302,7 @@ export function apply(ctx) {
                         const room = subscriptionRoomOf(chat.kind, chat.chatId);
                         if (!row || row.room !== room)
                             return '';
-                        const fact = `本轮消息引用了一条订阅播报（来源 ${row.source}/${row.feature}，ref=${row.ref}）。`;
-                        return toolUsableThisTurn(turnToolAvail(agent), 'subscription_cancel') ? fact + '要停止该来源在本会话的推送，请调用 subscription_cancel，messageId 传本轮引用消息的 ID。' : fact;
+                        return `本轮消息引用了一条订阅播报（来源 ${row.source}/${row.feature}，ref=${row.ref}）。` + (toolUsableThisTurn(turnToolAvail(agent), 'subscription_cancel') ? '要停止该来源在本会话的推送，请调用 subscription_cancel，messageId 传本轮引用消息的 ID。' : '');
                     }
                     catch {
                         return '';
@@ -15797,21 +15791,14 @@ export function apply(ctx) {
                     name: 'roost-self-expression',
                     order: 906,
                     text: () => {
+                        const av = turnToolAvail(agent);
                         const on = {
-                            menu: cfg.selfExpression?.menu?.enabled !== false && toolUsableThisTurn(turnToolAvail(agent), 'qq_menu'),
-                            sign: cfg.selfExpression?.sign?.enabled !== false && toolUsableThisTurn(turnToolAvail(agent), 'qq_sign'),
-                            name: cfg.selfExpression?.name?.enabled !== false && toolUsableThisTurn(turnToolAvail(agent), 'qq_name'),
-                            avatar: cfg.selfExpression?.avatar?.enabled !== false && toolUsableThisTurn(turnToolAvail(agent), 'qq_avatar'),
+                            menu: cfg.selfExpression?.menu?.enabled !== false && toolUsableThisTurn(av, 'qq_menu'), sign: cfg.selfExpression?.sign?.enabled !== false && toolUsableThisTurn(av, 'qq_sign'),
+                            name: cfg.selfExpression?.name?.enabled !== false && toolUsableThisTurn(av, 'qq_name'), avatar: cfg.selfExpression?.avatar?.enabled !== false && toolUsableThisTurn(av, 'qq_avatar'),
                         };
                         if (!on.menu && !on.sign && !on.name && !on.avatar)
                             return '';
-                        return [
-                            buildMenuPrompt({
-                                enabled: on.menu,
-                                cooldownMin: cfg.selfExpression?.menu?.cooldownMin ?? 0,
-                            }),
-                            buildProfilePrompt({ sign: on.sign, name: on.name, avatar: on.avatar }),
-                        ].filter(Boolean).join('\n');
+                        return [buildMenuPrompt({ enabled: on.menu, cooldownMin: cfg.selfExpression?.menu?.cooldownMin ?? 0 }), buildProfilePrompt({ sign: on.sign, name: on.name, avatar: on.avatar })].filter(Boolean).join('\n');
                     },
                 }));
             }
@@ -16997,9 +16984,7 @@ export function apply(ctx) {
                     /** 与 roost-stickers 同属 901「能力清单」，不新增 order（docs 已登记 901） */
                     order: 901,
                     text: () => {
-                        if (!personaRefsToolOn)
-                            return '';
-                        if (!toolUsableThisTurn(turnToolAvail(agent), 'persona_view_reference_images'))
+                        if (!personaRefsToolOn || !toolUsableThisTurn(turnToolAvail(agent), 'persona_view_reference_images'))
                             return '';
                         try {
                             const p = personas.resolve(chat.chatId, personaCfgFor(chat));
