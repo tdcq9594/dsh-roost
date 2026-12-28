@@ -5,7 +5,7 @@
 //      首次挂载（默认 single 页签）就发请求、失败静默为空、卸载后不 setState；
 //   ② `sendOut` 的 `noteSent` 块缩进与周围 `if` 对齐（纯版式，ts-src 与产物一致）；
 //   ③ 注释不再写死「1.6 再移除」，统一为「后续版本再移除」（ts-src 与产物一致）；
-//   ④ 版本为 1.5.1（发版后同步），RELEASE_NOTES.md 顶部为 v1.5.1。
+//   ④ 版本为 1.5.2（发版后同步），RELEASE_NOTES.md 顶部为 v1.5.2。
 //
 // 行为测试沿用 memory-review-panel.test.js 的 React 替身思路：真跑 hook（effect + 保留 state），
 // client.js 通过 `__ModuleLoader__` 加载，fetch 由 globalThis.fetch 打桩。
@@ -358,13 +358,13 @@ test('176-⑥ 注释不再写「1.6 再移除」：apply-markers / interrupt-pol
 });
 
 /* ------------------------------------------------------------------ */
-/* ⑦ 版本为 1.5.1、RELEASE_NOTES.md 顶部为 v1.5.1                     */
+/* ⑦ 版本为 1.5.2、RELEASE_NOTES.md 顶部为 v1.5.2                     */
 /* ------------------------------------------------------------------ */
-test('176-⑦ 版本为 1.5.1，RELEASE_NOTES.md 顶部为 v1.5.1', () => {
+test('176-⑦ 版本为 1.5.2，RELEASE_NOTES.md 顶部为 v1.5.2', () => {
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '1.5.1', '发版后版本应为 1.5.1');
+  assert.equal(pkg.version, '1.5.2', '发版后版本应为 1.5.2');
   const notes = read('RELEASE_NOTES.md');
   const sha = createHash('sha256').update(readFileSync(new URL('RELEASE_NOTES.md', ROOT))).digest('hex');
-  assert.equal(sha, 'e2b231da4509a8f35c3c18b3ea7a508aed43a4d2a60ea27242f06ed1523474dd', 'RELEASE_NOTES.md 应与 1.5.1 发版收口文件逐字节一致');
-  assert.ok(notes.startsWith('## v1.5.1'), '顶部应为 v1.5.1');
+  assert.equal(sha, '2b3420472344460d3f243d8530d4b956a00b230a447686db91d468371f43a753', 'RELEASE_NOTES.md 应与 1.5.2 发版收口文件逐字节一致');
+  assert.ok(notes.startsWith('## v1.5.2'), '顶部应为 v1.5.2');
 });
