@@ -4607,6 +4607,11 @@ export function apply(ctx) {
                         log.warn?.(`独立会话 ${sid} 拿不到活 agent，退回创建句柄：${e?.message ?? e}`);
                     }
                 }
+                /**
+                 * 句柄和 resolve 都拿不到可用 agent 时，别让下游只报含糊的「拿不到 DSH 会话 id」；
+                 * 这里提前抛明确原因（旧会话不可恢复 / 创建失败），错误里只带会话 id 不带敏感数据。
+                 */
+                requireAgentSessionId(agent, sid);
                 /** 088-2a：自驱会话（clientId=autotelic）归 proactive，其余独立会话（/v1/agent.prompt）归 system */
                 let rec = null;
                 try {
@@ -4617,7 +4622,8 @@ export function apply(ctx) {
                 }
                 const autotelicSession = String(rec?.clientId ?? '') === 'autotelic';
                 const usageSource = autotelicSession ? 'proactive' : 'system';
-                const usageExtId = autotelicSession ? '' : String(agentPromptExt.get(sid) || '');
+                /** 重建会话按实际 id 取 extId；hooks 按请求 id 写入，取不到回退 requestedSessionId */
+                const usageExtId = autotelicSession ? '' : String(agentPromptExt.get(sid) || agentPromptExt.get(String(rec?.requestedSessionId || '')) || '');
                 let out;
                 try {
                     out = await turns.run(agent, text, {
@@ -4644,6 +4650,8 @@ export function apply(ctx) {
                 onChunk(out);
                 return out;
             },
+            /** 0.4 独立会话必须带 meta.cwd，否则落 _no-cwd 且后续 resume/resolve 都判 not found */
+            cwdOf: () => join(dataDir(), 'workspace'),
         });
         /**
          * 自驱引擎（实验，默认关）。
@@ -4668,8 +4676,9 @@ export function apply(ctx) {
             if (allowAct)
                 log.info('自驱：allowAct 开着——仅放宽 prompt 措辞，工具仍走宿主全局守卫');
             const sid = String(sessionId || 'autotelic-main');
-            if (!agentV1.list().some((x) => x.sessionId === sid)) {
-                await agentV1.createOne({
+            let actualSid = agentV1.resolveSessionId(sid);
+            if (!agentV1.list().some((x) => x.sessionId === actualSid)) {
+                const created = await agentV1.createOne({
                     sessionId: sid,
                     clientId: 'autotelic',
                     persist: true,
@@ -4684,8 +4693,9 @@ export function apply(ctx) {
                                 + '想清楚就说清楚；不要客套，不要汇报自己在做什么，也不要提到「用户」或「主人」。',
                         }],
                 });
+                actualSid = created.sessionId;
             }
-            return await agentV1.prompt(sid, prompt);
+            return await agentV1.prompt(actualSid, prompt);
         };
         /**
          * 三段决策运行时（阶段 4）：三个 turn 全走同一条 autotelicRun 通道，
@@ -13231,6 +13241,13 @@ export function apply(ctx) {
                 return r.agent;
             throw new Error(r?.error?.message || '恢复 DSH 会话失败');
         }
+        /** 独立会话没有可用 agent 时提前抛明确错误，避免下游只报「拿不到 DSH 会话 id」 */
+        function requireAgentSessionId(agent, sid) {
+            const id = agent?.session?.id ?? agent?.sessionId;
+            if (!id)
+                throw new Error(`独立会话 ${sid || '(未知)'} 没有可用 agent（旧会话不可恢复或创建失败）`);
+            return id;
+        }
         /** 拿到这个 QQ 会话对应的活 agent（没有就建） */
         /* 标题逻辑在 ./chat-name.js：抽出去才测得动（原来埋在闭包里，改坏不报错） */
         /**
@@ -13455,19 +13472,18 @@ export function apply(ctx) {
                     model: sel.model,
                     ...(effort ? { reasoningEffort: effort } : {}),
                 };
-                /** 官方入口优先；拿不到 agent（刚建的会话还没 resolve）再走桌面版 remote */
+                /** 官方入口优先；拿不到 agent（刚建的会话还没 resolve）再走 0.4 sessionController / 桌面版 remote */
                 const agent = ctx.agents?.get?.(sessionId) || ctx.agents?.get?.('session-' + sessionId);
                 if (typeof agent?.model?.select === 'function') {
                     await agent.model.select(choice);
                 }
                 else {
-                    const remote = controller().remote?.session;
-                    if (typeof remote?.selectModel !== 'function') {
+                    const ok = await selectModelFallback(sessionId, choice);
+                    if (!ok) {
                         modelFailed.add(sessionId);
-                        warnOnce('no-select', '宿主没有暴露 agent.model.select / session.selectModel，新会话可能拿不到模型');
+                        warnOnce('no-select', '宿主没有暴露 agent.model.select / sessionController.selectModel / session.selectModel，新会话可能拿不到模型');
                         return;
                     }
-                    await remote.selectModel({ sessionId, ...choice });
                 }
                 modelApplied.add(sessionId);
                 modelFailed.delete(sessionId);
@@ -13480,6 +13496,28 @@ export function apply(ctx) {
                 const msg = mapped instanceof ModelUnavailable ? mapped.message : (e?.message ?? String(e));
                 warnOnce(`fail:${msg}`, `套用模型失败：${msg}`);
             }
+        }
+        /**
+         * 拿不到活 agent 时的模型选择回退：0.4 host 侧 `sessionController.selectModel`
+         * 优先，旧桌面版 `remote.session.selectModel` 保留。返回 false 表示宿主都没暴露。
+         */
+        async function selectModelFallback(sessionId, choice) {
+            let ctl = null;
+            try {
+                ctl = controller();
+            }
+            catch {
+                ctl = null;
+            }
+            if (typeof ctl?.selectModel === 'function') {
+                await ctl.selectModel({ sessionId, ...choice });
+                return true;
+            }
+            const remote = ctl?.remote?.session;
+            if (typeof remote?.selectModel !== 'function')
+                return false;
+            await remote.selectModel({ sessionId, ...choice });
+            return true;
         }
         async function agentFor(rawChat) {
             /**

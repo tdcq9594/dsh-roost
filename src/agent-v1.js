@@ -43,6 +43,83 @@ const chunkText = (c) => {
     }
     return '';
 };
+/** 旧会话不可恢复时最多尝试的确定性新 id 数（`-v2` … `-v9`，之后再加短随机后缀） */
+const MAX_REBUILD_SUFFIX = 9;
+/**
+ * create 参数形状兜底：只有「未知字段 / 参数校验」类错误才值得换一套参数重试。
+ * `already exists` 由调用方走复用/重建路径，绝不能被当成形状错误吞掉；
+ * `invalid options: meta.cwd is required` 这类参数缺失也不该盲目换形状重试。
+ */
+function looksLikeOptionShapeError(msg) {
+    const s = String(msg ?? '');
+    if (/already exists/i.test(s))
+        return false;
+    return /unknown (?:option|property|field|key)|unexpected (?:option|property|field|key)|unrecognized (?:option|property|field|key)|additional propert|not allowed|unsupported (?:option|property|field)|invalid (?:option|property|field|key)\b|option .*?(?:unknown|invalid|unsupported)/i.test(s);
+}
+/** 只认「会话不存在 / 无 cwd」类恢复失败；IPC 超时、权限等错误不能当成旧会话不可恢复 */
+function isSessionNotFoundError(err) {
+    const s = String(err?.message ?? err ?? '');
+    return /not\s*found|no such|no[-_ ]cwd|_no-cwd|不存在/i.test(s);
+}
+/** 从报错里解析被内核点名拒绝的字段名，避免把「合法字段列表」误判成被拒字段 */
+function rejectedFieldsOf(msg) {
+    const s = String(msg ?? '');
+    const out = new Set();
+    const patterns = [
+        /(?:unknown|unexpected|unrecognized|unsupported|not allowed|invalid)\s+(?:option|property|field|key)?\s*[:=]?\s*["'`]?(meta|agentOptions|persist|preset|provider|model)\b/gi,
+        /["'`]?(meta|agentOptions|persist|preset|provider|model)["'`]?\s+(?:option|property|field|key)?\s*(?:is\s+)?(?:not allowed|unsupported|unknown|unexpected|unrecognized)/gi,
+    ];
+    for (const re of patterns) {
+        let m;
+        while ((m = re.exec(s)) !== null)
+            out.add(m[1]);
+    }
+    return out;
+}
+/** 报错点名了被拒的新字段 → 只用旧参数；点名被拒的旧字段 → 只用新参数 */
+function fallbackCreateModes(msg) {
+    const rejected = rejectedFieldsOf(msg);
+    const modernRejected = rejected.has('meta') || rejected.has('agentOptions');
+    const legacyRejected = rejected.has('persist') || rejected.has('preset') || rejected.has('provider') || rejected.has('model');
+    if (modernRejected && !legacyRejected)
+        return ['legacy'];
+    if (legacyRejected && !modernRejected)
+        return ['modern'];
+    return ['legacy', 'modern'];
+}
+function legacyCreateFields(persist, preset, choice) {
+    const out = { persist: !!persist, preset };
+    if (choice) {
+        out.provider = choice.provider;
+        out.model = choice.model;
+    }
+    return out;
+}
+function metaOfCreate(preset, cwd) {
+    return preset ? { cwd, agentPreset: preset } : { cwd };
+}
+function modernCreateFields(preset, choice, cwd) {
+    const out = {};
+    if (cwd)
+        out.meta = metaOfCreate(preset, cwd);
+    if (choice)
+        out.agentOptions = { provider: choice.provider, model: choice.model };
+    return out;
+}
+/**
+ * 同时携带两套 create 参数：旧版 DSH 只读顶层旧字段，0.4 只读 `meta`/`agentOptions`
+ * （已从 0.4.0-rc.1 app.asar 的 dsh-agent 核实：它只解构 sessionId/meta/agentOptions/setup/signal，
+ * 其余字段直接忽略不报错）。`legacy`/`modern` 仅用于内核严格校验未知字段时的回退重试。
+ */
+function buildCreateOpts(sessionId, state, mode = 'dual') {
+    const { persist, preset, choice, cwd } = state;
+    const opts = { sessionId };
+    if (mode !== 'modern')
+        Object.assign(opts, legacyCreateFields(persist, preset, choice));
+    if (mode !== 'legacy')
+        Object.assign(opts, modernCreateFields(preset, choice, cwd));
+    return opts;
+}
 /**
  * 兜底流式：优先 prompt()，其次 run()；支持 string / async iterable / 普通返回值。
  *
@@ -76,18 +153,53 @@ export function createAgentV1({ dir = dataDir(), ctx = null, agents = null, log 
 /** 宿主注入：返回 {provider, model} —— 独立会话没有 chatId，不显式套模型就会崩 */
 modelOf = () => null, 
 /** 宿主注入：拿活 agent（ctx.agents.get → controller.resolveAgent），复用残留会话用 */
-resolveAgentOf = null, now = () => Date.now(), } = {}) {
+resolveAgentOf = null, now = () => Date.now(), cwdOf = null, // 宿主注入：独立会话工作目录（0.4 会话必须带 meta.cwd，否则落 _no-cwd 且后续不可恢复）
+ } = {}) {
     const file = join(dir, SESSIONS_FILE);
     const sessions = new Map();
     let disposed = false; // teardown 后拦住延迟到达的 restore()，避免会话残留
     const agentsOf = () => agents ?? (typeof ctx?.get === 'function' ? ctx.get('agents') : null);
+    /** 上层按原请求 id 或重建后的实际 id 都能找到会话（`sessions` 的 key 始终是原请求 id） */
+    function findRec(id) {
+        const key = String(id ?? '');
+        const direct = sessions.get(key);
+        if (direct)
+            return direct;
+        for (const rec of sessions.values())
+            if (rec.sessionId === key)
+                return rec;
+        return null;
+    }
+    function resolveSessionId(id) {
+        const rec = findRec(id);
+        return rec ? rec.sessionId : String(id ?? '');
+    }
+    function cwdForCreate() {
+        try {
+            const raw = typeof cwdOf === 'function' ? cwdOf() : cwdOf;
+            const cwd = String(raw ?? '');
+            if (!cwd)
+                return '';
+            try {
+                fs.mkdirSync(cwd, { recursive: true });
+            }
+            catch { /* 建目录失败交给 create 报错 */ }
+            return cwd;
+        }
+        catch {
+            return '';
+        }
+    }
     function snapshot() {
         const rows = [];
-        for (const [sessionId, s] of sessions) {
+        for (const [key, s] of sessions) {
             if (!s.persist)
                 continue;
+            const requestedId = s.requestedId ?? key;
             rows.push({
-                sessionId, clientId: s.clientId, sections: s.sections.map((x) => ({ ...x })),
+                sessionId: requestedId,
+                ...(s.sessionId && s.sessionId !== requestedId ? { actualSessionId: s.sessionId } : {}),
+                clientId: s.clientId, sections: s.sections.map((x) => ({ ...x })),
                 preset: s.preset ?? null, createdAt: s.createdAt,
             });
         }
@@ -96,11 +208,294 @@ resolveAgentOf = null, now = () => Date.now(), } = {}) {
     function ctxOf(handle) {
         return handle?.agent?.ctx ?? handle?.ctx ?? null;
     }
-    async function createOne({ clientId = '', persist = false, preset = null, sections = [], sessionId: given = '', resume = false } = {}) {
+    function listRow(s) {
+        return {
+            sessionId: s.sessionId,
+            ...(s.requestedId && s.requestedId !== s.sessionId ? { requestedSessionId: s.requestedId } : {}),
+            clientId: s.clientId,
+        };
+    }
+    function pickChoiceOf() {
+        try {
+            const sel = modelOf?.();
+            if (sel?.provider && sel?.model)
+                return { provider: String(sel.provider), model: String(sel.model) };
+        }
+        catch { /* 取不到就退回宿主默认，别让建会话失败 */ }
+        return null;
+    }
+    /** 两套参数一起发；只有内核明确报「未知字段/参数校验」才按错误里点名的字段回退重试一次 */
+    async function createWithCompat(svc, id, state) {
+        try {
+            return await svc.create(buildCreateOpts(id, state, 'dual'));
+        }
+        catch (e) {
+            const msg = String(e?.message ?? e);
+            if (!looksLikeOptionShapeError(msg))
+                throw e;
+            return await retryCreateModes({ svc, id, state, msg, firstErr: e });
+        }
+    }
+    async function tryCreateMode(svc, id, state, mode) {
+        return await svc.create(buildCreateOpts(id, state, mode));
+    }
+    async function retryCreateModes({ svc, id, state, msg, firstErr }) {
+        let lastErr = firstErr;
+        for (const mode of fallbackCreateModes(msg)) {
+            try {
+                log?.warn?.(`agents.create() 参数形状回退（${mode}）：${msg}`);
+                return await tryCreateMode(svc, id, state, mode);
+            }
+            catch (e2) {
+                if (!looksLikeOptionShapeError(String(e2?.message ?? e2)))
+                    throw e2;
+                lastErr = e2;
+            }
+        }
+        throw lastErr;
+    }
+    async function getLiveBySvc(svc, id) {
+        if (typeof svc.get !== 'function')
+            return { live: null, err: null };
+        let err = null;
+        try {
+            const one = await svc.get(id);
+            if (one)
+                return { live: one, err: null };
+        }
+        catch (e) {
+            err = e;
+        }
+        try {
+            return { live: (await svc.get('session-' + id)) || null, err };
+        }
+        catch (e2) {
+            return { live: null, err: err || e2 };
+        }
+    }
+    async function resolveLiveByHost(id) {
+        if (typeof resolveAgentOf !== 'function')
+            return { live: null, err: null };
+        try {
+            return { live: await resolveAgentOf(id), err: null };
+        }
+        catch (e2) {
+            log?.warn?.(`恢复会话 ${id} 失败：${e2?.message ?? e2}`);
+            return { live: null, err: e2 };
+        }
+    }
+    /**
+     * 只尽力拿活 agent，拿不到**也不报错**：宿主注入的 `promptFn` 会
+     * 自己走 `resolveAgent(sid)`（`ctx.agents.get` →
+     * `controller().resolveAgent`），那是宿主里最完整的会话恢复路径。
+     *
+     * 注意不能靠 `svc.resume(sessionId)`：运行时要的是
+     * `{resumeSessionId, agentOptions, ...}`，传字符串会失败（已从
+     * app.asar 里核过）。以前这里一拿不到就抛，结果就是 400。
+     */
+    async function recoverLive(svc, id) {
+        const first = await getLiveBySvc(svc, id);
+        if (first.live)
+            return first;
+        const second = await resolveLiveByHost(id);
+        return second.live ? second : { live: null, err: second.err || first.err };
+    }
+    /** 旧会话不可恢复时换稳定可复现的新 id：`<原 id>-v2` 起递增，全撞满再加短随机后缀 */
+    function rebuildIds(requestedId, primaryId) {
+        const tried = new Set([primaryId]);
+        const ids = [];
+        for (let n = 2; n <= MAX_REBUILD_SUFFIX; n++) {
+            const id = `${requestedId}-v${n}`;
+            if (!tried.has(id)) {
+                tried.add(id);
+                ids.push(id);
+            }
+        }
+        ids.push(`${requestedId}-${randomUUID().slice(0, 8)}`);
+        return ids;
+    }
+    async function rebuildSession(svc, requestedId, primaryId, state) {
+        for (const id of rebuildIds(requestedId, primaryId)) {
+            const got = await tryRebuildOne(svc, id, primaryId, state);
+            if (got)
+                return got;
+        }
+        return null;
+    }
+    async function createRebuildHandle(svc, id, state) {
+        try {
+            return await createWithCompat(svc, id, state);
+        }
+        catch (e) {
+            if (!/already exists/i.test(String(e?.message ?? e)))
+                throw e;
+            return null;
+        }
+    }
+    async function tryRebuildOne(svc, id, primaryId, state) {
+        const handle = await createRebuildHandle(svc, id, state);
+        if (handle) {
+            log?.warn?.(`旧会话 ${primaryId} 不可恢复，改用新会话 ${id} 重建`);
+            return { handle, id, reused: false };
+        }
+        const rec = await recoverLive(svc, id);
+        if (!rec.live)
+            return null;
+        log?.warn?.(`旧会话 ${primaryId} 不可恢复，复用已有新会话 ${id}`);
+        return { handle: { agent: rec.live, dispose: null }, id, reused: true };
+    }
+    async function resolveExisting({ svc, requestedId, actualId, state, err }) {
+        const rec = await recoverLive(svc, actualId);
+        if (rec.live)
+            return { handle: { agent: rec.live, dispose: null }, actualId, reused: true };
+        /**
+         * 只有「会话不存在 / 无 cwd」类失败（0.4 拒绝旧 `_no-cwd` 会话）才换新 id 重建。
+         * IPC 超时、权限、临时不可用等错误保留原 id 交给 promptFn 后续重试，避免旧版
+         * 可恢复会话被无脑改名、丢失上下文并掩盖真实错误。
+         */
+        if (isSessionNotFoundError(rec.err)) {
+            const rebuilt = await rebuildSession(svc, requestedId, actualId, state);
+            if (rebuilt)
+                return { handle: rebuilt.handle, actualId: rebuilt.id, reused: rebuilt.reused };
+        }
+        log?.warn?.(`会话 ${requestedId} 在 DSH 里已存在，暂由 promptFn 自行恢复（${err?.message ?? err}）`);
+        return { handle: null, actualId, reused: true };
+    }
+    async function openHandle(svc, requestedId, actualId, { resume, state }) {
+        let handle = null;
+        let reused = false;
+        if (resume && typeof svc.resume === 'function') {
+            try {
+                handle = await svc.resume(actualId);
+                reused = Boolean(handle);
+            }
+            catch {
+                handle = null;
+            }
+        }
+        if (handle)
+            return { handle, actualId, reused };
+        try {
+            return { handle: await createWithCompat(svc, actualId, state), actualId, reused: false };
+        }
+        catch (e) {
+            if (!/already exists/i.test(String(e?.message ?? e)))
+                throw e;
+            return await resolveExisting({ svc, requestedId, actualId, state, err: e });
+        }
+    }
+    async function dispatchAgentChoice(agent, choice, svc) {
+        if (typeof agent.model?.select === 'function')
+            return await agent.model.select(choice);
+        if (typeof agent.session?.append === 'function')
+            return agent.session.append('model/selection', choice);
+        if (typeof svc.selectForNextRequest === 'function')
+            return svc.selectForNextRequest(agent, choice);
+        log?.warn?.('独立会话没有可用的模型选择入口，第一轮可能报 no provider/model');
+    }
+    async function applyAgentChoice(agent, choice, svc) {
+        try {
+            await dispatchAgentChoice(agent, choice, svc);
+        }
+        catch (e) {
+            log?.warn?.(`独立会话套用模型失败：${e?.message ?? e}`);
+        }
+    }
+    async function prepareAgent(handle, actualId, choice, svc) {
+        const agent = handle?.agent ?? handle;
+        if (!agent)
+            return;
+        if (!agent.session?.id && !agent.sessionId) {
+            try {
+                Object.defineProperty(agent, 'sessionId', { value: actualId, configurable: true });
+            }
+            catch { /* 只读对象就交给后续报错 */ }
+        }
+        /** flush(agent.session) 要一个真对象；宿主给了就绝不覆盖（可能带 session- 前缀） */
+        if (!agent.session) {
+            try {
+                Object.defineProperty(agent, 'session', { value: { id: actualId }, configurable: true });
+            }
+            catch { /* 同上 */ }
+        }
+        if (choice)
+            await applyAgentChoice(agent, choice, svc);
+    }
+    function requireSectionName(one) {
+        if (!one || typeof one.name !== 'string' || !one.name)
+            throw new Error('section 缺 name');
+        return one.name;
+    }
+    function sectionPromptOf(agentCtx) {
+        const sp = agentCtx.systemPrompt ?? agentCtx.get?.('systemPrompt');
+        if (typeof sp?.section !== 'function')
+            throw new Error('会话 ctx 上没有 systemPrompt.section()');
+        return sp;
+    }
+    function sectionSpec(one) {
+        return {
+            name: requireSectionName(one),
+            order: Number.isFinite(one.order) ? one.order : 900,
+            interpolate: false,
+            text: typeof one.text === 'function' ? one.text : () => String(one.text ?? ''),
+        };
+    }
+    function mountSections(agentCtx, sections) {
+        const offs = [];
+        const names = [];
+        if (!agentCtx)
+            return { offs, names };
+        const sp = sectionPromptOf(agentCtx);
+        for (const one of sections) {
+            offs.push(sp.section(sectionSpec(one)));
+            names.push(one.name);
+        }
+        // 独立会话**一律**做 instructions 过滤，不接受客户端传入、也不注册 usage。
+        // 直接用底层注册函数：disposer 只归本会话的 rec.offs 管，撤销路径唯一，
+        // 不经聚合入口的全局 Set（那样关会话后会留条目、还会重复 dispose）。
+        offs.push(mountInstructionFilter(agentCtx));
+        return { offs, names };
+    }
+    function mountEffect(agentCtx, requestedId) {
+        if (!agentCtx || typeof agentCtx.effect !== 'function')
+            return null;
+        try {
+            return agentCtx.effect(() => () => { void closeOne(requestedId, { skipEffect: true }); });
+        }
+        catch {
+            return null;
+        }
+    }
+    function snapshotSections(sections) {
+        return sections.map((x) => ({
+            name: x.name,
+            order: Number.isFinite(x.order) ? x.order : 900,
+            text: typeof x.text === 'function' ? String(x.text()) : String(x.text ?? ''),
+        }));
+    }
+    function reuseResult(prev, clientId) {
+        return {
+            ok: true, sessionId: prev.sessionId,
+            ...(prev.sessionId !== prev.requestedId ? { requestedSessionId: prev.requestedId } : {}),
+            clientId, preset: prev.preset, persist: prev.persist,
+            registeredSections: prev.sections.map((x) => x.name),
+            filtered: ['mcp:*'], usageRegistered: false, reused: true,
+        };
+    }
+    function createResult({ actualId, requestedId, clientId, preset, persist, names, reused }) {
+        return {
+            ok: true, sessionId: actualId,
+            ...(actualId !== requestedId ? { requestedSessionId: requestedId } : {}),
+            ...(reused ? { reused: true } : {}),
+            clientId, preset, persist: !!persist,
+            registeredSections: names, filtered: ['mcp:*'], usageRegistered: false,
+        };
+    }
+    async function createOne({ clientId = '', persist = false, preset = null, sections = [], sessionId: given = '', resume = false, actualSessionId: givenActual = '', } = {}) {
         const svc = agentsOf();
         if (!svc || typeof svc.create !== 'function')
             throw new Error('ctx.agents 服务不可用');
-        const sessionId = given || `agent-${randomUUID()}`;
+        const requestedId = given || `agent-${randomUUID()}`;
         /**
          * `/v1/agent.new` 是 **ensure 语义**，不是「建一次就得关一次」。
          *
@@ -109,195 +504,51 @@ resolveAgentOf = null, now = () => Date.now(), } = {}) {
          * 无条件抛「会话已存在」，扩展的 `ensure()` 又把 already exists 吞成
          * 成功，于是会话没真建好却继续 /agent.prompt —— 必然 404。
          */
-        const prev = sessions.get(sessionId);
-        if (prev && !prev.closed) {
-            return {
-                ok: true, sessionId, clientId, preset: prev.preset, persist: prev.persist,
-                registeredSections: prev.sections.map((x) => x.name),
-                filtered: ['mcp:*'], usageRegistered: false, reused: true,
-            };
-        }
+        const prev = findRec(requestedId);
+        if (prev && !prev.closed)
+            return reuseResult(prev, clientId);
         if (prev)
-            sessions.delete(sessionId);
-        /**
-         * 独立会话必须自带模型选择。
-         *
-         * DSH 的 `agentDefaultModel` 只兜 QQ 会话，API 建的会话拿不到，第一轮就抛
-         * `agent "xxx" has no provider/model: set AgentOptions.provider and
-         * AgentOptions.model or record a model selection`。而且这个错误会从
-         * `session/event` observer 一路冒泡成 `dsh: fatal load failure`，**把整个
-         * 宿主进程带崩**（2026-11-14 17:30 的 crash log）。
-         *
-         * 对齐 aurabot `applyModel()`：创建时带 provider/model，建完再写一次
-         * `model/selection`。不传 reasoningEffort —— adapter 私有的不透明 id，
-         * 没经过 `resolveModelInfo` 校验硬塞会在任何 provider I/O 之前直接失败。
-         */
-        let choice = null;
-        try {
-            const sel = modelOf?.();
-            if (sel?.provider && sel?.model) {
-                choice = { provider: String(sel.provider), model: String(sel.model) };
-            }
-        }
-        catch { /* 取不到就退回宿主默认，别让建会话失败 */ }
+            sessions.delete(prev.requestedId ?? requestedId);
+        const choice = pickChoiceOf();
+        const state = { persist: !!persist, preset, choice, cwd: cwdForCreate() };
+        const initialId = typeof givenActual === 'string' && givenActual ? givenActual : requestedId;
         // 官方 create 是 async；同步调用只会拿 Promise。备份还原走 resume 优先，
         // 老版本没有 resume 时退回 create（§6.3「恢复后按 id 拉回」）。
-        const createOpts = { sessionId, persist: !!persist, preset };
-        if (choice)
-            Object.assign(createOpts, choice);
-        let handle = null;
-        let reused = false;
-        if (resume && typeof svc.resume === 'function') {
-            try {
-                handle = await svc.resume(sessionId);
-                reused = Boolean(handle);
-            }
-            catch {
-                handle = null;
-            }
-        }
-        if (!handle) {
-            try {
-                handle = await svc.create(createOpts);
-            }
-            catch (e) {
-                if (!/already exists/i.test(String(e?.message ?? e)))
-                    throw e;
-                /**
-                 * DSH 侧还留着同 id 会话（宿主重启、或上一轮崩过之后内存表清空），
-                 * `agents.create()` 直接报 already exists。2026-11-14 18:53 的
-                 * `agent.new 400` + `agent.prompt 404` 就是这么来的。
-                 *
-                 * 按 aurabot `agentFor()` 的做法复用它：resume 优先（形状与 create
-                 * 一致），老版本没有就退回 `get()` 拿活 agent 包一层。
-                 */
-                /**
-                 * 只尽力拿活 agent，拿不到**也不报错**：宿主注入的 `promptFn` 会
-                 * 自己走 `resolveAgent(sid)`（`ctx.agents.get` →
-                 * `controller().resolveAgent`），那是宿主里最完整的会话恢复路径。
-                 *
-                 * 注意不能靠 `svc.resume(sessionId)`：运行时要的是
-                 * `{resumeSessionId, agentOptions, ...}`，传字符串会失败（已从
-                 * app.asar 里核过）。以前这里一拿不到就抛，结果就是 400。
-                 */
-                let live = null;
-                if (typeof svc.get === 'function') {
-                    try {
-                        live = await svc.get(sessionId) || await svc.get('session-' + sessionId);
-                    }
-                    catch { /* 试下一条 */ }
-                }
-                if (!live && typeof resolveAgentOf === 'function') {
-                    try {
-                        live = await resolveAgentOf(sessionId);
-                    }
-                    catch (e2) {
-                        log?.warn?.(`恢复会话 ${sessionId} 失败：${e2?.message ?? e2}`);
-                    }
-                }
-                handle = live ? { agent: live, dispose: null } : null;
-                reused = true;
-                if (!live)
-                    log?.warn?.(`会话 ${sessionId} 在 DSH 里已存在，暂由 promptFn 自行恢复（${e?.message ?? e}）`);
-            }
-        }
+        const opened = await openHandle(svc, requestedId, initialId, { resume, state });
+        const actualId = opened.actualId;
+        const handle = opened.handle;
+        const reused = opened.reused;
         const agentCtx = ctxOf(handle);
         if (!agentCtx && !reused)
             throw new Error('agents.create()/resume() 返回的 handle 上没有会话 ctx');
         /** 复用 `get()` 兜底路径时可能没有 per-agent ctx：跳过注册，但仍让 prompt 走通 */
         if (!agentCtx)
-            log?.warn?.(`复用会话 ${sessionId} 拿不到 agent.ctx，跳过 sections 与指令过滤注册`);
+            log?.warn?.(`复用会话 ${actualId} 拿不到 agent.ctx，跳过 sections 与指令过滤注册`);
         /**
          * `src/turn.js` 的 `run()` 靠 `agent.session.id ?? agent.sessionId` 认会话，
          * 还要 `ctx.sessions.flush(agent.session)`。多数 DSH 版本的 handle 本来就带，
          * 这里只在缺的时候补一个 id，不覆盖宿主给的值（resume 出来的会话尤其别动）。
          */
-        const agent = handle?.agent ?? handle;
-        if (agent) {
-            if (!agent.session?.id && !agent.sessionId) {
-                try {
-                    Object.defineProperty(agent, 'sessionId', { value: sessionId, configurable: true });
-                }
-                catch { /* 只读对象就交给后续报错 */ }
-            }
-            /** flush(agent.session) 要一个真对象；宿主给了就绝不覆盖（可能带 session- 前缀） */
-            if (!agent.session) {
-                try {
-                    Object.defineProperty(agent, 'session', { value: { id: sessionId }, configurable: true });
-                }
-                catch { /* 同上 */ }
-            }
-            if (choice) {
-                try {
-                    if (typeof agent.model?.select === 'function')
-                        await agent.model.select(choice);
-                    else if (typeof agent.session?.append === 'function')
-                        agent.session.append('model/selection', choice);
-                    else if (typeof svc.selectForNextRequest === 'function')
-                        svc.selectForNextRequest(agent, choice);
-                    else
-                        log?.warn?.('独立会话没有可用的模型选择入口，第一轮可能报 no provider/model');
-                }
-                catch (e) {
-                    log?.warn?.(`独立会话套用模型失败：${e?.message ?? e}`);
-                }
-            }
-        }
-        const offs = [];
-        const names = [];
-        if (agentCtx) {
-            for (const one of sections) {
-                if (!one || typeof one.name !== 'string' || !one.name)
-                    throw new Error('section 缺 name');
-                const sp = agentCtx.systemPrompt ?? agentCtx.get?.('systemPrompt');
-                if (typeof sp?.section !== 'function')
-                    throw new Error('会话 ctx 上没有 systemPrompt.section()');
-                offs.push(sp.section({
-                    name: one.name,
-                    order: Number.isFinite(one.order) ? one.order : 900,
-                    interpolate: false,
-                    text: typeof one.text === 'function' ? one.text : () => String(one.text ?? ''),
-                }));
-                names.push(one.name);
-            }
-            // 独立会话**一律**做 instructions 过滤，不接受客户端传入、也不注册 usage。
-            // 直接用底层注册函数：disposer 只归本会话的 rec.offs 管，撤销路径唯一，
-            // 不经聚合入口的全局 Set（那样关会话后会留条目、还会重复 dispose）。
-            offs.push(mountInstructionFilter(agentCtx));
-        }
+        await prepareAgent(handle, actualId, choice, svc);
+        const { offs, names } = mountSections(agentCtx, sections);
         // 官方 practices：per-agent 注册要包在 agent.ctx.effect() 里，插件卸载时
         // 才不会把 listener 留在活着的 agent 上。老版本没有 effect 就跳过，靠自己
         // 保存的 disposer 兜底（teardown 会调 dispose()）。
-        let effectOff = null;
-        if (agentCtx && typeof agentCtx.effect === 'function') {
-            try {
-                effectOff = agentCtx.effect(() => () => { void closeOne(sessionId, { skipEffect: true }); });
-            }
-            catch {
-                effectOff = null;
-            }
-        }
+        const effectOff = mountEffect(agentCtx, requestedId);
         // persist 快照必须存**规则正文**（§6.3「规则快照」）。只存 name/order 会让
         // 还原后的 section 文本恒为空 —— 裁判规则静默丢失且没有任何报错。
-        const sectionRows = sections.map((x) => ({
-            name: x.name,
-            order: Number.isFinite(x.order) ? x.order : 900,
-            text: typeof x.text === 'function' ? String(x.text()) : String(x.text ?? ''),
-        }));
         const rec = {
-            sessionId, clientId, preset, persist: !!persist, sections: sectionRows,
-            createdAt: now(), handle, agentCtx, offs, effectOff, closed: false,
+            sessionId: actualId, requestedId, clientId, preset, persist: !!persist,
+            sections: snapshotSections(sections), createdAt: now(),
+            handle, agentCtx, offs, effectOff, closed: false,
         };
-        sessions.set(sessionId, rec);
+        sessions.set(requestedId, rec);
         if (persist)
             snapshot();
-        return {
-            ok: true, sessionId, clientId, preset, persist: rec.persist,
-            registeredSections: names, filtered: ['mcp:*'], usageRegistered: false,
-        };
+        return createResult({ actualId, requestedId, clientId, preset, persist, names, reused });
     }
     async function closeOne(sessionId, { skipEffect = false } = {}) {
-        const rec = sessions.get(sessionId);
+        const rec = findRec(sessionId);
         if (!rec || rec.closed)
             return { ok: false, error: 'not_found', message: '会话不存在或已关闭' };
         rec.closed = true;
@@ -306,10 +557,10 @@ resolveAgentOf = null, now = () => Date.now(), } = {}) {
         if (!skipEffect)
             await invokeDisposer(rec.effectOff);
         await invokeDisposer(rec.handle?.dispose);
-        sessions.delete(sessionId);
+        sessions.delete(rec.requestedId ?? String(sessionId ?? ''));
         if (rec.persist)
             snapshot();
-        return { ok: true, sessionId, disposed: rec.offs.length };
+        return { ok: true, sessionId: rec.sessionId, disposed: rec.offs.length };
     }
     function sse(res, sessionId) {
         if (!res?.writeHead || !res?.write)
@@ -330,7 +581,7 @@ resolveAgentOf = null, now = () => Date.now(), } = {}) {
     async function handleHook({ key, body = {}, req, res, send } = {}) {
         if (key === 'GET /v1/agent.list') {
             const rows = [...sessions.values()].filter((s) => !s.closed).map((s) => ({
-                sessionId: s.sessionId, clientId: s.clientId, persist: s.persist,
+                ...listRow(s), persist: s.persist,
                 sections: s.sections.map((x) => x.name), createdAt: s.createdAt,
             }));
             return { status: 200, body: { ok: true, sessions: rows } };
@@ -354,7 +605,7 @@ resolveAgentOf = null, now = () => Date.now(), } = {}) {
             return { status: 200, body: await closeOne(String(body.sessionId ?? '')) };
         }
         if (key === 'POST /v1/agent.prompt') {
-            const rec = sessions.get(String(body.sessionId ?? ''));
+            const rec = findRec(body.sessionId);
             if (!rec || rec.closed)
                 return { status: 404, body: { ok: false, error: 'not_found', message: '会话不存在' } };
             const text = String(body.text ?? '');
@@ -394,15 +645,16 @@ resolveAgentOf = null, now = () => Date.now(), } = {}) {
          * 但不需要 HTTP/SSE 那套。会话不存在时抛错，由调用方决定要不要先 createOne。
          */
         async prompt(sessionId, text, onChunk = () => { }) {
-            const rec = sessions.get(String(sessionId ?? ''));
+            const rec = findRec(sessionId);
             if (!rec || rec.closed)
                 throw new Error(`会话不存在：${sessionId}`);
             const chunks = [];
-            await promptFn(rec.handle, String(text ?? ''), (c) => { chunks.push(c); onChunk(c); }, { sessionId });
+            await promptFn(rec.handle, String(text ?? ''), (c) => { chunks.push(c); onChunk(c); }, { sessionId: rec.sessionId });
             return chunks.join('');
         },
         closeOne,
-        list: () => [...sessions.values()].filter((s) => !s.closed).map((s) => ({ sessionId: s.sessionId, clientId: s.clientId })),
+        resolveSessionId,
+        list: () => [...sessions.values()].filter((s) => !s.closed).map(listRow),
         snapshot,
         /** 备份还原后按快照重新注册 section（会话本身由 DSH 按 id 拉回）。 */
         restore: async () => {
@@ -414,7 +666,10 @@ resolveAgentOf = null, now = () => Date.now(), } = {}) {
             let n = 0;
             for (const row of rows) {
                 try {
-                    await createOne({ ...row, persist: true, resume: true, sessionId: row.sessionId });
+                    await createOne({
+                        ...row, persist: true, resume: true,
+                        sessionId: row.sessionId, actualSessionId: row.actualSessionId,
+                    });
                     n++;
                 }
                 catch (e) {
