@@ -224,6 +224,8 @@ let channelQqIndex = null;
  * 而不是静默什么都不做。
  */
 let profileApply = null;
+/** 日志来源会话名：群聊群名 / 私聊对方昵称，缺失回退会话 id 前 8 位 */
+const chatLogLabel = (name, chatId) => String(name ?? '').trim() || String(chatId ?? '').trim().slice(0, 8) || '未知会话';
 /**
  * 频道方法名兜底名单：方法名 → 分组。
  *
@@ -246,17 +248,12 @@ export const CHANNEL_QQ_FALLBACK = new Map([
     ...['createDms', 'sendDmMessage', 'retractDmMessage'].map((k) => [k, '频道·私信']),
     /* 表情表态 */
     ...['putReaction', 'deleteReaction', 'getReactionUsers'].map((k) => [k, '频道·表情']),
-    /* 公告 */
-    ...[
-        'postGuildAnnounces', 'deleteGuildAnnounces', 'postChannelAnnounces', 'deleteChannelAnnounces',
-    ].map((k) => [k, '频道·公告']),
+    /* 公告（频道全局公告与日程接口已被官方下线，仅保留子频道公告） */
+    ...['postChannelAnnounces', 'deleteChannelAnnounces'].map((k) => [k, '频道·公告']),
     /* 论坛 */
     ...['getThreadsList', 'getThread', 'putThread', 'deleteThread'].map((k) => [k, '频道·论坛']),
     /* 精华 */
     ...['getPinsMessage', 'putPinsMessage', 'deletePinsMessage'].map((k) => [k, '频道·精华']),
-    /* 日程 */
-    ...['getSchedules', 'getSchedule', 'postSchedule', 'patchSchedule', 'deleteSchedule']
-        .map((k) => [k, '频道·日程']),
     /* 身份组 */
     ...[
         'getGuildRoles', 'postGuildRole', 'patchGuildRole', 'deleteGuildRole',
@@ -2979,7 +2976,7 @@ export function apply(ctx) {
         let galleryToolsOn = false;
         /**
          * U41 批 B：人格参考图工具挂上没有。决定是否注入静态短提示
-         * （还要叠加「当前人格至少 1 张 reference 图」才给，见 `roost-persona-refs`）。
+         * （还要叠加「当前人格至少 1 张 reference 图」与「本轮工具真可用」，见 `roost-persona-refs`）。
          */
         let personaRefsToolOn = false;
         /** 缓存图同步：把 images/ 里像表情包的图搬成 `未分类/`。不做内容识别（见 sticker-sync.js 头注释） */
@@ -4013,8 +4010,8 @@ export function apply(ctx) {
                 return base;
             return new Set([...base, ...l.deferredNames()]);
         };
-        /** 054：本轮工具可用性快照（挂载 / denied / 注册清单），供提示词按可用性门控 */
-        const turnToolAvail = (agent) => ({ mounted: qqToolRegistry.mountedOf(agent), denied: qqToolRegistry.deniedOf(agent), registered: promptToolNames(agent) });
+        /** 054/057：本轮工具可用性快照（挂载/denied/注册清单）；mountedOf 缺失但注册清单可读时以清单为准，读不到仍 fail-closed */
+        const turnToolAvail = (agent) => { const registered = promptToolNames(agent); return { mounted: qqToolRegistry.mountedOf(agent) ?? (registered ? { ok: true } : undefined), denied: qqToolRegistry.deniedOf(agent), registered }; };
         /**
          * 167：把 `agent` 的 `ctx.tools.register` 包一层代理。
          *
@@ -4590,6 +4587,8 @@ export function apply(ctx) {
                         log.warn?.(`独立会话 ${sid} 拿不到活 agent，退回创建句柄：${e?.message ?? e}`);
                     }
                 }
+                /** 句柄和 resolve 都拿不到可用 agent 时提前抛明确原因（只带会话 id） */
+                requireAgentSessionId(agent, sid);
                 /** 088-2a：自驱会话（clientId=autotelic）归 proactive，其余独立会话（/v1/agent.prompt）归 system */
                 let rec = null;
                 try {
@@ -4600,7 +4599,7 @@ export function apply(ctx) {
                 }
                 const autotelicSession = String(rec?.clientId ?? '') === 'autotelic';
                 const usageSource = autotelicSession ? 'proactive' : 'system';
-                const usageExtId = autotelicSession ? '' : String(agentPromptExt.get(sid) || '');
+                const usageExtId = autotelicSession ? '' : String(agentPromptExt.get(sid) || agentPromptExt.get(String(rec?.requestedSessionId || '')) || '');
                 let out;
                 try {
                     out = await turns.run(agent, text, {
@@ -4627,6 +4626,7 @@ export function apply(ctx) {
                 onChunk(out);
                 return out;
             },
+            cwdOf: () => join(dataDir(), 'workspace'), // 0.4 独立会话必须带 meta.cwd
         });
         /**
          * 自驱引擎（实验，默认关）。
@@ -4651,24 +4651,25 @@ export function apply(ctx) {
             if (allowAct)
                 log.info('自驱：allowAct 开着——仅放宽 prompt 措辞，工具仍走宿主全局守卫');
             const sid = String(sessionId || 'autotelic-main');
-            if (!agentV1.list().some((x) => x.sessionId === sid)) {
-                await agentV1.createOne({
-                    sessionId: sid,
-                    clientId: 'autotelic',
-                    persist: true,
-                    sections: [{
-                            name: 'autotelic-self',
-                            order: 901,
-                            /**
-                             * 这段只在这个会话里生效。写的是「你有自己的时间」，
-                             * 不是「你是助手」——她在 QQ 里那套人格不该把这里也填满。
-                             */
-                            text: () => '这是你自己的时间，没人在跟你说话。你可以琢磨自己感兴趣的事，'
-                                + '想清楚就说清楚；不要客套，不要汇报自己在做什么，也不要提到「用户」或「主人」。',
-                        }],
-                });
-            }
-            return await agentV1.prompt(sid, prompt);
+            const actualSid = agentV1.resolveSessionId(sid);
+            if (agentV1.list().some((x) => x.sessionId === actualSid))
+                return await agentV1.prompt(actualSid, prompt);
+            const created = await agentV1.createOne({
+                sessionId: sid,
+                clientId: 'autotelic',
+                persist: true,
+                sections: [{
+                        name: 'autotelic-self',
+                        order: 901,
+                        /**
+                         * 这段只在这个会话里生效。写的是「你有自己的时间」，
+                         * 不是「你是助手」——她在 QQ 里那套人格不该把这里也填满。
+                         */
+                        text: () => '这是你自己的时间，没人在跟你说话。你可以琢磨自己感兴趣的事，'
+                            + '想清楚就说清楚；不要客套，不要汇报自己在做什么，也不要提到「用户」或「主人」。',
+                    }],
+            });
+            return await agentV1.prompt(created.sessionId, prompt);
         };
         /**
          * 三段决策运行时（阶段 4）：三个 turn 全走同一条 autotelicRun 通道，
@@ -9979,7 +9980,7 @@ export function apply(ctx) {
                  * 而是用户自己关的——热门群里会一路刷屏，把真正要排查的其它理由冲掉。
                  * 所以只有它降到 debug。
                  */
-                const line = `外接消息不接（${verdict.reason}）：${String(evt?.content ?? '').slice(0, 30)}`;
+                const line = `${chatLogLabel(/^(c2c|dm)$/.test(String(evt?.chat?.kind ?? '')) ? evt?.sender?.name : evt?.chat?.name, evt?.chat?.chatId)} 不接（${verdict.reason}）：${String(evt?.content ?? '').slice(0, 30)}`;
                 if (verdict.reason === '总开关关着')
                     log.debug(line);
                 else
@@ -10384,7 +10385,7 @@ export function apply(ctx) {
                 || (quietSenderId !== '' && quietOwnerIds.includes(quietSenderId));
             const quiet = guestQuietSkip(Date.now(), resolveDecidePolicy(cfg, chatId), quietBucket, { kind: chatKind, owner: quietIsOwner, ownerIds: quietOwnerIds, senderId: quietSenderId });
             if (quiet.skip) {
-                log.info(`外接消息不接（${quiet.reason}）：${String(payload?.text ?? '').slice(0, 30)}`);
+                log.info(`${chatLogLabel(payload?.chat?.name, payload?.chat?.chatId)} 不接（${quiet.reason}）：${String(payload?.text ?? '').slice(0, 30)}`);
                 try {
                     roostDecider.noteSkipped(chatId, { mode: batchMode, pendingIds: batchPendingIds });
                 }
@@ -13212,6 +13213,8 @@ export function apply(ctx) {
                 return r.agent;
             throw new Error(r?.error?.message || '恢复 DSH 会话失败');
         }
+        function requireAgentSessionId(agent, sid) { const id = agent?.session?.id ?? agent?.sessionId; if (!id)
+            throw new Error(`独立会话 ${sid || '(未知)'} 没有可用 agent（旧会话不可恢复或创建失败）`); return id; }
         /** 拿到这个 QQ 会话对应的活 agent（没有就建） */
         /* 标题逻辑在 ./chat-name.js：抽出去才测得动（原来埋在闭包里，改坏不报错） */
         /**
@@ -13436,19 +13439,17 @@ export function apply(ctx) {
                     model: sel.model,
                     ...(effort ? { reasoningEffort: effort } : {}),
                 };
-                /** 官方入口优先；拿不到 agent（刚建的会话还没 resolve）再走桌面版 remote */
+                /** 官方入口优先；拿不到 agent（刚建的会话还没 resolve）再走 0.4 sessionController / 桌面版 remote */
                 const agent = ctx.agents?.get?.(sessionId) || ctx.agents?.get?.('session-' + sessionId);
                 if (typeof agent?.model?.select === 'function') {
                     await agent.model.select(choice);
                 }
                 else {
-                    const remote = controller().remote?.session;
-                    if (typeof remote?.selectModel !== 'function') {
+                    if (!(await selectModelFallback(sessionId, choice))) {
                         modelFailed.add(sessionId);
-                        warnOnce('no-select', '宿主没有暴露 agent.model.select / session.selectModel，新会话可能拿不到模型');
+                        warnOnce('no-select', '宿主没有暴露 agent.model.select / sessionController.selectModel / session.selectModel，新会话可能拿不到模型');
                         return;
                     }
-                    await remote.selectModel({ sessionId, ...choice });
                 }
                 modelApplied.add(sessionId);
                 modelFailed.delete(sessionId);
@@ -13461,6 +13462,25 @@ export function apply(ctx) {
                 const msg = mapped instanceof ModelUnavailable ? mapped.message : (e?.message ?? String(e));
                 warnOnce(`fail:${msg}`, `套用模型失败：${msg}`);
             }
+        }
+        /** 0.4 sessionController.selectModel 优先，旧桌面版 remote.session.selectModel 保留；都无返回 false */
+        async function selectModelFallback(sessionId, choice) {
+            let ctl = null;
+            try {
+                ctl = controller();
+            }
+            catch {
+                ctl = null;
+            }
+            if (typeof ctl?.selectModel === 'function') {
+                await ctl.selectModel({ sessionId, ...choice });
+                return true;
+            }
+            const remote = ctl?.remote?.session;
+            if (typeof remote?.selectModel !== 'function')
+                return false;
+            await remote.selectModel({ sessionId, ...choice });
+            return true;
         }
         async function agentFor(rawChat) {
             /**
@@ -15267,6 +15287,7 @@ export function apply(ctx) {
                 /**
                  * 订阅中心 S2b：本轮消息引用了某条播报时，追加一行系统说明。
                  * 命中条件与按轮加载一致：replyTo 能在 matchReport 命中且属于当前 room。
+                 * 只有 `subscription_cancel` 本轮真可用时才教它调用；被收走时只给事实。
                  */
                 const subscriptionQuoteLine = (() => {
                     const rt = String(cur?.payload?.replyTo ?? '').trim();
@@ -15277,8 +15298,7 @@ export function apply(ctx) {
                         const room = subscriptionRoomOf(chat.kind, chat.chatId);
                         if (!row || row.room !== room)
                             return '';
-                        return `本轮消息引用了一条订阅播报（来源 ${row.source}/${row.feature}，ref=${row.ref}）。`
-                            + '要停止该来源在本会话的推送，请调用 subscription_cancel，messageId 传本轮引用消息的 ID。';
+                        return `本轮消息引用了一条订阅播报（来源 ${row.source}/${row.feature}，ref=${row.ref}）。` + (toolUsableThisTurn(turnToolAvail(agent), 'subscription_cancel') ? '要停止该来源在本会话的推送，请调用 subscription_cancel，messageId 传本轮引用消息的 ID。' : '');
                     }
                     catch {
                         return '';
@@ -15757,7 +15777,8 @@ export function apply(ctx) {
              * **每轮现读配置**（2026-11-17 改）：原来 `selfExprOn` 是挂载那一刻的快照，
              * 于是面板上打开「昵称」之后，提示词里也不会出现「你的名字也能改」那句——
              * 模型连这个能力的存在都不知道，只会说「我这儿没有」。
-             * 现在改成在函数里现算：改完设置下一轮就认，三项全关时返回空串。
+             * 现在改成在函数里现算：改完设置下一轮就认，四项全关时返回空串。
+             * 057：再按本轮工具可用性逐项收紧（菜单→`qq_menu`、简介→`qq_sign`、昵称→`qq_name`、头像→`qq_avatar`），都不可用返回空串。
              *
              * 陈述句、不写「你必须」：她对「代价」的理解比对禁令稳，而祈使句会把她变成客服。
              */
@@ -15766,21 +15787,12 @@ export function apply(ctx) {
                     name: 'roost-self-expression',
                     order: 906,
                     text: () => {
+                        const av = turnToolAvail(agent);
                         const on = {
-                            menu: cfg.selfExpression?.menu?.enabled !== false,
-                            sign: cfg.selfExpression?.sign?.enabled !== false,
-                            name: cfg.selfExpression?.name?.enabled !== false,
-                            avatar: cfg.selfExpression?.avatar?.enabled !== false,
+                            menu: cfg.selfExpression?.menu?.enabled !== false && toolUsableThisTurn(av, 'qq_menu'), sign: cfg.selfExpression?.sign?.enabled !== false && toolUsableThisTurn(av, 'qq_sign'),
+                            name: cfg.selfExpression?.name?.enabled !== false && toolUsableThisTurn(av, 'qq_name'), avatar: cfg.selfExpression?.avatar?.enabled !== false && toolUsableThisTurn(av, 'qq_avatar'),
                         };
-                        if (!on.menu && !on.sign && !on.name && !on.avatar)
-                            return '';
-                        return [
-                            buildMenuPrompt({
-                                enabled: on.menu,
-                                cooldownMin: cfg.selfExpression?.menu?.cooldownMin ?? 0,
-                            }),
-                            buildProfilePrompt({ sign: on.sign, name: on.name, avatar: on.avatar }),
-                        ].filter(Boolean).join('\n');
+                        return (!on.menu && !on.sign && !on.name && !on.avatar) ? '' : [buildMenuPrompt({ enabled: on.menu, cooldownMin: cfg.selfExpression?.menu?.cooldownMin ?? 0 }), buildProfilePrompt({ sign: on.sign, name: on.name, avatar: on.avatar })].filter(Boolean).join('\n');
                     },
                 }));
             }
@@ -16958,8 +16970,7 @@ export function apply(ctx) {
             }
             /**
              * U41 批 B：人格参考图静态短提示（≤120 字）。
-             * 只在「工具已挂载 + 当前人格至少 1 张 reference 图」时给；无图不注入，
-             * 不含图片/路径/数量，不改 `roost-persona` 正文。
+             * 只在「工具已挂载 + 当前人格至少 1 张 reference 图 + 本轮 `persona_view_reference_images` 真可用」时给；无图或被收走都不注入。
              */
             try {
                 offs.push(agent.ctx.systemPrompt.context({
@@ -16967,7 +16978,7 @@ export function apply(ctx) {
                     /** 与 roost-stickers 同属 901「能力清单」，不新增 order（docs 已登记 901） */
                     order: 901,
                     text: () => {
-                        if (!personaRefsToolOn)
+                        if (!personaRefsToolOn || !toolUsableThisTurn(turnToolAvail(agent), 'persona_view_reference_images'))
                             return '';
                         try {
                             const p = personas.resolve(chat.chatId, personaCfgFor(chat));

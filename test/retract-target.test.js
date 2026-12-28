@@ -90,6 +90,33 @@ test('失败翻译：40062003 说权限，且点明「撤别人的要先设群�
   assert.match(s, /别重试/);
 });
 
+test('失败翻译：40064009 说已被其他成员撤回，不引导重试', () => {
+  const s = explainRetractFailure({ qqCode: 40064009, message: 'raw' });
+  assert.match(s, /别的成员/);
+  assert.match(s, /撤回/);
+  assert.match(s, /不用再撤/);
+  assert.doesNotMatch(s, /raw/, '不要把官方原文直接丢给模型');
+  assert.doesNotMatch(s, /可以重试|再试一次|重试一下/, '不能引导模型重试');
+});
+
+test('失败翻译：40064010 说已被自己撤回，不引导重复操作', () => {
+  const s = explainRetractFailure({ qqCode: 40064010, message: 'raw' });
+  assert.match(s, /已经撤过/);
+  assert.match(s, /不用重复撤/);
+  assert.doesNotMatch(s, /raw/);
+  assert.doesNotMatch(s, /可以重试|再试一次|重试一下/, '不能引导模型重试');
+});
+
+test('四个已知错误码的文案各不相同', () => {
+  const texts = [40064004, 40062003, 40064009, 40064010]
+    .map((qqCode) => explainRetractFailure({ qqCode, message: 'raw' }));
+  assert.equal(new Set(texts).size, 4, '四个码必须给出可区分的提示');
+  for (const s of texts) {
+    assert.ok(s.length > 0);
+    assert.doesNotMatch(s, /可以重试|再试一次|重试一下/, `不能引导重试：${s}`);
+  }
+});
+
 test('未知失败带上原始 message 并劝阻反复重试', () => {
   const s = explainRetractFailure({ message: 'HTTP 500' });
   assert.match(s, /HTTP 500/);

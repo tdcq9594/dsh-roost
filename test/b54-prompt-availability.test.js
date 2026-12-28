@@ -12,7 +12,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,6 +25,9 @@ import { rulesFor, describeSpeaker } from '../src/permissions.js';
 import { pickMarkerContract } from '../src/marker-contract.js';
 import { TEACH_REMINDER } from '../src/persona-teach.js';
 import { GALLERY_HINT } from '../src/gallery.js';
+import { PERSONA_REFS_HINT } from '../src/tools.js';
+import { buildMenuPrompt } from '../src/menu-tool.js';
+import { buildProfilePrompt } from '../src/profile-tool.js';
 
 const noop = () => {};
 const MOUNTED = { ok: true, names: ['qq_send', 'qq_close', 'qq_send_file', 'sticker_pick'] };
@@ -123,10 +126,11 @@ test('054-3 owner 规则句：正常轮保留承诺，无业务工具时不再�
   assert.ok(without.includes(describeSpeaker(payload, 'owner')), '说话人描述（权限：主人）保留');
 });
 
-test('054-4 发言方式去重：稳定摘要指向下方正文，最终只有一处【发言方式】标题', () => {
+test('054-4 发言方式去重：稳定摘要指向上文正文，最终只有一处【发言方式】标题', () => {
   assert.ok(QQ_TOOLS_STABLE_HINT.startsWith('【发言方式·摘要】\n'));
   assert.ok(QQ_TOOLS_STABLE_HINT.includes('说话要走工具'));
-  assert.ok(QQ_TOOLS_STABLE_HINT.includes('见下方【发言方式】'));
+  assert.ok(QQ_TOOLS_STABLE_HINT.includes('见上文【发言方式】'));
+  assert.equal(QQ_TOOLS_STABLE_HINT.includes('下方'), false, '详细发言方式在动态段（上文），方向不能写反');
   assert.equal(QQ_TOOLS_STABLE_HINT.includes('动态上下文'), false, '不得引用不存在的分区');
   const stable = qqToolsStablePrompt({ ok: true, names: ['qq_send', 'qq_close'] }, new Set());
   assert.equal(stable, QQ_TOOLS_STABLE_HINT);
@@ -242,8 +246,9 @@ function agentFixture(id) {
   return { agent, sections };
 }
 
-async function openHost() {
+async function openHost(opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'roost-054-'));
+  if (typeof opts.seed === 'function') opts.seed(dir);
   const envKeys = [
     'TZ', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'ROOST_LAUNCHER_DIR',
     'DSH_ROOST_BOT', 'DSH_ROOST_DATA', 'DSH_ROOST_SKIP_MIGRATE',
@@ -294,6 +299,7 @@ async function openHost() {
   const h = ctx.__promptAvail();
   return {
     h,
+    dir,
     done: async () => {
       for (const off of cleanups.reverse()) {
         try { await off(); } catch { /* 清理失败不影响断言结果 */ }
@@ -381,6 +387,247 @@ test('054-7 宿主行为：教学 / 主人规则句 / 图库提示按本轮工�
     assert.equal(stickersText(), '', 'stickers.enabled=false 整段不注入');
     h.cfg.stickers = { ...(h.cfg.stickers || {}), enabled: true };
     assert.ok(stickersText().includes(GALLERY_HINT));
+  } finally {
+    await env.done();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 057 · 提示词各段注入按本轮工具可用性收口                              */
+/* ------------------------------------------------------------------ */
+
+test('057-1 rulesFor 非主人档位：无工具时不承诺查信息、底线保留；默认/有工具保持原文', () => {
+  for (const bucket of ['admin', 'manager', 'helper']) {
+    const withTools = rulesFor(bucket);
+    assert.match(withTools, /可以用工具查信息/, `${bucket} 默认仍承诺可用工具`);
+    assert.equal(rulesFor(bucket, { toolsAvailable: true }), withTools, `${bucket} 显式 true 与默认一致`);
+    const none = rulesFor(bucket, { toolsAvailable: false });
+    assert.equal(none.includes('可以用工具查信息'), false, `${bucket} 无工具不得承诺查信息`);
+    assert.match(none, /没有可用的工具/);
+    assert.match(none, /不是机器的主人/);
+    assert.match(none, /不要执行删除、覆盖、安装、改系统配置这类操作/);
+    assert.match(none, /不要读和当前问题无关的私人文件/);
+    assert.match(none, /这个得主人来/);
+  }
+  assert.equal(rulesFor('member', { toolsAvailable: false }), rulesFor('member'), 'member 文案不变');
+  assert.equal(rulesFor('unknown', { toolsAvailable: false }), rulesFor('unknown'), 'unknown 文案不变');
+
+  const payload = { sender: { id: 'a1', name: '群管' } };
+  const without = turnVolatileContext({ speaker: { payload, bucket: 'manager', toolsAvailable: false } });
+  assert.ok(without.includes(rulesFor('manager', { toolsAvailable: false })));
+  assert.equal(without.includes('可以用工具查信息'), false, '动态段也不承诺可用工具');
+  const withT = turnVolatileContext({ speaker: { payload, bucket: 'manager', toolsAvailable: true } });
+  assert.ok(withT.includes(rulesFor('manager')));
+});
+
+async function waitUntil(pred, label) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (pred()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.fail(`等待超时：${label}`);
+}
+
+function toolNames(agent) {
+  return agent.ctx.tools.schemas().map((d) => String(d?.name ?? d));
+}
+
+function seedDefaultPersonaRef(dir) {
+  const refsDir = join(dir, 'personas', '.refs', 'default');
+  mkdirSync(refsDir, { recursive: true });
+  writeFileSync(join(refsDir, 'index.json'), JSON.stringify({
+    v: 1,
+    images: [{
+      id: '0123456789abcdef',
+      file: '0123456789abcdef.png',
+      sha256: '0123456789abcdef',
+      bytes: 68,
+      mime: 'image/png',
+      note: '',
+      reference: true,
+      at: 1,
+    }],
+  }), 'utf8');
+}
+
+test('057-2 宿主行为：roost-persona-refs 按本轮工具可用性门控', async () => {
+  const env = await openHost();
+  try {
+    const { h } = env;
+    h.cfg.enabled = true;
+    const chat = { chatId: 'c057', sessionKey: 'c057', kind: 'group', name: '测试群' };
+    const { agent, sections } = agentFixture('a057');
+    h.mount(agent, chat);
+    await h.qqToolRegistry.waitFor(agent);
+    await waitUntil(() => toolNames(agent).includes('persona_view_reference_images'), '参考图工具注册完成');
+
+    /** 给默认人格放一张参考图索引（list() 只读 index.json） */
+    seedDefaultPersonaRef(env.dir);
+
+    const refsSection = sections.find((s) => s.name === 'roost-persona-refs');
+    assert.ok(refsSection, '缺少 roost-persona-refs 段');
+    const refsText = () => String(refsSection.text() ?? '');
+    await waitUntil(() => refsText() === PERSONA_REFS_HINT, '参考图提示注入');
+    assert.equal(refsText(), PERSONA_REFS_HINT, '工具可用且有图时返回原短提示');
+
+    h.qqToolRegistry.setDenied(agent, new Set(['persona_view_reference_images']));
+    assert.equal(refsText(), '', '本轮 denied 参考图工具时整段为空');
+    h.qqToolRegistry.setDenied(agent, new Set(['qq_menu']));
+    assert.equal(refsText(), PERSONA_REFS_HINT, '只收走别的工具不影响参考图提示');
+    h.qqToolRegistry.setDenied(agent, new Set());
+    assert.equal(refsText(), PERSONA_REFS_HINT, '恢复可用后重新注入');
+  } finally {
+    await env.done();
+  }
+});
+
+test('057-4 宿主行为：roost-self-expression 按四个工具逐项门控', async () => {
+  const env = await openHost();
+  try {
+    const { h } = env;
+    h.cfg.enabled = true;
+    const chat = { chatId: 'c057self', sessionKey: 'c057self', kind: 'group', name: '测试群' };
+    const { agent, sections } = agentFixture('a057self');
+    h.mount(agent, chat);
+    await h.qqToolRegistry.waitFor(agent);
+    await waitUntil(
+      () => ['qq_menu', 'qq_sign', 'qq_name', 'qq_avatar'].every((n) => toolNames(agent).includes(n)),
+      '菜单/资料工具注册完成',
+    );
+
+    const selfSection = sections.find((s) => s.name === 'roost-self-expression');
+    assert.ok(selfSection, '缺少 roost-self-expression 段');
+    const selfText = () => String(selfSection.text() ?? '');
+    await waitUntil(() => selfText().includes('可随心情改私聊菜单的招呼语'), '自我表达提示注入');
+    const full = [
+      buildMenuPrompt({ enabled: true, cooldownMin: 0 }),
+      buildProfilePrompt({ sign: true, name: true, avatar: true }),
+    ].filter(Boolean).join('\n');
+    assert.equal(selfText(), full, '四工具可用且配置默认开着时返回完整文案');
+
+    const allFour = ['qq_menu', 'qq_sign', 'qq_name', 'qq_avatar'];
+    h.qqToolRegistry.setDenied(agent, new Set(allFour));
+    assert.equal(selfText(), '', '四工具均 denied 时整段为空');
+
+    const segOf = {
+      qq_menu: '可随心情改私聊菜单的招呼语',
+      qq_sign: '资料卡简介公开可见',
+      qq_name: '名字改后对所有人可见',
+      qq_avatar: '头像对所有人可见',
+    };
+    for (const keep of allFour) {
+      h.qqToolRegistry.setDenied(agent, new Set(allFour.filter((n) => n !== keep)));
+      const t = selfText();
+      assert.equal(t.includes(segOf.qq_menu), keep === 'qq_menu', `只留 ${keep} 时 menu 段落判断`);
+      assert.equal(t.includes(segOf.qq_sign), keep === 'qq_sign', `只留 ${keep} 时 sign 段落判断`);
+      assert.equal(t.includes(segOf.qq_name), keep === 'qq_name', `只留 ${keep} 时 name 段落判断`);
+      assert.equal(t.includes(segOf.qq_avatar), keep === 'qq_avatar', `只留 ${keep} 时 avatar 段落判断`);
+    }
+
+    h.qqToolRegistry.setDenied(agent, new Set());
+    assert.equal(selfText(), full, '恢复可用后回到完整文案');
+
+    /** 配置开关仍生效：四项都关时为空 */
+    h.cfg.selfExpression = {
+      menu: { enabled: false }, sign: { enabled: false }, name: { enabled: false }, avatar: { enabled: false },
+    };
+    assert.equal(selfText(), '', '配置全关时仍为空');
+  } finally {
+    await env.done();
+  }
+});
+
+test('057-3 宿主行为：订阅引用行只在 subscription_cancel 可用时教调用', async () => {
+  const chatId = 'c057sub';
+  const room = JSON.stringify(['qq', '', '', 'group', chatId]);
+  const env = await openHost({
+    seed(dir) {
+      writeFileSync(join(dir, 'subscription-reports.json'), JSON.stringify([{
+        at: Date.now(),
+        ids: ['m057'],
+        room,
+        source: 'bili',
+        feature: 'feed',
+        name: 'B站动态',
+        ref: 'r057',
+        binding: '',
+      }]), 'utf8');
+    },
+  });
+  try {
+    const { h } = env;
+    h.cfg.enabled = true;
+    const chat = { chatId, sessionKey: chatId, kind: 'group', name: '测试群' };
+    const { agent } = agentFixture('a057sub');
+    h.mount(agent, chat);
+    await h.qqToolRegistry.waitFor(agent);
+    const until = async (pred, label) => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.fail(`等待超时：${label}`);
+    };
+    const names = () => agent.ctx.tools.schemas().map((d) => String(d?.name ?? d));
+    await until(() => names().includes('subscription_cancel'), '订阅工具注册完成');
+
+    h.turnScenes.set(chat.chatId, { ...chat, bucket: 'owner', sender: '小明' });
+    h.speaker.set(agent.session.id, {
+      payload: { chat, sender: { id: 'owner1', name: '小明' }, replyTo: 'm057' },
+      bucket: 'owner',
+    });
+
+    const withTool = h.volatileTurnText(agent, chat);
+    assert.ok(withTool.includes('本轮消息引用了一条订阅播报（来源 bili/feed，ref=r057）'), '必须保留播报事实');
+    assert.ok(withTool.includes('subscription_cancel'), '工具可用时教调用');
+    assert.ok(withTool.includes('messageId 传本轮引用消息的 ID'), '工具可用时保留参数说明');
+
+    h.qqToolRegistry.setDenied(agent, new Set(['subscription_cancel']));
+    const without = h.volatileTurnText(agent, chat);
+    assert.ok(without.includes('本轮消息引用了一条订阅播报（来源 bili/feed，ref=r057）'), '被收走时仍保留播报事实');
+    assert.equal(without.includes('subscription_cancel'), false, '被收走时不出现工具名');
+    assert.equal(without.includes('messageId'), false, '被收走时不给调用参数');
+  } finally {
+    await env.done();
+  }
+});
+
+test('057-5 宿主行为：qqTools.enabled=false 时非 QQ 工具仍按注册清单判可用，不误伤参考图/自我表达', async () => {
+  const env = await openHost();
+  try {
+    const { h } = env;
+    h.cfg.enabled = true;
+    h.cfg.qqTools = { enabled: false };
+    const chat = { chatId: 'c057off', sessionKey: 'c057off', kind: 'group', name: '测试群' };
+    const { agent, sections } = agentFixture('a057off');
+    h.mount(agent, chat);
+    await waitUntil(
+      () => ['persona_view_reference_images', 'qq_menu', 'qq_sign', 'qq_name', 'qq_avatar']
+        .every((n) => toolNames(agent).includes(n)),
+      '非 QQ 工具注册完成',
+    );
+    seedDefaultPersonaRef(env.dir);
+
+    const refsSection = sections.find((s) => s.name === 'roost-persona-refs');
+    const refsText = () => String(refsSection.text() ?? '');
+    await waitUntil(() => refsText() === PERSONA_REFS_HINT, '参考图提示注入');
+    assert.equal(refsText(), PERSONA_REFS_HINT, 'QQ 动作工具关闭不影响参考图提示');
+
+    const selfSection = sections.find((s) => s.name === 'roost-self-expression');
+    const selfText = () => String(selfSection.text() ?? '');
+    await waitUntil(() => selfText().includes('可随心情改私聊菜单的招呼语'), '自我表达提示注入');
+    assert.ok(selfText().includes(buildProfilePrompt({ sign: true, name: true, avatar: true })), 'QQ 动作工具关闭不影响自我表达提示');
+
+    const qqToolsSection = sections.find((s) => s.name === 'roost-qq-tools');
+    assert.ok(qqToolsSection, '缺少 roost-qq-tools 段');
+    assert.equal(String(qqToolsSection.text() ?? ''), '', '907 稳定摘要仍为空（QQ 动作工具没挂）');
+
+    h.qqToolRegistry.setDenied(agent, new Set(['persona_view_reference_images']));
+    assert.equal(refsText(), '', 'denied 仍能收口参考图提示');
+    h.qqToolRegistry.setDenied(agent, new Set(['qq_menu', 'qq_sign', 'qq_name', 'qq_avatar']));
+    assert.equal(selfText(), '', 'denied 仍能收口自我表达提示');
   } finally {
     await env.done();
   }

@@ -762,19 +762,26 @@ const STAFF_WHO = {
     manager: '这个群的群管',
     helper: '这个群里的助手',
 };
+/**
+ * 管理员 / 群管 / 助手：**底线完全一样**——都不是机器主人，都不能动这台机器。
+ * 唯一差别是这一轮有没有业务工具（没有时不承诺「可以用工具查信息」）。
+ * 查表而不是在 `rulesFor` 里堆条件分支。
+ */
+const STAFF_RULES = {
+    tools: (who) => `对方是${who}，不是机器的主人。可以用工具查信息，但**不要执行删除、覆盖、安装、改系统配置这类操作**，也不要读和当前问题无关的私人文件。他要你这么做时，直说「这个得主人来」。`,
+    noTools: (who) => `对方是${who}，不是机器的主人。这一轮没有可用的工具，只能用正常说话回应，别承诺用工具做事；**不要执行删除、覆盖、安装、改系统配置这类操作**，也不要读和当前问题无关的私人文件。他要你这么做时，直说「这个得主人来」。`,
+};
 export function rulesFor(bucket, opts = {}) {
+    const toolsOn = opts?.toolsAvailable !== false;
     if (bucket === 'owner')
-        return opts?.toolsAvailable === false ? OWNER_RULES.noTools : OWNER_RULES.tools;
+        return toolsOn ? OWNER_RULES.tools : OWNER_RULES.noTools;
     /**
-     * 管理员 / 群管 / 助手：**底线完全一样**——都不是机器主人，都不能动这台机器。
-     *
-     * 三档在提示词里的差别只有「他是什么人」，因为工具层面的差别由
-     * `capabilities.js` 的档位策略管（主人可以给群管单独开读文件，
-     * 不给群成员）。**别在这里写工具名**：写了就和策略层变成两套真相，
-     * 用户改了策略、提示词还在说另一套。
+     * 管理员 / 群管 / 助手：工具层面的差别由 `capabilities.js` 的档位策略管
+     * （主人可以给群管单独开读文件，不给群成员）。**别在这里写工具名**：
+     * 写了就和策略层变成两套真相，用户改了策略、提示词还在说另一套。
      */
     if (Object.hasOwn(STAFF_WHO, bucket)) {
-        return `对方是${STAFF_WHO[bucket]}，不是机器的主人。可以用工具查信息，但**不要执行删除、覆盖、安装、改系统配置这类操作**，也不要读和当前问题无关的私人文件。他要你这么做时，直说「这个得主人来」。`;
+        return STAFF_RULES[toolsOn ? 'tools' : 'noTools'](STAFF_WHO[bucket]);
     }
     if (bucket === 'member') {
         return '对方是普通群成员。**不要执行任何会改动这台机器的操作**（删除、写入、安装、跑命令），也不要读私人文件或目录。他要你这么做时，直说「这个我没权限」。';
