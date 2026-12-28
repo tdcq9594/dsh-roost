@@ -224,17 +224,8 @@ let channelQqIndex = null;
  * 而不是静默什么都不做。
  */
 let profileApply = null;
-/**
- * 日志里的来源会话名：群聊取群名、私聊取对方昵称；都拿不到时退回会话 id 前 8 位。
- * 用于「<会话名> 不接（理由）：正文」日志前缀，替代笼统的「外接消息」。
- */
-function chatLogLabel(name, chatId) {
-    const n = String(name ?? '').trim();
-    if (n)
-        return n;
-    const id = String(chatId ?? '').trim();
-    return id ? id.slice(0, 8) : '未知会话';
-}
+/** 日志来源会话名：群聊群名 / 私聊对方昵称，缺失回退会话 id 前 8 位 */
+const chatLogLabel = (name, chatId) => String(name ?? '').trim() || String(chatId ?? '').trim().slice(0, 8) || '未知会话';
 /**
  * 频道方法名兜底名单：方法名 → 分组。
  *
@@ -4019,18 +4010,10 @@ export function apply(ctx) {
                 return base;
             return new Set([...base, ...l.deferredNames()]);
         };
-        /**
-         * 054：本轮工具可用性快照（挂载 / denied / 注册清单），供提示词按可用性门控。
-         *
-         * 057：`mountedOf(agent)` 只在 QQ 动作工具分支里 `setMounted`，`qqTools.enabled=false`
-         * （或系统会话）时它是 undefined，但菜单 / 资料 / 记忆 / 参考图工具照常注册可用。
-         * 读得到注册清单时以清单为准，不把「QQ 动作工具没挂」误判成「所有工具都没挂」；
-         * 读不到清单仍保持 fail-closed（mounted 缺失 → 不可用）。
-         */
+        /** 054/057：本轮工具可用性快照（挂载/denied/注册清单）；mountedOf 缺失但注册清单可读时以清单为准，读不到仍 fail-closed */
         const turnToolAvail = (agent) => {
             const registered = promptToolNames(agent);
-            const mounted = qqToolRegistry.mountedOf(agent) ?? (registered ? { ok: true } : undefined);
-            return { mounted, denied: qqToolRegistry.deniedOf(agent), registered };
+            return { mounted: qqToolRegistry.mountedOf(agent) ?? (registered ? { ok: true } : undefined), denied: qqToolRegistry.deniedOf(agent), registered };
         };
         /**
          * 167：把 `agent` 的 `ctx.tools.register` 包一层代理。
@@ -4607,10 +4590,7 @@ export function apply(ctx) {
                         log.warn?.(`独立会话 ${sid} 拿不到活 agent，退回创建句柄：${e?.message ?? e}`);
                     }
                 }
-                /**
-                 * 句柄和 resolve 都拿不到可用 agent 时，别让下游只报含糊的「拿不到 DSH 会话 id」；
-                 * 这里提前抛明确原因（旧会话不可恢复 / 创建失败），错误里只带会话 id 不带敏感数据。
-                 */
+                /** 句柄和 resolve 都拿不到可用 agent 时提前抛明确原因（只带会话 id） */
                 requireAgentSessionId(agent, sid);
                 /** 088-2a：自驱会话（clientId=autotelic）归 proactive，其余独立会话（/v1/agent.prompt）归 system */
                 let rec = null;
@@ -4622,7 +4602,6 @@ export function apply(ctx) {
                 }
                 const autotelicSession = String(rec?.clientId ?? '') === 'autotelic';
                 const usageSource = autotelicSession ? 'proactive' : 'system';
-                /** 重建会话按实际 id 取 extId；hooks 按请求 id 写入，取不到回退 requestedSessionId */
                 const usageExtId = autotelicSession ? '' : String(agentPromptExt.get(sid) || agentPromptExt.get(String(rec?.requestedSessionId || '')) || '');
                 let out;
                 try {
@@ -4650,8 +4629,7 @@ export function apply(ctx) {
                 onChunk(out);
                 return out;
             },
-            /** 0.4 独立会话必须带 meta.cwd，否则落 _no-cwd 且后续 resume/resolve 都判 not found */
-            cwdOf: () => join(dataDir(), 'workspace'),
+            cwdOf: () => join(dataDir(), 'workspace'), // 0.4 独立会话必须带 meta.cwd
         });
         /**
          * 自驱引擎（实验，默认关）。
@@ -10006,9 +9984,8 @@ export function apply(ctx) {
                  * 而是用户自己关的——热门群里会一路刷屏，把真正要排查的其它理由冲掉。
                  * 所以只有它降到 debug。
                  */
-                const evtKind = String(evt?.chat?.kind ?? '');
-                const evtName = evtKind === 'c2c' || evtKind === 'dm' ? evt?.sender?.name : evt?.chat?.name;
-                const line = `${chatLogLabel(evtName, evt?.chat?.chatId)} 不接（${verdict.reason}）：${String(evt?.content ?? '').slice(0, 30)}`;
+                const k = String(evt?.chat?.kind ?? '');
+                const line = `${chatLogLabel(k === 'c2c' || k === 'dm' ? evt?.sender?.name : evt?.chat?.name, evt?.chat?.chatId)} 不接（${verdict.reason}）：${String(evt?.content ?? '').slice(0, 30)}`;
                 if (verdict.reason === '总开关关着')
                     log.debug(line);
                 else
@@ -13241,7 +13218,6 @@ export function apply(ctx) {
                 return r.agent;
             throw new Error(r?.error?.message || '恢复 DSH 会话失败');
         }
-        /** 独立会话没有可用 agent 时提前抛明确错误，避免下游只报「拿不到 DSH 会话 id」 */
         function requireAgentSessionId(agent, sid) {
             const id = agent?.session?.id ?? agent?.sessionId;
             if (!id)
@@ -13478,8 +13454,7 @@ export function apply(ctx) {
                     await agent.model.select(choice);
                 }
                 else {
-                    const ok = await selectModelFallback(sessionId, choice);
-                    if (!ok) {
+                    if (!(await selectModelFallback(sessionId, choice))) {
                         modelFailed.add(sessionId);
                         warnOnce('no-select', '宿主没有暴露 agent.model.select / sessionController.selectModel / session.selectModel，新会话可能拿不到模型');
                         return;
@@ -13497,10 +13472,7 @@ export function apply(ctx) {
                 warnOnce(`fail:${msg}`, `套用模型失败：${msg}`);
             }
         }
-        /**
-         * 拿不到活 agent 时的模型选择回退：0.4 host 侧 `sessionController.selectModel`
-         * 优先，旧桌面版 `remote.session.selectModel` 保留。返回 false 表示宿主都没暴露。
-         */
+        /** 0.4 sessionController.selectModel 优先，旧桌面版 remote.session.selectModel 保留；都无返回 false */
         async function selectModelFallback(sessionId, choice) {
             let ctl = null;
             try {
@@ -15336,9 +15308,7 @@ export function apply(ctx) {
                         if (!row || row.room !== room)
                             return '';
                         const fact = `本轮消息引用了一条订阅播报（来源 ${row.source}/${row.feature}，ref=${row.ref}）。`;
-                        if (!toolUsableThisTurn(turnToolAvail(agent), 'subscription_cancel'))
-                            return fact;
-                        return fact + '要停止该来源在本会话的推送，请调用 subscription_cancel，messageId 传本轮引用消息的 ID。';
+                        return toolUsableThisTurn(turnToolAvail(agent), 'subscription_cancel') ? fact + '要停止该来源在本会话的推送，请调用 subscription_cancel，messageId 传本轮引用消息的 ID。' : fact;
                     }
                     catch {
                         return '';
@@ -15818,10 +15788,7 @@ export function apply(ctx) {
              * 于是面板上打开「昵称」之后，提示词里也不会出现「你的名字也能改」那句——
              * 模型连这个能力的存在都不知道，只会说「我这儿没有」。
              * 现在改成在函数里现算：改完设置下一轮就认，四项全关时返回空串。
-             *
-             * 057：还要按**本轮工具可用性**逐项收紧——配置开着但对应工具被 denied /
-             * 没注册时不能教它改（菜单→`qq_menu`、简介→`qq_sign`、昵称→`qq_name`、
-             * 头像→`qq_avatar`），四项都不可用同样返回空串。
+             * 057：再按本轮工具可用性逐项收紧（菜单→`qq_menu`、简介→`qq_sign`、昵称→`qq_name`、头像→`qq_avatar`），都不可用返回空串。
              *
              * 陈述句、不写「你必须」：她对「代价」的理解比对禁令稳，而祈使句会把她变成客服。
              */
@@ -15830,12 +15797,11 @@ export function apply(ctx) {
                     name: 'roost-self-expression',
                     order: 906,
                     text: () => {
-                        const avail = turnToolAvail(agent);
                         const on = {
-                            menu: cfg.selfExpression?.menu?.enabled !== false && toolUsableThisTurn(avail, 'qq_menu'),
-                            sign: cfg.selfExpression?.sign?.enabled !== false && toolUsableThisTurn(avail, 'qq_sign'),
-                            name: cfg.selfExpression?.name?.enabled !== false && toolUsableThisTurn(avail, 'qq_name'),
-                            avatar: cfg.selfExpression?.avatar?.enabled !== false && toolUsableThisTurn(avail, 'qq_avatar'),
+                            menu: cfg.selfExpression?.menu?.enabled !== false && toolUsableThisTurn(turnToolAvail(agent), 'qq_menu'),
+                            sign: cfg.selfExpression?.sign?.enabled !== false && toolUsableThisTurn(turnToolAvail(agent), 'qq_sign'),
+                            name: cfg.selfExpression?.name?.enabled !== false && toolUsableThisTurn(turnToolAvail(agent), 'qq_name'),
+                            avatar: cfg.selfExpression?.avatar?.enabled !== false && toolUsableThisTurn(turnToolAvail(agent), 'qq_avatar'),
                         };
                         if (!on.menu && !on.sign && !on.name && !on.avatar)
                             return '';
@@ -17023,9 +16989,7 @@ export function apply(ctx) {
             }
             /**
              * U41 批 B：人格参考图静态短提示（≤120 字）。
-             * 只在「工具已挂载 + 当前人格至少 1 张 reference 图 + 本轮
-             * `persona_view_reference_images` 真可用（未 denied / 已注册）」时给；无图或本轮
-             * 被收走都不注入，不含图片/路径/数量，不改 `roost-persona` 正文。
+             * 只在「工具已挂载 + 当前人格至少 1 张 reference 图 + 本轮 `persona_view_reference_images` 真可用」时给；无图或被收走都不注入。
              */
             try {
                 offs.push(agent.ctx.systemPrompt.context({
