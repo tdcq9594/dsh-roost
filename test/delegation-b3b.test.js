@@ -10,7 +10,7 @@
  *   ⑥ 面板卡 10 源码契约（控件字段映射/数值范围/只读说明/无 keepReadOnly/无新页签/既有卡编号不变/调 GET /tasks）
  *   ⑦ GET /tasks 行为（脱敏白名单字段、不含 goal/result、空运行时、无写方法、鉴权口径）
  *   ⑧ 文档守护（README/USER-MANUAL 覆盖 chat.subagent.* 全部键与默认值/迁移/新消息章节/<interruptible> 退役；API.md /tasks）
- *   ⑨ 版本为 1.5.0（发版后同步）、RELEASE_NOTES.md 顶部为 v1.5.0 且未留草稿代号
+ *   ⑨ 版本为 1.5.1（发版后同步）、RELEASE_NOTES.md 顶部为 v1.5.1 且未留草稿代号
  *
  * 仅改 ts-src 后 build:ts；测试一律 import 构建产物 src/*.js（同现有测试惯例）。
  */
@@ -473,11 +473,11 @@ test('B3b-⑦ /tasks 非空运行时：返回脱敏摘要白名单，不泄漏 g
 /* ------------------------------------------------------------------ */
 /* ⑨ 版本与发布说明                                                   */
 /* ------------------------------------------------------------------ */
-test('B3b-⑨ 版本为 1.5.0，RELEASE_NOTES.md 顶部为 v1.5.0 且未留草稿代号', () => {
-  assert.equal(pkg.version, '1.5.0', '发版后版本应为 1.5.0');
+test('B3b-⑨ 版本为 1.5.1，RELEASE_NOTES.md 顶部为 v1.5.1 且未留草稿代号', () => {
+  assert.equal(pkg.version, '1.5.1', '发版后版本应为 1.5.1');
   const notes = readSrc('RELEASE_NOTES.md');
-  assert.ok(notes.startsWith('## v1.5.0'), 'RELEASE_NOTES.md 顶部应为 v1.5.0');
-  assert.equal(notes.includes('B3b'), false, 'RELEASE_NOTES.md 不留 B3b 草稿（发版统一写 1.5.0）');
+  assert.ok(notes.startsWith('## v1.5.1'), 'RELEASE_NOTES.md 顶部应为 v1.5.1');
+  assert.equal(notes.includes('B3b'), false, 'RELEASE_NOTES.md 不留 B3b 草稿（发版统一写 1.5.1）');
   const hostSrcCheck = readSrc('ts-src/host.ts');
   assert.ok(hostSrcCheck.length > 0);
 });

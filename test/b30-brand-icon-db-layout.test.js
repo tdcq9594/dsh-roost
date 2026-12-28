@@ -82,11 +82,11 @@ const ROOST_SVG_SHA256 = '52030506304ae927e78eeec2fe77e139b11cebbba404cebb2a962a
 /* A2：package.json 与 icon.svg                                       */
 /* ================================================================ */
 
-test('A2-1 package.json：顶层 icon / exports["./icon"] / files 含 icon.svg，发版后版本为 1.5.0', () => {
+test('A2-1 package.json：顶层 icon / exports["./icon"] / files 含 icon.svg，发版后版本为 1.5.1', () => {
   assert.equal(PKG.icon, './icon.svg');
   assert.equal(PKG.exports['./icon'], './icon.svg');
   assert.ok(Array.isArray(PKG.files) && PKG.files.includes('icon.svg'), 'files 白名单必须含 icon.svg');
-  assert.equal(PKG.version, '1.5.0', '合入 1.5.0 发版后版本应为 1.5.0');
+  assert.equal(PKG.version, '1.5.1', '发版后版本应为 1.5.1');
 });
 
 test('A2-2 package.json：原有 exports 四个键一个不少，files 仍不含 sandbox-dsh 脚本', () => {

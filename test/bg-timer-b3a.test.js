@@ -726,8 +726,8 @@ test('T13 源码契约：双条件判据、失败映射、回退 warn、默认 k
  * T14 文档 / 版本 / RELEASE_NOTES
  * ------------------------------------------------------------------ */
 
-test('T14 文档补开关说明；版本为 1.5.0、RELEASE_NOTES 未写 B3a 草稿', () => {
-  assert.equal(pkg.version, '1.5.0', '发版后版本应为 1.5.0');
+test('T14 文档补开关说明；版本为 1.5.1、RELEASE_NOTES 未写 B3a 草稿', () => {
+  assert.equal(pkg.version, '1.5.1', '发版后版本应为 1.5.1');
   const manual = readRepo('docs/USER-MANUAL.md');
   assert.match(manual, /后台任务台账（定时巩固 \/ 定时备份）/);
   assert.match(manual, /background\.enabled/);
@@ -737,8 +737,8 @@ test('T14 文档补开关说明；版本为 1.5.0、RELEASE_NOTES 未写 B3a 草
   assert.match(manual, /默认 `false`|默认.*false/);
   assert.match(manual, /回退为同步执行|回退同步/);
   const notes = readRepo('RELEASE_NOTES.md');
-  assert.ok(notes.startsWith('## v1.5.0'), 'RELEASE_NOTES.md 顶部应为 v1.5.0');
-  assert.equal(notes.includes('B3a'), false, 'RELEASE_NOTES.md 未写 B3a 草稿（发版统一写 1.5.0）');
+  assert.ok(notes.startsWith('## v1.5.1'), 'RELEASE_NOTES.md 顶部应为 v1.5.1');
+  assert.equal(notes.includes('B3a'), false, 'RELEASE_NOTES.md 未写 B3a 草稿（发版统一写 1.5.1）');
 });
 
 /* ------------------------------------------------------------------ *
