@@ -22,10 +22,10 @@ import { moodPrompt } from './mood-observe.js';
 import { markerCaps, pickMarkerContract, usableToolNames } from './marker-contract.js';
 import { buildOutputPrompt } from './qq-tool-state.js';
 
-/** 907 稳定说明（留在 context；完整工具清单与逐轮裁剪在下方【发言方式】里给） */
+/** 907 稳定说明（留在 context；完整工具清单与逐轮裁剪在上文【发言方式】里给——DSH 拼装时动态段在稳定快照之前） */
 export const QQ_TOOLS_STABLE_HINT = [
   '【发言方式·摘要】',
-  '说话要走工具，别写进正文。可用工具和写法见下方【发言方式】。',
+  '说话要走工具，别写进正文。可用工具和写法见上文【发言方式】。',
 ].join('\n');
 
 /** 本轮工具可用性判据的输入（全部显式传入，不读全局状态） */

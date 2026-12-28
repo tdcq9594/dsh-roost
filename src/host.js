@@ -2979,7 +2979,7 @@ export function apply(ctx) {
         let galleryToolsOn = false;
         /**
          * U41 批 B：人格参考图工具挂上没有。决定是否注入静态短提示
-         * （还要叠加「当前人格至少 1 张 reference 图」才给，见 `roost-persona-refs`）。
+         * （还要叠加「当前人格至少 1 张 reference 图」与「本轮工具真可用」，见 `roost-persona-refs`）。
          */
         let personaRefsToolOn = false;
         /** 缓存图同步：把 images/ 里像表情包的图搬成 `未分类/`。不做内容识别（见 sticker-sync.js 头注释） */
@@ -4013,8 +4013,19 @@ export function apply(ctx) {
                 return base;
             return new Set([...base, ...l.deferredNames()]);
         };
-        /** 054：本轮工具可用性快照（挂载 / denied / 注册清单），供提示词按可用性门控 */
-        const turnToolAvail = (agent) => ({ mounted: qqToolRegistry.mountedOf(agent), denied: qqToolRegistry.deniedOf(agent), registered: promptToolNames(agent) });
+        /**
+         * 054：本轮工具可用性快照（挂载 / denied / 注册清单），供提示词按可用性门控。
+         *
+         * 057：`mountedOf(agent)` 只在 QQ 动作工具分支里 `setMounted`，`qqTools.enabled=false`
+         * （或系统会话）时它是 undefined，但菜单 / 资料 / 记忆 / 参考图工具照常注册可用。
+         * 读得到注册清单时以清单为准，不把「QQ 动作工具没挂」误判成「所有工具都没挂」；
+         * 读不到清单仍保持 fail-closed（mounted 缺失 → 不可用）。
+         */
+        const turnToolAvail = (agent) => {
+            const registered = promptToolNames(agent);
+            const mounted = qqToolRegistry.mountedOf(agent) ?? (registered ? { ok: true } : undefined);
+            return { mounted, denied: qqToolRegistry.deniedOf(agent), registered };
+        };
         /**
          * 167：把 `agent` 的 `ctx.tools.register` 包一层代理。
          *
@@ -15267,6 +15278,7 @@ export function apply(ctx) {
                 /**
                  * 订阅中心 S2b：本轮消息引用了某条播报时，追加一行系统说明。
                  * 命中条件与按轮加载一致：replyTo 能在 matchReport 命中且属于当前 room。
+                 * 只有 `subscription_cancel` 本轮真可用时才教它调用；被收走时只给事实。
                  */
                 const subscriptionQuoteLine = (() => {
                     const rt = String(cur?.payload?.replyTo ?? '').trim();
@@ -15277,8 +15289,10 @@ export function apply(ctx) {
                         const room = subscriptionRoomOf(chat.kind, chat.chatId);
                         if (!row || row.room !== room)
                             return '';
-                        return `本轮消息引用了一条订阅播报（来源 ${row.source}/${row.feature}，ref=${row.ref}）。`
-                            + '要停止该来源在本会话的推送，请调用 subscription_cancel，messageId 传本轮引用消息的 ID。';
+                        const fact = `本轮消息引用了一条订阅播报（来源 ${row.source}/${row.feature}，ref=${row.ref}）。`;
+                        if (!toolUsableThisTurn(turnToolAvail(agent), 'subscription_cancel'))
+                            return fact;
+                        return fact + '要停止该来源在本会话的推送，请调用 subscription_cancel，messageId 传本轮引用消息的 ID。';
                     }
                     catch {
                         return '';
@@ -15757,7 +15771,11 @@ export function apply(ctx) {
              * **每轮现读配置**（2026-11-17 改）：原来 `selfExprOn` 是挂载那一刻的快照，
              * 于是面板上打开「昵称」之后，提示词里也不会出现「你的名字也能改」那句——
              * 模型连这个能力的存在都不知道，只会说「我这儿没有」。
-             * 现在改成在函数里现算：改完设置下一轮就认，三项全关时返回空串。
+             * 现在改成在函数里现算：改完设置下一轮就认，四项全关时返回空串。
+             *
+             * 057：还要按**本轮工具可用性**逐项收紧——配置开着但对应工具被 denied /
+             * 没注册时不能教它改（菜单→`qq_menu`、简介→`qq_sign`、昵称→`qq_name`、
+             * 头像→`qq_avatar`），四项都不可用同样返回空串。
              *
              * 陈述句、不写「你必须」：她对「代价」的理解比对禁令稳，而祈使句会把她变成客服。
              */
@@ -15766,11 +15784,12 @@ export function apply(ctx) {
                     name: 'roost-self-expression',
                     order: 906,
                     text: () => {
+                        const avail = turnToolAvail(agent);
                         const on = {
-                            menu: cfg.selfExpression?.menu?.enabled !== false,
-                            sign: cfg.selfExpression?.sign?.enabled !== false,
-                            name: cfg.selfExpression?.name?.enabled !== false,
-                            avatar: cfg.selfExpression?.avatar?.enabled !== false,
+                            menu: cfg.selfExpression?.menu?.enabled !== false && toolUsableThisTurn(avail, 'qq_menu'),
+                            sign: cfg.selfExpression?.sign?.enabled !== false && toolUsableThisTurn(avail, 'qq_sign'),
+                            name: cfg.selfExpression?.name?.enabled !== false && toolUsableThisTurn(avail, 'qq_name'),
+                            avatar: cfg.selfExpression?.avatar?.enabled !== false && toolUsableThisTurn(avail, 'qq_avatar'),
                         };
                         if (!on.menu && !on.sign && !on.name && !on.avatar)
                             return '';
@@ -16958,8 +16977,9 @@ export function apply(ctx) {
             }
             /**
              * U41 批 B：人格参考图静态短提示（≤120 字）。
-             * 只在「工具已挂载 + 当前人格至少 1 张 reference 图」时给；无图不注入，
-             * 不含图片/路径/数量，不改 `roost-persona` 正文。
+             * 只在「工具已挂载 + 当前人格至少 1 张 reference 图 + 本轮
+             * `persona_view_reference_images` 真可用（未 denied / 已注册）」时给；无图或本轮
+             * 被收走都不注入，不含图片/路径/数量，不改 `roost-persona` 正文。
              */
             try {
                 offs.push(agent.ctx.systemPrompt.context({
@@ -16968,6 +16988,8 @@ export function apply(ctx) {
                     order: 901,
                     text: () => {
                         if (!personaRefsToolOn)
+                            return '';
+                        if (!toolUsableThisTurn(turnToolAvail(agent), 'persona_view_reference_images'))
                             return '';
                         try {
                             const p = personas.resolve(chat.chatId, personaCfgFor(chat));

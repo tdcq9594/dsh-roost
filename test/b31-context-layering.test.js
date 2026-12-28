@@ -455,7 +455,8 @@ test('B31-11 907 稳定说明门控：挂上且输出通道可用才给，且不
   assert.equal(QQ_TOOLS_STABLE_HINT.includes('· 想说话就调'), false, '稳定说明不重复完整发言方式');
   assert.ok(QQ_TOOLS_STABLE_HINT.includes('说话要走工具'));
   assert.ok(QQ_TOOLS_STABLE_HINT.startsWith('【发言方式·摘要】\n'), '稳定段改为摘要标题，避免与详细段同名');
-  assert.ok(QQ_TOOLS_STABLE_HINT.includes('见下方【发言方式】'), '摘要应指向下方完整发言方式');
+  assert.ok(QQ_TOOLS_STABLE_HINT.includes('见上文【发言方式】'), '摘要应指向上文完整发言方式');
+  assert.equal(QQ_TOOLS_STABLE_HINT.includes('下方'), false, '方向不能写反（动态段在上文）');
   assert.equal(QQ_TOOLS_STABLE_HINT.includes('动态上下文'), false, '不得引用不存在的「动态上下文」分区');
 });
 
