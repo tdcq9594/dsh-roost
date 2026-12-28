@@ -272,17 +272,12 @@ export const CHANNEL_QQ_FALLBACK = new Map([
   ...['createDms', 'sendDmMessage', 'retractDmMessage'].map((k) => [k, '频道·私信']),
   /* 表情表态 */
   ...['putReaction', 'deleteReaction', 'getReactionUsers'].map((k) => [k, '频道·表情']),
-  /* 公告 */
-  ...[
-    'postGuildAnnounces', 'deleteGuildAnnounces', 'postChannelAnnounces', 'deleteChannelAnnounces',
-  ].map((k) => [k, '频道·公告']),
+  /* 公告（频道全局公告与日程接口已被官方下线，仅保留子频道公告） */
+  ...['postChannelAnnounces', 'deleteChannelAnnounces'].map((k) => [k, '频道·公告']),
   /* 论坛 */
   ...['getThreadsList', 'getThread', 'putThread', 'deleteThread'].map((k) => [k, '频道·论坛']),
   /* 精华 */
   ...['getPinsMessage', 'putPinsMessage', 'deletePinsMessage'].map((k) => [k, '频道·精华']),
-  /* 日程 */
-  ...['getSchedules', 'getSchedule', 'postSchedule', 'patchSchedule', 'deleteSchedule']
-    .map((k) => [k, '频道·日程']),
   /* 身份组 */
   ...[
     'getGuildRoles', 'postGuildRole', 'patchGuildRole', 'deleteGuildRole',

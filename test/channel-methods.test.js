@@ -96,3 +96,18 @@ test('关键方法没从名单里掉出去', () => {
     assert.ok(CHANNEL_QQ_FALLBACK.has(k), `兜底名单缺 ${k}`);
   }
 });
+
+test('已下线方法不在兜底名单里（官方下线，框架同步移除）', () => {
+  for (const k of [
+    'postGuildAnnounces', 'deleteGuildAnnounces',
+    'getSchedules', 'getSchedule', 'postSchedule', 'patchSchedule', 'deleteSchedule',
+  ]) {
+    assert.ok(!CHANNEL_QQ_FALLBACK.has(k), `兜底名单仍暴露已下线方法 ${k}`);
+  }
+});
+
+test('子频道公告接口保留（框架侧仍提供，仅标废弃）', () => {
+  for (const k of ['postChannelAnnounces', 'deleteChannelAnnounces']) {
+    assert.equal(CHANNEL_QQ_FALLBACK.get(k), '频道·公告', `子频道公告 ${k} 应保留在「频道·公告」组`);
+  }
+});
