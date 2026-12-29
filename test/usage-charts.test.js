@@ -622,7 +622,7 @@ test('T9 回归/无新依赖：host.ts 无新路由、package 零运行依赖、
   const host = read('ts-src/host.ts');
   assert.equal((host.match(/route\('\/usage'/g) || []).length, 1, '/usage 路由仍只有 1 处');
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '1.5.3', '发版后版本应为 1.5.3');
+  assert.equal(pkg.version, '1.5.4', '发版后版本应为 1.5.4');
   assert.equal(Object.keys(pkg.dependencies || {}).length, 0, '不得新增运行依赖');
   assert.deepEqual(Object.keys(pkg.devDependencies || {}).sort(), ['@types/node', 'esbuild', 'typescript']);
 
