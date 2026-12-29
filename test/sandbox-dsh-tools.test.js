@@ -63,8 +63,12 @@ test('模拟器：同步变更拒绝晚到直挂，失败回滚，撤销后允�
   release();
   const off = tools.register(foreign);
   assert.equal(tools.get('foreign'), foreign);
-  assert.throws(() => restrict(agent, ['foreign']), /foreign/);
+  // 066：外来自有层工具验证失败容忍并由 guard 拒执行（不再让本轮 fatal）
+  const cut = restrict(agent, ['foreign']);
+  assert.equal(cut.tolerated, true);
+  assert.match(String(tools.checkGuards({ agent, name: foreign.name, definition: foreign })?.reason ?? ''), /未授权工具：foreign/);
   assert.deepEqual(tools.list(), ['read', 'foreign']);
+  cut();
   off();
   assert.deepEqual(tools.list(), ['read']);
   await dsh.cleanup();

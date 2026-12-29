@@ -842,17 +842,26 @@ function makeLogger(ctx) {
  * 006 fail-closed：本轮工具限制未落地时的去留判定（纯函数）。
  *
  * 返回空串 = 可以跑；非空串 = 必须放弃本轮的原因。
- *   - `fatal:true` / 清单读取失败（`E_TOOL_LIST_UNREADABLE`）一律跳过，任何 strict 档位都不放行；
- *   - `nothing:true`（读清单成功且确实没有要收的工具）放行，但不得绕过上面的致命失败；
- *   - `strict:true`（强制委派主轮、所有宿主内部轮）：任何 `!ok && !nothing` 都跳过；
+ *
+ * 066 分档放宽（主人批准口径）：
+ *   - 主人档（bucket === 'owner'）：任何 `!ok && !nothing`（含读清单失败 / API 缺失 /
+ *     verify 失败）一律 warn 继续本轮，不再中止；
+ *   - 非主人档：`tolerated:true`（仅外来自有层工具验证失败且 guard 已装）warn 继续；
+ *     真正的致命失败（fatal / `E_TOOL_LIST_UNREADABLE`）仍跳过；
+ *   - `nothing:true`（读清单成功且确实没有要收的工具）放行，但不得绕过致命失败；
+ *   - `strict:true`（强制委派主轮、所有宿主内部轮）：非主人档任何 `!ok && !nothing` 都跳过；
  *   - `strict:false`（非强制普通轮）：仅保留真正的非 fatal 软失败 warn 续跑口径。
  */
-export function restrictTurnSkipReason(cut, { strict = false } = {}) {
+export function restrictTurnSkipReason(cut, { strict = false, bucket = '' } = {}) {
     if (!cut || typeof cut !== 'object')
         return '收工具结果为空';
     if (cut.ok === true)
         return '';
     const reason = String(cut.reason || '收工具未落地');
+    if (bucket === 'owner')
+        return '';
+    if (cut.tolerated === true)
+        return '';
     if (cut.fatal === true || cut.code === 'E_TOOL_LIST_UNREADABLE')
         return reason;
     if (cut.nothing === true)
@@ -1302,8 +1311,9 @@ export function apply(ctx) {
                     extraNames,
                 });
                 if (!r.ok) {
-                    log.warn(`能力页：${r.reason}，这一轮按失败关闭处理`);
-                    return { ok: false, fatal: true, reason: `能力策略计算失败：${r.reason}` };
+                    // 066：能力策略异常不再直接 fatal，回退旧档位规则（planLegacyBaseTools 路径）继续本轮
+                    log.warn(`能力页：${r.reason}，回退旧档位规则继续本轮`);
+                    return null;
                 }
                 if (r.warnings?.length)
                     log.info(`能力页：${r.warnings.join('；')}`);
@@ -1360,6 +1370,7 @@ export function apply(ctx) {
                         ok: true,
                         off: qqToolRegistry.wrapRestore(agent, off),
                         names: deny,
+                        ...(off?.tolerated ? { tolerated: true } : {}),
                     };
                 }
                 catch (e) {
@@ -1367,8 +1378,9 @@ export function apply(ctx) {
                 }
             }
             catch (e) {
-                log.warn(`能力页：策略算炸了，这一轮按失败关闭处理（${e?.message || e}）`);
-                return { ok: false, fatal: true, reason: `工具限制异常：${e?.message || e}` };
+                // 066：能力策略算炸了（planByCapabilities / resolvePolicy 异常）回退旧档位规则继续
+                log.warn(`能力页：策略算炸了，回退旧档位规则继续本轮（${e?.message || e}）`);
+                return null;
             }
         }
         /**
@@ -1398,6 +1410,24 @@ export function apply(ctx) {
             if (plan.ok)
                 return { ok: true, deny: plan.deny };
             return plan.nothing ? { ok: true, deny: [] } : plan;
+        }
+        /**
+         * 066：识别 PTC 根预设（清单仅返回保留程序入口 run_code，没有其它可管理工具）。
+         * `tools.restrict({deny})` 不能点名 run_code（保留 PTC 程序入口），这种轮次跳过内核掩码。
+         */
+        function ptcRootOf(agent, t) {
+            if (typeof t?.getAll !== 'function')
+                return false;
+            try {
+                const list = t.getAll(agent);
+                if (!Array.isArray(list) || !list.length)
+                    return false;
+                const names = list.map((x) => (typeof x === 'string' ? x : String(x?.name ?? '')));
+                return names.every((n) => n === 'run_code');
+            }
+            catch {
+                return false;
+            }
         }
         function restrictTurnTools(agent, { mode, bucket, chatId, personaTools, denyExtra = [], noTools = false, denyAll = false, extraAllow = [], forceMain = false, keepReadOnly = false, reviewOnly = false }) {
             const rawT = agent?.ctx?.tools;
@@ -1438,6 +1468,7 @@ export function apply(ctx) {
                         ok: true,
                         off: qqToolRegistry.wrapRestore(agent, off),
                         names: plan.deny,
+                        ...(off?.tolerated ? { tolerated: true } : {}),
                     };
                 }
                 catch (e) {
@@ -1468,6 +1499,7 @@ export function apply(ctx) {
                         off: qqToolRegistry.wrapRestore(agent, off),
                         names: deny,
                         ...(deny.length ? {} : { nothing: true }),
+                        ...(off?.tolerated ? { tolerated: true } : {}),
                     };
                 }
                 catch (e) {
@@ -1490,11 +1522,22 @@ export function apply(ctx) {
                         return t.seal();
                     const off = deny.length ? t.restrict({ deny }) : () => { };
                     qqToolRegistry.setDenied(agent, deny);
-                    return { ok: true, off: qqToolRegistry.wrapRestore(agent, off), names: deny };
+                    return { ok: true, off: qqToolRegistry.wrapRestore(agent, off), names: deny, ...(off?.tolerated ? { tolerated: true } : {}) };
                 }
                 catch (e) {
                     return { ok: false, reason: `${e?.message || e}（review 工具限制失败）`, fatal: true };
                 }
+            }
+            /**
+             * 066：PTC 根预设（清单只有保留程序入口 run_code）跳过内核掩码，不调 restrict 点名 run_code。
+             * 放在 noTools / denyAll / reviewOnly 之后：那些内部轮「无工具」要求仍严，读不到可管理清单仍 fail-closed。
+             */
+            if (ptcRootOf(agent, t)) {
+                if (!log._ptcWarned) {
+                    log._ptcWarned = true;
+                    log.warn('检测到 PTC 预设，本轮跳过工具掩码，建议切回 standard 预设');
+                }
+                return { ok: true, nothing: true, off: () => { }, ptc: true };
             }
             /**
              * 先试能力策略。没启用 / 算不出来 → `null` → 继续走下面的旧逻辑。
@@ -1502,7 +1545,14 @@ export function apply(ctx) {
              * 位置放在这里而不是调用方，是因为四个调用点（普通回话 / 主动搭话 ×2 /
              * 凌晨巩固）都需要同一套语义，漏一个就是"某条路上权限静默失效"。
              */
-            const capPlan = planByCapabilities(agent, { bucket, chatId, personaTools, denyExtra, forceMain, keepReadOnly, extraAllow });
+            let capPlan = null;
+            try {
+                capPlan = planByCapabilities(agent, { bucket, chatId, personaTools, denyExtra, forceMain, keepReadOnly, extraAllow });
+            }
+            catch (e) {
+                log.warn(`能力页：策略异常，回退旧档位规则继续本轮（${e?.message || e}）`);
+                capPlan = null;
+            }
             if (capPlan)
                 return capPlan;
             /**
@@ -1588,6 +1638,7 @@ export function apply(ctx) {
                     ok: true,
                     off: qqToolRegistry.wrapRestore(agent, off),
                     names: deny,
+                    ...(off?.tolerated ? { tolerated: true } : {}),
                 };
             }
             catch (e) {
@@ -1634,7 +1685,7 @@ export function apply(ctx) {
             if (!shouldSteerTighten(turnBucket, steererBucket))
                 return false;
             const cut = restrictTurnTools(agent, { mode: 'chat', bucket: steererBucket, chatId });
-            if (!cut.ok) {
+            if (!cut.ok && !cut.tolerated) {
                 if (!cut.nothing)
                     throw new Error(cut.reason);
                 return false;
@@ -3124,11 +3175,14 @@ export function apply(ctx) {
                         personaTools: personaToolsFor(chat),
                         denyExtra: AWAKE_DENY_TOOLS,
                     }));
-                    const cutSkip = restrictTurnSkipReason(cut, { strict: true });
+                    const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' });
                     if (cutSkip) {
                         log.warn(`主动搭话收工具失败，本轮跳过：${cutSkip}`);
                         disposeRestrictTurnTools(cut);
                         return '<<skip>>';
+                    }
+                    if (!cut.ok && !cut.nothing) {
+                        log.warn(`主动搭话收工具未落地（主人档放宽继续）：${cut.reason || 'unknown'}`);
                     }
                     try {
                         return await withOwnerSpeaker(agent, () => turns.run(agent, withVolatileContext(agent, chat, prompt), { source: { kind: 'roost-speakup' } }));
@@ -3626,13 +3680,16 @@ export function apply(ctx) {
                              */
                             try {
                                 /**
-                                 * 006：收工具失败 fail-closed——必须在 `markSending` 之前跳过。
-                                 * 未开轮、未落 `sending`，返回普通失败由外层走既有 `fail`（5 分钟重试）或
-                                 * `defer`（关了重试时顺延）链，不改 `deliveryStatus`、不写 `unknown`，保持可重试。
+                                 * 006 / 066：收工具失败按档位判定——主人档 warn 继续，非主人档致命失败仍跳过。
+                                 * 必须在 `markSending` 之前判定。
                                  */
+                                const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket });
+                                if (cutSkip) {
+                                    log.warn(`小闹钟收工具失败，本轮跳过（保持可重试）：${cutSkip}`);
+                                    return { ok: false, why: `收工具未落地：${cutSkip}` };
+                                }
                                 if (!cut.ok && !cut.nothing) {
-                                    log.warn(`小闹钟收工具失败，本轮跳过（保持可重试）：${cut.reason || 'unknown'}`);
-                                    return { ok: false, why: `收工具未落地：${cut.reason || 'unknown'}` };
+                                    log.warn(`小闹钟收工具未落地（按档位放宽继续）：${cut.reason || 'unknown'}`);
                                 }
                                 /** 已超时收场：孤儿 IIFE 不许再落盘在途，更不许投递 */
                                 if (settled)
@@ -7283,11 +7340,14 @@ export function apply(ctx) {
                 personaTools: personaToolsFor(chat, { count: false }),
                 denyExtra: AWAKE_DENY_TOOLS,
             }));
-            const cutSkip = restrictTurnSkipReason(cut, { strict: true });
+            const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' });
             if (cutSkip) {
                 log.warn(`巩固收工具失败，本轮跳过：${cutSkip}`);
                 disposeRestrictTurnTools(cut);
                 return '';
+            }
+            if (!cut.ok && !cut.nothing) {
+                log.warn(`巩固收工具未落地（主人档放宽继续）：${cut.reason || 'unknown'}`);
             }
             try {
                 try {
@@ -10523,13 +10583,14 @@ export function apply(ctx) {
                     /** 无剩余有效用户消息：本层收紧工具（只留聊天/输出通道，轮末按 steerTightens 恢复） */
                     try {
                         const cut = restrictTurnTools(agent, { mode: 'chat', bucket: 'member', chatId });
-                        if (cut?.ok) {
+                        if (cut?.ok || cut?.tolerated) {
                             const list = steerTightens.get(chatId) ?? [];
                             list.push(cut.off);
                             steerTightens.set(chatId, list);
                         }
-                        if (!cut?.ok && !cut?.nothing)
+                        else if (!cut?.nothing) {
                             turnAborts.get(chatId)?.abort();
+                        }
                     }
                     catch {
                         turnAborts.get(chatId)?.abort();
@@ -12068,11 +12129,14 @@ export function apply(ctx) {
                     personaTools: personaToolsFor(chat),
                     denyExtra: AWAKE_DENY_TOOLS,
                 }));
-                const cutSkip = restrictTurnSkipReason(cut, { strict: true });
+                const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' });
                 if (cutSkip) {
                     log.warn(`主动搭话收工具失败，本轮跳过：${cutSkip}`);
                     disposeRestrictTurnTools(cut);
                     return '<<skip>>';
+                }
+                if (!cut.ok && !cut.nothing) {
+                    log.warn(`主动搭话收工具未落地（主人档放宽继续）：${cut.reason || 'unknown'}`);
                 }
                 try {
                     try {
@@ -17691,10 +17755,10 @@ export function apply(ctx) {
                      * 只留 QQ 沟通/记忆/图库/只读框架查询 + roost_task（keepReadOnly 才留只读探索）。
                      */
                     const r = runRestrictTurnTools(() => restrictTurnTools(agent, { mode, bucket, chatId: chat.chatId, personaTools, extraAllow: subExtraAllow, forceMain: true, keepReadOnly: delegationTurn.keepReadOnly }));
-                    if (r.ok)
+                    if (r.ok || r.tolerated)
                         restore = r.off;
-                    else {
-                        const why = restrictTurnSkipReason(r, { strict: true });
+                    if (!r.ok) {
+                        const why = restrictTurnSkipReason(r, { strict: true, bucket });
                         if (why) {
                             disposeRestrictTurnTools(r);
                             restrictAbort = `强制委派收工具未落地：${why}`;
@@ -17709,12 +17773,13 @@ export function apply(ctx) {
                      * 034（#236 H1）：默认主人私聊（mode==='all'、能力页未启用、无特殊工具）也每轮执行，
                      * 且按 strict 口径——清单读不到/空、fatal、策略算失败一律在模型调用前中止本轮。
                      * 正常可读且 owner 全权时只会得到合法 nothing（放行），不制造额外 deny。
+                     * 066：按 bucket 分档——主人档失败 warn 继续，非主人档仍按 strict fail-closed。
                      */
                     const r = runRestrictTurnTools(() => restrictTurnTools(agent, { mode, bucket, chatId: chat.chatId, personaTools, extraAllow: subExtraAllow }));
-                    if (r.ok)
+                    if (r.ok || r.tolerated)
                         restore = r.off;
-                    else {
-                        const why = restrictTurnSkipReason(r, { strict: true });
+                    if (!r.ok) {
+                        const why = restrictTurnSkipReason(r, { strict: true, bucket });
                         if (why) {
                             disposeRestrictTurnTools(r);
                             restrictAbort = `收走本地工具未落地：${why}`;
@@ -17726,8 +17791,20 @@ export function apply(ctx) {
                 }
                 if (restrictAbort) {
                     log.warn(`${restrictAbort}，本轮 fail-closed 放弃模型调用`);
-                    await postReply(payload, '工具权限检查暂时没通过，这条先不回，稍后再试。', true, { requestId: `${payload.id}:tool-restrict` })
-                        .catch((err) => notePathError('回话', err));
+                    const shortWhy = String(restrictAbort).replace(/^[^：]*：/, '').replace(/\s+/g, ' ').trim().slice(0, 40) || '未知原因';
+                    const noticeKey = `${String(chat?.chatId ?? '')}|${shortWhy}`;
+                    const seenMap = log._restrictNoticeSeen || (log._restrictNoticeSeen = new Map());
+                    const dup = seenMap.has(noticeKey);
+                    if (!dup) {
+                        if (seenMap.size >= 200)
+                            seenMap.delete(seenMap.keys().next().value);
+                        seenMap.set(noticeKey, Date.now());
+                        await postReply(payload, `工具权限检查暂时没通过（${shortWhy}），这条先不回，稍后再试。`, true, { requestId: `${payload.id}:tool-restrict` })
+                            .catch((err) => notePathError('回话', err));
+                    }
+                    else {
+                        log.info?.(`同类工具权限提示本会话已回过，本次静默：${shortWhy}`);
+                    }
                     return;
                 }
                 // 限制叠加后内层还原会清空临时 deny。把初次授权绑定到本轮发言，旧工具引用也须遵守。
@@ -31959,11 +32036,14 @@ export function apply(ctx) {
                             personaTools: personaToolsFor(chat, { count: false }),
                             denyExtra: AWAKE_DENY_TOOLS,
                         }));
-                        const cutSkip = restrictTurnSkipReason(cut, { strict: true });
+                        const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' });
                         if (cutSkip) {
                             log.warn(`自测收工具失败，本轮跳过：${cutSkip}`);
                             disposeRestrictTurnTools(cut);
                             return send(res, 500, { ok: false, message: `自测跳过：收工具限制未落地（${cutSkip}）`, ms: Date.now() - started });
+                        }
+                        if (!cut.ok && !cut.nothing) {
+                            log.warn(`自测收工具未落地（主人档放宽继续）：${cut.reason || 'unknown'}`);
                         }
                         let reply;
                         try {

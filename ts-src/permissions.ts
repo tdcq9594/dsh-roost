@@ -128,6 +128,15 @@ export const AWAKE_DENY_TOOLS = ['qq_send', 'qq_close', 'qq_send_file'];
 /** 工具清单读不出来（无读取 API / 抛错 / 空清单）的统一错误码：调用方据此按致命失败关闭 */
 export const TOOL_LIST_UNREADABLE = 'E_TOOL_LIST_UNREADABLE';
 
+/**
+ * PTC 预设的保留程序入口名（066）。
+ *
+ * DSH 0.4 的 `tools.restrict({deny})` 不允许点名这个保留入口（会抛
+ * `cannot name reserved PTC program entry`），所以池子与 deny 一律排除它；
+ * 清单只剩它时由宿主识别为 PTC 根，跳过内核掩码（见 host.ts）。
+ */
+export const RESERVED_PTC_ENTRY = 'run_code';
+
 /** 清单读取失败的计划结果：与「读成功但确实没有可收的」严格区分（后者才是 nothing:true） */
 function unreadablePlanFailure(reason: string): any {
   return { ok: false, fatal: true, code: TOOL_LIST_UNREADABLE, reason };
@@ -188,7 +197,10 @@ export function listToolNames(tools, { extraNames = [], scope }: any = {}): any 
   const list = Array.isArray(read.schemas) ? read.schemas : [];
   const have = new Set<string>(list.map(schemaName).filter(Boolean));
   if (!have.size) return { ok: false, code: TOOL_LIST_UNREADABLE, reason: `DSH 报不出工具清单（${read.via}() 是空的）` };
-  if (Array.isArray(extraNames)) extraNames.filter(Boolean).forEach(n => have.add(String(n)));
+  // 066：保留的 PTC 程序入口不能进池子 / deny（restrict 点名它会整批拒绝）
+  have.delete(RESERVED_PTC_ENTRY);
+  if (Array.isArray(extraNames)) extraNames.filter(Boolean).forEach(n => { if (String(n) !== RESERVED_PTC_ENTRY) have.add(String(n)); });
+  if (!have.size) return { ok: false, code: TOOL_LIST_UNREADABLE, reason: `工具清单只有保留项 ${RESERVED_PTC_ENTRY}` };
   return { ok: true, names: [...have] };
 }
 
@@ -218,12 +230,33 @@ function requireToolApi(tools, agent) {
 // 快照只在本轮有效，避免把预知的延迟名当成第三方可抢占的注册许可。
 type ToolEntry = { name: string };
 type TurnMask = { denied: Set<string>; entries: Map<string, ToolEntry>; deferred: Set<string> };
-type ToolScope = { owned: Map<string, ToolEntry>; masks: Set<TurnMask> };
+type ToolScope = { owned: Map<string, ToolEntry>; masks: Set<TurnMask>; warned: Set<string> };
 const localScopes = new WeakMap<object, ToolScope>();
 
 function scopeFor(agent): ToolScope {
-  if (!localScopes.has(agent)) localScopes.set(agent, { owned: new Map(), masks: new Set() });
+  if (!localScopes.has(agent)) localScopes.set(agent, { owned: new Map(), masks: new Set(), warned: new Set() });
   return localScopes.get(agent);
+}
+
+/** 外来自有层工具容忍：同 name 只记一次日志（有上限），说明执行由 guard 拦截 */
+function warnForeignOnce(state: ToolScope, name: string) {
+  const key = String(name || '');
+  if (!key || state.warned.has(key)) return;
+  if (state.warned.size >= 200) return;
+  state.warned.add(key);
+  try {
+    console.warn(`[permissions] 外来自有层工具无法由 restrict 收走：${key}（执行由 guard 拦截）`);
+  } catch { /* 日志失败不影响判定 */ }
+}
+
+type VerifyCtx = { state: ToolScope; tolerate: boolean; tolerated: Set<string>; onTolerate: () => void };
+
+function tolerateForeign(ctx: VerifyCtx, name: string): boolean {
+  if (!ctx.tolerate && !ctx.tolerated.has(name)) return false;
+  warnForeignOnce(ctx.state, name);
+  ctx.tolerated.add(name);
+  ctx.onTolerate();
+  return true;
 }
 
 function permitsName(mask: TurnMask, name: string) {
@@ -289,16 +322,20 @@ export function toolRegistrationAgent(agent) {
   return { ctx: { tools } };
 }
 
-function verifyEntries(tools, agent, allowed) {
+function verifyEntries(tools, agent, allowed, ctx: VerifyCtx) {
   for (const tool of tools.getAll(agent)) {
-    if (!allowed(tool)) throw new Error('工具限制未生效或定义已更换：' + tool?.name);
+    if (allowed(tool)) continue;
+    const name = tool?.name;
+    const bad = !name || ctx.state.owned.has(name) || !tolerateForeign(ctx, name);
+    if (bad) throw new Error('工具限制未生效或定义已更换：' + name);
   }
 }
 
-function verifyDenied(tools, agent, denied: Set<string>) {
+function verifyDenied(tools, agent, denied: Set<string>, ctx: VerifyCtx) {
   // get 与 getAll 可能由不同的来源实现，不能靠声明消失推断执行必被拒绝。
   for (const name of denied) {
-    if (tools.get(name, agent)) throw new Error('工具执行限制未生效：' + name);
+    if (!tools.get(name, agent)) continue;
+    if (ctx.state.owned.has(name) || !tolerateForeign(ctx, name)) throw new Error('工具执行限制未生效：' + name);
   }
 }
 
@@ -322,9 +359,9 @@ function watchEntries(agent, verify) {
   });
   return {
     off,
-    activate() {
+    activate(initial = verify) {
       if (!observed) throw new Error('工具权限不兼容：未收到同步 tools/change');
-      verify();
+      initial();
       active = true;
     },
   };
@@ -341,24 +378,51 @@ function executionGuard(tools, agent, allowed) {
 function installMask(tools, agent, state: ToolScope, mask: TurnMask) {
   const allowed = tool => permitsEntry(mask, state, tool);
   const releases: Array<() => void> = [];
+  let tolerated = false;
+  const toleratedNames = new Set<string>();
+  const noteTolerated = () => { tolerated = true; };
+  const verifyStrict = () => {
+    const ctx: VerifyCtx = { state, tolerate: false, tolerated: toleratedNames, onTolerate: noteTolerated };
+    verifyEntries(tools, agent, allowed, ctx);
+    verifyDenied(tools, agent, mask.denied, ctx);
+  };
+  const verifyInitial = () => {
+    const ctx: VerifyCtx = { state, tolerate: true, tolerated: toleratedNames, onTolerate: noteTolerated };
+    verifyEntries(tools, agent, allowed, ctx);
+    verifyDenied(tools, agent, mask.denied, ctx);
+  };
   function track(off) {
     if (typeof off !== 'function') throw new Error('工具权限不兼容：缺少撤销句柄');
     releases.push(off);
   }
   state.masks.add(mask);
-  const release = () => removeMask(state, mask, releases);
+  const release: any = () => removeMask(state, mask, releases);
   try {
-    const watcher = watchEntries(agent, () => verifyEntries(tools, agent, allowed));
+    // 066 调序：先 restrict，再装 guard，最后 verify（guard 装不上仍 fatal）
+    const watcher = watchEntries(agent, verifyStrict);
     track(watcher.off);
     track(tools.restrict({ deny: [...mask.denied] }));
-    watcher.activate();
-    verifyDenied(tools, agent, mask.denied);
     track(tools.guard(executionGuard(tools, agent, allowed)));
+    watcher.activate(verifyInitial);
+    release.guard = true;
+    Object.defineProperty(release, 'tolerated', { get: () => tolerated, configurable: true });
     return release;
   } catch (error) {
     release();
     throw error;
   }
+}
+
+function withoutReserved(names) {
+  return (Array.isArray(names) ? names : []).filter(n => n !== RESERVED_PTC_ENTRY);
+}
+
+function maskEntries(list) {
+  const map = new Map<string, ToolEntry>();
+  for (const tool of Array.isArray(list) ? list : []) {
+    if (tool?.name && tool.name !== RESERVED_PTC_ENTRY) map.set(tool.name, tool);
+  }
+  return map;
 }
 
 function scopedView(tools, agent): any {
@@ -372,17 +436,21 @@ function scopedView(tools, agent): any {
   let entries: Map<string, ToolEntry>;
   const getAll = () => {
     const list = tools.getAll(agent);
-    entries = new Map(list.map(tool => [tool.name, tool]));
+    // 066：保留的 PTC 程序入口不进掩码 entries（不视为默认允许，交给 guard 拒执行）
+    entries = maskEntries(list);
     return list;
   };
   function restrict({ deny }, deferred = []) {
     if (!entries) getAll();
-    return installMask(tools, agent, state, { entries, denied: new Set(deny), deferred: new Set(deferred) });
+    return installMask(tools, agent, state, {
+      entries, denied: new Set(withoutReserved(deny)), deferred: new Set(withoutReserved(deferred)),
+    });
   }
   // 即便池中暂时没有需移除的工具，仍须禁止在策略计算后直接追加新定义。
   function seal(deferred = []) {
     try {
-      return { ok: true, nothing: true, off: restrict({ deny: [] }, deferred), names: [] };
+      const off: any = restrict({ deny: [] }, deferred);
+      return { ok: true, nothing: true, off, names: [], ...(off?.tolerated ? { tolerated: true } : {}) };
     } catch (error) {
       return { ok: false, fatal: true, reason: String(error) };
     }
@@ -554,7 +622,7 @@ export const OUTPUT_TOOLS = ['qq_send', 'qq_close'];
  * @returns {string[]} 过滤后的 deny（新数组，不改入参）
  */
 export function protectOutputTools(deny, { denyExtra = [], forceDeny = [] }: any = {}) {
-  const out = Array.isArray(deny) ? [...deny] : [];
+  const out = Array.isArray(deny) ? deny.filter((n) => n !== RESERVED_PTC_ENTRY) : [];
   if (!out.length) return out;
   const explicit = new Set([...(Array.isArray(denyExtra) ? denyExtra : []), ...(Array.isArray(forceDeny) ? forceDeny : [])]);
   const keep = new Set(OUTPUT_TOOLS.filter((n) => !explicit.has(n)));

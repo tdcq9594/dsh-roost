@@ -278,34 +278,34 @@ async function runInternalTurn({ kind, restrictResult, throwOnRestrict = false }
   return { out, calls };
 }
 
-test('12 主动搭话（roost-speakup）：fatal 与非 fatal 非 nothing 均跳过本轮，成功正常跑', async () => {
+test('12 主动搭话（roost-speakup）：主人档 fatal 与非 fatal 非 nothing 均 warn 继续本轮，成功正常跑', async () => {
   for (const result of [
     { ok: false, fatal: true, reason: '清单读不到' },
     { ok: false, nothing: false, fatal: false, reason: '非 fatal 限制失败' },
   ]) {
     const r = await runInternalTurn({ kind: 'roost-speakup', restrictResult: result });
-    assert.equal(r.calls.run, 0, `主动搭话在 ${JSON.stringify(result)} 时不许 turns.run`);
-    assert.equal(r.out, '<<skip>>', '主动搭话跳过按引擎约定返回 <<skip>>，不抛异常');
-    assert.equal(r.calls.off, 1, '跳过前安全释放 cut.off');
+    assert.equal(r.calls.run, 1, `066 主人档在 ${JSON.stringify(result)} 时放宽继续`);
+    assert.equal(r.out?.proceed, true, '主人档不再返回 <<skip>>');
+    assert.equal(r.calls.off, 1, '正常路径结束时安全释放 cut.off');
     assert.ok(r.calls.warn.some((w) => w.includes(result.reason)), 'warn 含 reason');
   }
   const ok = await runInternalTurn({ kind: 'roost-speakup', restrictResult: { ok: true } });
   assert.equal(ok.calls.run, 1);
   assert.equal(ok.calls.off, 1);
 
-  const threw = await runInternalTurn({ kind: 'roost-speakup', throwOnRestrict: true, restrictResult: {} });
-  assert.equal(threw.calls.run, 0, 'restrictTurnTools 抛错也不许跑');
-  assert.equal(threw.out, '<<skip>>');
+  const threwCut = hostMod.runRestrictTurnTools(() => { throw new Error('restrict 抛异常'); });
+  assert.equal(threwCut.fatal, true);
+  assert.equal(hostMod.restrictTurnSkipReason(threwCut, { strict: true, bucket: 'owner' }), '', '主人档 restrictTurnTools 抛错同样 warn 继续');
 });
 
-test('13 凌晨巩固（roost-consolidate）：fatal 与非 fatal 非 nothing 均跳过本轮（不抛异常），成功正常跑', async () => {
+test('13 凌晨巩固（roost-consolidate）：主人档 fatal 与非 fatal 非 nothing 均 warn 继续本轮，成功正常跑', async () => {
   for (const result of [
     { ok: false, fatal: true, reason: '清单读不到' },
     { ok: false, nothing: false, fatal: false, reason: '非 fatal 限制失败' },
   ]) {
     const r = await runInternalTurn({ kind: 'roost-consolidate', restrictResult: result });
-    assert.equal(r.calls.run, 0, '巩固失败不许 turns.run');
-    assert.equal(r.out, '', '巩固跳过返回空串，不向后台调用方抛未捕获异常');
+    assert.equal(r.calls.run, 1, '066 主人档巩固放宽继续');
+    assert.equal(r.out?.proceed, true, '巩固不再返回空串跳过');
     assert.equal(r.calls.off, 1);
     assert.ok(r.calls.warn.some((w) => w.includes(result.reason)));
   }
@@ -314,14 +314,14 @@ test('13 凌晨巩固（roost-consolidate）：fatal 与非 fatal 非 nothing �
   assert.equal(ok.calls.off, 1);
 });
 
-test('14 觉醒主动轮（roost-awake）：fatal 与非 fatal 非 nothing 均跳过本轮，成功正常跑', async () => {
+test('14 觉醒主动轮（roost-awake）：主人档 fatal 与非 fatal 非 nothing 均 warn 继续本轮，成功正常跑', async () => {
   for (const result of [
     { ok: false, fatal: true, reason: '清单读不到' },
     { ok: false, nothing: false, fatal: false, reason: '非 fatal 限制失败' },
   ]) {
     const r = await runInternalTurn({ kind: 'roost-awake', restrictResult: result });
-    assert.equal(r.calls.run, 0, '觉醒失败不许 turns.run');
-    assert.equal(r.out, '<<skip>>');
+    assert.equal(r.calls.run, 1, '066 主人档觉醒放宽继续');
+    assert.equal(r.out?.proceed, true, '觉醒不再返回 <<skip>>');
     assert.equal(r.calls.off, 1);
     assert.ok(r.calls.warn.some((w) => w.includes(result.reason)));
   }
@@ -330,17 +330,16 @@ test('14 觉醒主动轮（roost-awake）：fatal 与非 fatal 非 nothing 均�
   assert.equal(ok.calls.off, 1);
 });
 
-test('15 面板自测（/selftest）：两种失败均给面板简短失败原因且不跑 turns.run，成功 200', async () => {
+test('15 面板自测（/selftest）：主人档两种失败均 warn 继续并跑 turns.run，成功 200', async () => {
   for (const result of [
     { ok: false, fatal: true, reason: '清单读不到XYZ' },
     { ok: false, nothing: false, fatal: false, reason: '非fatal原因ABC' },
   ]) {
     const r = await runInternalTurn({ kind: 'roost-selftest', restrictResult: result });
-    assert.equal(r.calls.run, 0, '自测失败不许 turns.run');
-    assert.equal(r.out?.status, 500, '自测失败沿用既有 500 返回形态');
-    assert.equal(r.out?.body?.ok, false);
-    assert.ok(String(r.out?.body?.message || '').length < 160, '给面板简短原因');
+    assert.equal(r.calls.run, 1, '066 主人档自测放宽继续');
+    assert.equal(r.out?.proceed, true, '自测不再返回 500 跳过');
     assert.equal(r.calls.off, 1);
+    assert.ok(r.calls.warn.some((w) => w.includes(result.reason)), 'warn 含原因');
   }
   const ok = await runInternalTurn({ kind: 'roost-selftest', restrictResult: { ok: true } });
   assert.equal(ok.calls.run, 1);
@@ -385,12 +384,12 @@ test('17 内部轮正常路径契约：turns.run 在 try 内、finally 释放 cu
 
 /* ================= 4. 小闹钟 fireReminder + tickReminders 真实行为（接真 store） ================= */
 
-async function runReminderTicks({ restrictSeq, markFail = false }) {
+async function runReminderTicks({ restrictSeq, markFail = false, targetChatId = 'owner-openid' }) {
   const dir = mkdtempSync(join(tmpdir(), 'roost-006-rem-'));
   const clock = { now: Date.now() - 120_000 };
   try {
     const inner = createReminderStore({ file: join(dir, 'reminders.json'), now: () => clock.now, newId: () => 'rem-1' });
-    const added = inner.add('一分钟后', '喝水', { at: clock.now - 120_000, chatId: 'owner-openid' });
+    const added = inner.add('一分钟后', '喝水', { at: clock.now - 120_000, chatId: targetChatId });
     assert.equal(added.ok, true);
     const counts = { markSending: 0, fail: 0, defer: 0, markUnknown: 0, markConfirmed: 0, advance: 0, run: 0, sendOut: 0, off: 0 };
     const reminderStore = {
@@ -453,8 +452,8 @@ async function runReminderTicks({ restrictSeq, markFail = false }) {
   }
 }
 
-test('18 小闹钟：fatal:true 失败不调 markSending / turns.run，不改 deliveryStatus，进入既有 5 分钟重试', async () => {
-  const h = await runReminderTicks({ restrictSeq: [{ ok: false, fatal: true, reason: '闹钟清单读不到' }] });
+test('18 小闹钟（非主人目标）：fatal:true 失败不调 markSending / turns.run，不改 deliveryStatus，进入既有 5 分钟重试', async () => {
+  const h = await runReminderTicks({ restrictSeq: [{ ok: false, fatal: true, reason: '闹钟清单读不到' }], targetChatId: 'guest-openid' });
   try {
     const ticked = await h.tickReminders();
     assert.equal(ticked, true, '到点取件并尝试触发');
@@ -470,8 +469,8 @@ test('18 小闹钟：fatal:true 失败不调 markSending / turns.run，不改 de
   } finally { rmSync(h.dir, { recursive: true, force: true }); }
 });
 
-test('19 小闹钟：非 fatal 非 nothing 失败同样跳过 markSending / turns.run，保持可重试', async () => {
-  const h = await runReminderTicks({ restrictSeq: [{ ok: false, nothing: false, fatal: false, reason: '非 fatal 收工具失败' }] });
+test('19 小闹钟（非主人目标）：非 fatal 非 nothing 失败同样跳过 markSending / turns.run，保持可重试', async () => {
+  const h = await runReminderTicks({ restrictSeq: [{ ok: false, nothing: false, fatal: false, reason: '非 fatal 收工具失败' }], targetChatId: 'guest-openid' });
   try {
     await h.tickReminders();
     assert.equal(h.counts.markSending, 0);
@@ -484,12 +483,13 @@ test('19 小闹钟：非 fatal 非 nothing 失败同样跳过 markSending / turn
   } finally { rmSync(h.dir, { recursive: true, force: true }); }
 });
 
-test('20 小闹钟：第一次限制失败后到下一重试点再次 tick 仍能取件并成功 markSending + 投递', async () => {
+test('20 小闹钟（非主人目标）：第一次限制失败后到下一重试点再次 tick 仍能取件并成功 markSending + 投递', async () => {
   const h = await runReminderTicks({
     restrictSeq: [
       { ok: false, fatal: true, reason: '首次故障' },
       { ok: true },
     ],
+    targetChatId: 'guest-openid',
   });
   try {
     await h.tickReminders();
@@ -798,7 +798,7 @@ test('29 合法「无工具可收」经真实旧路仍返回 nothing:true 并放
   assert.equal(restrictTurnSkipReason(personaCut, { strict: true }), '');
 });
 
-test('30 小闹钟：真实 restrictTurnTools 清单读取失败（旧路/能力策略两路）得 fatal 非 nothing，跳过 markSending 与 turns.run', async () => {
+test('30 小闹钟（非主人目标）：真实 restrictTurnTools 清单读取失败（旧路/能力策略两路）得 fatal 非 nothing，跳过 markSending 与 turns.run', async () => {
   for (const capEnabled of [false, true]) {
     const { restrictTurnTools } = loadRealRestrictFns({ capEnabled });
     const agent = fakeAgentForTools({ schemasImpl: () => { throw new Error('kernel boom'); } });
@@ -809,7 +809,7 @@ test('30 小闹钟：真实 restrictTurnTools 清单读取失败（旧路/能力
     assert.equal(cut.fatal, true, `cap=${capEnabled} 读失败必须 fatal`);
     assert.equal(cut.nothing, undefined, `cap=${capEnabled} 不得误判 nothing`);
     assert.equal(!cut.ok && !cut.nothing, true, 'fireReminder 的 !ok && !nothing 判据必须为真（跳过）');
-    const h = await runReminderTicks({ restrictSeq: [cut] });
+    const h = await runReminderTicks({ restrictSeq: [cut], targetChatId: 'guest-openid' });
     try {
       await h.tickReminders();
       assert.equal(h.counts.markSending, 0, `cap=${capEnabled} 限制失败绝不落 markSending`);

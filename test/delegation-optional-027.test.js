@@ -127,7 +127,7 @@ test('027-1 load/save：旧盘 true 读取不写盘并迁 false；保存带出 _
 /* 2. 默认不强制：主人私聊工具池保留本机/联网/任务工具                  */
 /* ------------------------------------------------------------------ */
 
-function runRestrictBranch({ forced, capEnabled = true, mode = 'all', taskToolsRegistered = false, restrictImpl }) {
+function runRestrictBranch({ forced, capEnabled = true, mode = 'all', taskToolsRegistered = false, restrictImpl, bucket = 'owner' }) {
   const src = HOST_JS;
   const htStart = src.indexOf('async function handleTurn(');
   assert.ok(htStart > 0, '找不到 handleTurn');
@@ -142,7 +142,7 @@ function runRestrictBranch({ forced, capEnabled = true, mode = 'all', taskToolsR
     delegationTurn: { forced, keepReadOnly: false },
     capStore: { enabled: () => capEnabled },
     mode,
-    bucket: 'owner',
+    bucket,
     personaTools: null,
     subExtraAllow: [],
     subToolsRegistered: false,
@@ -254,14 +254,25 @@ test('027-3 带标记显式 forceDelegate:true：仍按 MAIN_ALLOW_RE 收走 web
   assert.ok(r.calls[0].result.deny.includes('read'));
   assert.ok(!r.calls[0].result.deny.includes('roost_task'));
 
-  // 022 fail-closed：强制分支收工具未落地（fatal）不进 turns.run，给一句提示
+  // 022 / 066：非主人档强制分支收工具未落地（fatal）仍不进 turns.run，给一句提示
   const bad = await runRestrictBranch({
     forced: true,
     mode: 'chat',
+    bucket: 'member',
     restrictImpl: () => ({ ok: false, fatal: true, reason: '强制委派读不到工具清单' }),
   });
   assert.equal(bad.proceed, undefined, 'fatal 失败必须早退，不得进入 turns.run');
   assert.equal(bad.posts.length, 1, 'fail-closed 需给用户一句提示');
+
+  // 066：主人档强制分支同条件 warn 继续本轮（不再早退）
+  const ownerBad = await runRestrictBranch({
+    forced: true,
+    mode: 'chat',
+    bucket: 'owner',
+    restrictImpl: () => ({ ok: false, fatal: true, reason: '强制委派读不到工具清单' }),
+  });
+  assert.equal(ownerBad.proceed, true, '主人档强制委派失败按 066 放宽继续');
+  assert.equal(ownerBad.posts.length, 0, '主人档不再回权限检查失败提示');
 });
 
 /* ------------------------------------------------------------------ */
