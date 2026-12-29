@@ -277,6 +277,8 @@ function normRow(r) {
     vecModel: String(r.vec_model ?? r.vecModel ?? ''),
     /** 这条记忆从哪几条消息来（阶段 4）。解析失败当空数组，不让坏数据拖垮整行 */
     eventIds: parseList(r.event_ids ?? r.eventIds),
+    /** QQ 官方消息 ID（064）：真机撤回通知带的是它，与账本 eventId 并列落行 */
+    msgIds: parseList(r.msg_ids ?? r.msgIds),
     /** 原文快照 `[{eventId, at, sender, excerpt}]`，events 删了它也还在 */
     evidence: parseList(r.evidence),
     /**
@@ -301,6 +303,16 @@ function parseList(v) {
   } catch {
     return [];
   }
+}
+
+/** JSON 列落盘：空数组写 NULL（老行字节不变），非空写 JSON 字符串 */
+function jsonList(v) {
+  return Array.isArray(v) && v.length ? JSON.stringify(v) : null;
+}
+
+/** 行内消息 ID 列表归一（eventIds / msgIds 共用）：字符串化、去空、封顶 50 */
+function idList(v) {
+  return (Array.isArray(v) ? v : []).map(String).filter(Boolean).slice(0, 50);
 }
 
 /**
@@ -331,6 +343,12 @@ function createSqliteStore(file, log) {
    */
   const vacuumMark = `${file}.vacuum`;
   let needVacuum = existsSync(vacuumMark);
+
+  /** 老库补 event_ids / msg_ids 两列（失败由 open() 的 catch 降级到 JSONL） */
+  function ensureIdColumns(db, cols) {
+    if (!cols.has('event_ids')) db.exec('ALTER TABLE journal ADD COLUMN event_ids TEXT');
+    if (!cols.has('msg_ids')) db.exec('ALTER TABLE journal ADD COLUMN msg_ids TEXT');
+  }
 
   /** 记下"删过行、待压库"：内存 + 落盘各一份，后者跨重启 */
   function markVacuum() {
@@ -397,6 +415,8 @@ function createSqliteStore(file, log) {
           vec_model TEXT NOT NULL DEFAULT '',
           -- 场景片段（阶段 4）：这条记忆是从哪几条消息来的，以及原文快照
           event_ids TEXT,
+          -- QQ 官方消息 ID（064）：撤回通知按 msgId 匹配
+          msg_ids TEXT,
           evidence TEXT,
           -- 失效（批次 2）：0 = 有效；被推翻时写失效时刻，并把推翻它的
           -- 消息 id 记进 superseded_by。行、正文、出处一律不删
@@ -428,7 +448,7 @@ function createSqliteStore(file, log) {
        * 「no such column」，而新装的人是好的——这种只影响升级用户的错最难查。
        */
       const cols = new Set(db.prepare('PRAGMA table_info(journal)').all().map((c) => c.name));
-      if (!cols.has('event_ids')) db.exec('ALTER TABLE journal ADD COLUMN event_ids TEXT');
+      ensureIdColumns(db, cols);
       if (!cols.has('evidence')) db.exec('ALTER TABLE journal ADD COLUMN evidence TEXT');
       /**
        * 失效两列同样按列判，不引 `user_version`。真机库的 `user_version=0`，
@@ -485,8 +505,8 @@ function createSqliteStore(file, log) {
       try {
         inserted = d
           .prepare(
-            `INSERT INTO journal(id,at,day,chat_id,sender,role,text,level,kind,digest,keep_until,vec,event_ids,evidence,status)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            `INSERT INTO journal(id,at,day,chat_id,sender,role,text,level,kind,digest,keep_until,vec,event_ids,msg_ids,evidence,status)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(id) DO NOTHING`,
           )
           .run(
@@ -502,8 +522,9 @@ function createSqliteStore(file, log) {
             row.digest ?? null,
             row.keepUntil ?? 0,
             row.vec ?? null,
-            row.eventIds?.length ? JSON.stringify(row.eventIds) : null,
-            row.evidence?.length ? JSON.stringify(row.evidence) : null,
+            jsonList(row.eventIds),
+            jsonList(row.msgIds),
+            jsonList(row.evidence),
             normStatus(row.status),
           );
         if (inserted.changes) {
@@ -542,8 +563,8 @@ function createSqliteStore(file, log) {
       try {
         r = d
           .prepare(
-            `INSERT INTO journal(id,at,day,chat_id,sender,role,text,level,kind,digest,keep_until,vec,vec_model,event_ids,evidence,accessed,last_access,invalid_at,superseded_by,status)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            `INSERT INTO journal(id,at,day,chat_id,sender,role,text,level,kind,digest,keep_until,vec,vec_model,event_ids,msg_ids,evidence,accessed,last_access,invalid_at,superseded_by,status)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(id) DO NOTHING`,
           )
           .run(
@@ -567,8 +588,9 @@ function createSqliteStore(file, log) {
            * 要等回填按天补（每天 20 条）才能慢慢恢复。
            */
           String(row.vecModel ?? ''),
-          row.eventIds?.length ? JSON.stringify(row.eventIds) : null,
-          row.evidence?.length ? JSON.stringify(row.evidence) : null,
+          jsonList(row.eventIds),
+          jsonList(row.msgIds),
+          jsonList(row.evidence),
           Number(row.accessed) || 0,
           Number(row.lastAccess) || 0,
           Number(row.invalidAt) || 0,
@@ -2170,6 +2192,8 @@ export function createJournal({ file, embed = null, log = () => {}, now = () => 
       kind = 'chat',
       /** 这条记忆从哪几条消息来（阶段 4）。写的时候一起落，不事后补 */
       eventIds = [],
+      /** QQ 官方消息 ID（064）：合并批全部 msgId，与 eventIds 并列落行 */
+      msgIds = [],
       /** 原文快照 `[{eventId, at, sender, excerpt}]`。events 7 天后删了，它还留着 */
       evidence = [],
       /** 可信度：默认 fact（不落盘）；只有 hearsay/guess 才写 */
@@ -2194,7 +2218,8 @@ export function createJournal({ file, embed = null, log = () => {}, now = () => 
         digest: null,
         keepUntil: kind === 'digest' ? 0 : keepUntilOf(lv, ts),
         vec: null,
-        eventIds: (eventIds || []).map(String).filter(Boolean).slice(0, 50),
+        eventIds: idList(eventIds),
+        msgIds: idList(msgIds),
         evidence: (evidence || []).slice(0, 50),
         status: normStatus(status),
       };

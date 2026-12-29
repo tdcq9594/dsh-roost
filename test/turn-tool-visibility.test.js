@@ -115,14 +115,19 @@ test('延迟加载按实际授权交集注册，收紧后命中缓存也要拒�
   assert.ok(!names(agent).includes('memory_review'));
 });
 
-test('同层第三方直接注册无法裁剪时中止，撤销本次限制', async () => {
+test('同层第三方直接注册无法裁剪时容忍并交 guard 拒执行，释放后恢复', async () => {
   const agent = dsh ? await dsh.nativeAgent() : kernel();
   mount(agent);
-  agent.ctx.tools.register(dsh ? dsh.definition('foreign') : { name: 'foreign' });
+  const foreign = dsh ? dsh.definition('foreign') : { name: 'foreign' };
+  agent.ctx.tools.register(foreign);
   const before = names(agent);
   const cut = planner(null)(agent, { denyAll: true });
-  assert.equal(cut.fatal, true);
-  assert.match(cut.reason, /foreign/);
+  assert.ok(cut.ok, cut.reason);
+  assert.equal(cut.tolerated, true, '外来自有层工具验证失败应标记 tolerated');
+  const denial = agent.ctx.tools.checkGuards({ agent, name: 'foreign', definition: foreign });
+  assert.match(String(denial?.reason ?? denial), /未授权工具/, 'guard 必须拒绝外来自有层工具执行');
+  assert.ok(!names(agent).includes('bash'), '继承工具仍被 deny');
+  cut.off();
   assert.deepEqual(names(agent), before);
 });
 
@@ -147,13 +152,17 @@ test('旧内核缺 include 不得把注册透传到裸服务，零 deny 也必�
   assert.equal(permissions.turnToolAllowed(legacy, 'memory_review'), false);
 });
 
-test('未经过宿主挂载的 agent 也要检测直接注册的残留', async () => {
+test('未经过宿主挂载的 agent 直接注册的外来工具同样由 guard 拒执行', async () => {
   const agent = await fixture();
-  agent.ctx.tools.register(definition('external'));
+  const external = definition('external');
+  agent.ctx.tools.register(external);
   const before = names(agent);
   const cut = planner(null)(agent, { denyAll: true });
-  assert.equal(cut.fatal, true);
-  assert.match(cut.reason, /external/);
+  assert.ok(cut.ok, cut.reason);
+  assert.equal(cut.tolerated, true);
+  const denial = agent.ctx.tools.checkGuards({ agent, name: 'external', definition: external });
+  assert.match(String(denial?.reason ?? denial), /未授权工具/);
+  cut.off();
   assert.deepEqual(names(agent), before);
 });
 
@@ -168,13 +177,16 @@ test('监听函数未订阅实际变更时拒绝该轮，并释放已经安装�
   assert.deepEqual(names(agent), before);
 });
 
-test('只隐藏声明但 get 仍能取到拒绝定义的提供方使本轮失败', async () => {
+test('只隐藏声明但 get 仍能取到拒绝定义的提供方：容忍并由 guard 拒执行', async () => {
   const agent = await fixture();
   const tool = definition('bash');
   const off = agent.ctx.tools.include({ getAll: () => [], get: n => n === tool.name ? tool : undefined });
   const cut = planner(null)(agent, { denyAll: true });
-  assert.equal(cut.fatal, true);
-  assert.match(cut.reason, /bash/);
+  assert.ok(cut.ok, cut.reason);
+  assert.equal(cut.tolerated, true);
+  const denial = agent.ctx.tools.checkGuards({ agent, name: 'bash', definition: tool });
+  assert.match(String(denial?.reason ?? denial), /未授权工具/);
+  cut.off();
   off();
   assert.ok(names(agent).includes('bash'));
 });

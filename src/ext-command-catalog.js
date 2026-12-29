@@ -7,6 +7,7 @@ const key = (target, name) => `${target}:${name}`;
 /** 每批独立分配。原名只可由首个声明者领取，备选名不能占用任何声明或内核名。 */
 class CatalogAllocator {
     originals;
+    releasedNames;
     occupied;
     released;
     rejected = [];
@@ -14,23 +15,41 @@ class CatalogAllocator {
     constructor(commands, released = new Set()) {
         this.released = released;
         this.originals = new Set();
+        this.releasedNames = new Set();
         for (const c of commands) {
-            if (!released.has(c))
-                this.originals.add(c.name);
+            const bucket = released.has(c) ? this.releasedNames : this.originals;
+            bucket.add(c.name);
             for (const alias of c.aliases)
-                this.originals.add(alias);
+                bucket.add(alias);
         }
+        // 同名的未停用声明优先占住原名，停用声明只保留无人声明的那部分。
+        for (const name of this.originals)
+            this.releasedNames.delete(name);
         this.occupied = new Set([...this.originals, ...RESERVED_COMMAND_NAMES]);
-        RESERVED_COMMAND_NAMES.forEach(name => this.originals.delete(name));
+        RESERVED_COMMAND_NAMES.forEach(name => {
+            this.originals.delete(name);
+            this.releasedNames.delete(name);
+        });
+    }
+    takeOriginal(original) {
+        const fromOriginals = this.originals.delete(original);
+        const fromReleased = this.releasedNames.delete(original);
+        if (!fromOriginals && !fromReleased)
+            return false;
+        this.occupied.add(original);
+        return true;
+    }
+    blocked(wire) {
+        return [this.occupied, this.originals, this.releasedNames].some(set => set.has(wire));
     }
     claim(plugin, original, allowOriginal = true) {
-        if (allowOriginal && this.originals.delete(original))
+        if (allowOriginal && this.takeOriginal(original))
             return { original, wire: original };
         // 按码点截断，保留数字后缀的位置。
         const base = [...`${plugin.slice(0, 8)}-${original}`];
         for (const suffix of SUFFIXES) {
             const wire = base.slice(0, 16 - suffix.length).join('') + suffix;
-            if (this.occupied.has(wire))
+            if (this.blocked(wire))
                 continue;
             this.occupied.add(wire);
             return { original, wire };
@@ -56,11 +75,25 @@ class CatalogAllocator {
         const commands = group.commands.map(cmd => this.assign(cmd, owner)).filter(Boolean);
         return { ...group, commands };
     }
-    /** 分配按 id 排序，输出仍保留声明顺序。同一对象重复出现时沿用最后一次分配。 */
+    /** 分配按 id 排序，输出仍保留声明顺序。同一对象重复出现时沿用最后一次分配。
+     *  未停用命令先分，停用命令的别名不会抢在别人前面占名。 */
     assignExtensions(extensions) {
         const planned = new Map();
-        for (const ext of [...extensions].sort(compareIds)) {
-            planned.set(ext, this.assignGroup(ext, { plugin: ext.id, target: `ext:${ext.id}` }));
+        const sorted = [...extensions].sort(compareIds);
+        const slots = sorted.map(ext => {
+            const owner = { plugin: ext.id, target: `ext:${ext.id}` };
+            const results = ext.commands.map(cmd => this.released.has(cmd) ? undefined : this.assign(cmd, owner));
+            return { ext, owner, results };
+        });
+        for (const slot of slots) {
+            const pending = slot.ext.commands
+                .map((cmd, i) => ({ cmd, i }))
+                .filter(({ cmd }) => this.released.has(cmd));
+            for (const { cmd, i } of pending)
+                slot.results[i] = this.assign(cmd, slot.owner);
+        }
+        for (const slot of slots) {
+            planned.set(slot.ext, { ...slot.ext, commands: slot.results.filter(Boolean) });
         }
         return extensions.map(ext => planned.get(ext));
     }

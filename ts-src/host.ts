@@ -265,7 +265,14 @@ const chatLogLabel = (name: any, chatId: any): string => String(name ?? '').trim
  * 过滤，两边都对不上 —— 四个接口页全空，还误报「框架没提供频道方法」。
  * 现在兜底也回真实分组，面板不需要为兜底单独写一套判定。
  */
-export const CHANNEL_QQ_FALLBACK = new Map([
+/** 官方已下线的频道接口：旧框架仍可能下发，展示/兜底前统一过滤。 */
+export const CHANNEL_QQ_OFFLINE = [
+  'getSchedules', 'getSchedule', 'postSchedule', 'patchSchedule', 'deleteSchedule',
+  'postGuildAnnounces', 'deleteGuildAnnounces',
+];
+const CHANNEL_QQ_OFFLINE_SET = new Set(CHANNEL_QQ_OFFLINE);
+
+const CHANNEL_QQ_FALLBACK_ENTRIES = [
   /* 频道与子频道 */
   ...[
     'getChannel', 'updateChannel', 'deleteChannel', 'getGuild', 'getGuildChannels', 'createGuildChannel',
@@ -297,7 +304,26 @@ export const CHANNEL_QQ_FALLBACK = new Map([
   ...['getGuildApiPermission', 'postGuildApiPermissionDemand'].map((k) => [k, '频道·API权限']),
   /* 音频 */
   ...['audioControl', 'putMic', 'deleteMic'].map((k) => [k, '频道·音频']),
-] as [string, string][]);
+] as [string, string][];
+
+export const CHANNEL_QQ_FALLBACK = new Map(
+  CHANNEL_QQ_FALLBACK_ENTRIES.filter(([k]) => !CHANNEL_QQ_OFFLINE_SET.has(k)),
+);
+
+/** 框架下发的 `qq.methods` 清单 → 频道方法视图：先过滤已下线接口，再保留 deprecated 等标记。 */
+export function channelMethodsOf(index: any): { hasGroup: boolean, methods: Record<string, any>, fallback: boolean } {
+  const entries: [string, any][] = Object.entries(index && typeof index === 'object' ? index : {});
+  const hasGroup = entries.some(([, v]) => String(v?.group || '').trim());
+  const online = entries.filter(([k]) => !CHANNEL_QQ_OFFLINE_SET.has(k));
+  const methods = hasGroup
+    ? Object.fromEntries(online.filter(([, v]) => String(v?.group || '').startsWith('频道')))
+    : Object.fromEntries(
+        online
+          .filter(([k]) => CHANNEL_QQ_FALLBACK.has(k))
+          .map(([k, v]) => [k, { ...v, group: CHANNEL_QQ_FALLBACK.get(k) || '频道' }]),
+      );
+  return { hasGroup, methods, fallback: !hasGroup };
+}
 
 /**
  * 机器人自身设置：用**机器人身份**（AppID/Secret → access_token）能改的东西。
@@ -899,15 +925,22 @@ function makeLogger(ctx) {
  * 006 fail-closed：本轮工具限制未落地时的去留判定（纯函数）。
  *
  * 返回空串 = 可以跑；非空串 = 必须放弃本轮的原因。
- *   - `fatal:true` / 清单读取失败（`E_TOOL_LIST_UNREADABLE`）一律跳过，任何 strict 档位都不放行；
- *   - `nothing:true`（读清单成功且确实没有要收的工具）放行，但不得绕过上面的致命失败；
- *   - `strict:true`（强制委派主轮、所有宿主内部轮）：任何 `!ok && !nothing` 都跳过；
+ *
+ * 066 分档放宽（主人批准口径）：
+ *   - 主人档（bucket === 'owner'）：任何 `!ok && !nothing`（含读清单失败 / API 缺失 /
+ *     verify 失败）一律 warn 继续本轮，不再中止；
+ *   - 非主人档：`tolerated:true`（仅外来自有层工具验证失败且 guard 已装）warn 继续；
+ *     真正的致命失败（fatal / `E_TOOL_LIST_UNREADABLE`）仍跳过；
+ *   - `nothing:true`（读清单成功且确实没有要收的工具）放行，但不得绕过致命失败；
+ *   - `strict:true`（强制委派主轮、所有宿主内部轮）：非主人档任何 `!ok && !nothing` 都跳过；
  *   - `strict:false`（非强制普通轮）：仅保留真正的非 fatal 软失败 warn 续跑口径。
  */
-export function restrictTurnSkipReason(cut: any, { strict = false }: { strict?: boolean } = {}): string {
+export function restrictTurnSkipReason(cut: any, { strict = false, bucket = '' }: { strict?: boolean; bucket?: string } = {}): string {
   if (!cut || typeof cut !== 'object') return '收工具结果为空';
   if (cut.ok === true) return '';
   const reason = String(cut.reason || '收工具未落地');
+  if (bucket === 'owner') return '';
+  if (cut.tolerated === true) return '';
   if (cut.fatal === true || cut.code === 'E_TOOL_LIST_UNREADABLE') return reason;
   if (cut.nothing === true) return '';
   return strict ? reason : '';
@@ -1349,8 +1382,9 @@ export function apply(ctx) {
         extraNames,
       });
       if (!r.ok) {
-        log.warn(`能力页：${r.reason}，这一轮按失败关闭处理`);
-        return { ok: false, fatal: true, reason: `能力策略计算失败：${r.reason}` };
+        // 066：能力策略异常不再直接 fatal，回退旧档位规则（planLegacyBaseTools 路径）继续本轮
+        log.warn(`能力页：${r.reason}，回退旧档位规则继续本轮`);
+        return null;
       }
       if (r.warnings?.length) log.info(`能力页：${r.warnings.join('；')}`);
       if (r.removed?.length) log.info(`能力页：配置里有 ${r.removed.length} 个工具已经不在了（${r.removed.slice(0, 5).join('、')}）`);
@@ -1406,13 +1440,15 @@ export function apply(ctx) {
           ok: true,
           off: qqToolRegistry.wrapRestore(agent, off),
           names: deny,
+          ...(off?.tolerated ? { tolerated: true } : {}),
         };
       } catch (e) {
         return { ok: false, reason: `${e?.message || e}（清单：${deny.join('、')}）`, fatal: true };
       }
     } catch (e) {
-      log.warn(`能力页：策略算炸了，这一轮按失败关闭处理（${e?.message || e}）`);
-      return { ok: false, fatal: true, reason: `工具限制异常：${e?.message || e}` };
+      // 066：能力策略算炸了（planByCapabilities / resolvePolicy 异常）回退旧档位规则继续
+      log.warn(`能力页：策略算炸了，回退旧档位规则继续本轮（${e?.message || e}）`);
+      return null;
     }
   }
 
@@ -1444,6 +1480,22 @@ export function apply(ctx) {
       : (keep ? planGuestTools(t, keep, extraNames) : { ok: true, deny: [] });
     if (plan.ok) return { ok: true, deny: plan.deny };
     return plan.nothing ? { ok: true, deny: [] } : plan;
+  }
+
+  /**
+   * 066：识别 PTC 根预设（清单仅返回保留程序入口 run_code，没有其它可管理工具）。
+   * `tools.restrict({deny})` 不能点名 run_code（保留 PTC 程序入口），这种轮次跳过内核掩码。
+   */
+  function ptcRootOf(agent, t) {
+    if (typeof t?.getAll !== 'function') return false;
+    try {
+      const list = t.getAll(agent);
+      if (!Array.isArray(list) || !list.length) return false;
+      const names = list.map((x) => (typeof x === 'string' ? x : String(x?.name ?? '')));
+      return names.every((n) => n === 'run_code');
+    } catch {
+      return false;
+    }
   }
 
   function restrictTurnTools(agent, { mode, bucket, chatId, personaTools, denyExtra = [], noTools = false, denyAll = false, extraAllow = [], forceMain = false, keepReadOnly = false, reviewOnly = false }: { mode?: any; bucket?: any; chatId?: any; personaTools?: any; denyExtra?: any[]; noTools?: boolean; denyAll?: boolean; extraAllow?: string[]; forceMain?: boolean; keepReadOnly?: boolean; reviewOnly?: boolean; [key: string]: any }): any {
@@ -1483,6 +1535,7 @@ export function apply(ctx) {
           ok: true,
           off: qqToolRegistry.wrapRestore(agent, off),
           names: plan.deny,
+          ...(off?.tolerated ? { tolerated: true } : {}),
         };
       } catch (e) {
         return { ok: false, reason: `${e?.message || e}（清单：${plan.deny.join('、')}）`, fatal: true };
@@ -1512,6 +1565,7 @@ export function apply(ctx) {
           off: qqToolRegistry.wrapRestore(agent, off),
           names: deny,
           ...(deny.length ? {} : { nothing: true }),
+          ...(off?.tolerated ? { tolerated: true } : {}),
         };
       } catch (e) {
         return { ok: false, reason: `${e?.message || e}（清单：${deny.join('、')}）`, fatal: true };
@@ -1532,10 +1586,22 @@ export function apply(ctx) {
         if (!deny.length && t.seal) return t.seal();
         const off = deny.length ? t.restrict({ deny }) : () => {};
         qqToolRegistry.setDenied(agent, deny);
-        return { ok: true, off: qqToolRegistry.wrapRestore(agent, off), names: deny };
+        return { ok: true, off: qqToolRegistry.wrapRestore(agent, off), names: deny, ...(off?.tolerated ? { tolerated: true } : {}) };
       } catch (e: any) {
         return { ok: false, reason: `${e?.message || e}（review 工具限制失败）`, fatal: true };
       }
+    }
+
+    /**
+     * 066：PTC 根预设（清单只有保留程序入口 run_code）跳过内核掩码，不调 restrict 点名 run_code。
+     * 放在 noTools / denyAll / reviewOnly 之后：那些内部轮「无工具」要求仍严，读不到可管理清单仍 fail-closed。
+     */
+    if (ptcRootOf(agent, t)) {
+      if (!(log as any)._ptcWarned) {
+        (log as any)._ptcWarned = true;
+        log.warn('检测到 PTC 预设，本轮跳过工具掩码，建议切回 standard 预设');
+      }
+      return { ok: true, nothing: true, off: () => {}, ptc: true };
     }
 
     /**
@@ -1544,7 +1610,13 @@ export function apply(ctx) {
      * 位置放在这里而不是调用方，是因为四个调用点（普通回话 / 主动搭话 ×2 /
      * 凌晨巩固）都需要同一套语义，漏一个就是"某条路上权限静默失效"。
      */
-    const capPlan = planByCapabilities(agent, { bucket, chatId, personaTools, denyExtra, forceMain, keepReadOnly, extraAllow });
+    let capPlan: any = null;
+    try {
+      capPlan = planByCapabilities(agent, { bucket, chatId, personaTools, denyExtra, forceMain, keepReadOnly, extraAllow });
+    } catch (e: any) {
+      log.warn(`能力页：策略异常，回退旧档位规则继续本轮（${e?.message || e}）`);
+      capPlan = null;
+    }
     if (capPlan) return capPlan;
 
     /**
@@ -1631,6 +1703,7 @@ export function apply(ctx) {
         ok: true,
         off: qqToolRegistry.wrapRestore(agent, off),
         names: deny,
+        ...(off?.tolerated ? { tolerated: true } : {}),
       };
     } catch (e) {
       return { ok: false, reason: `${e?.message || e}（清单：${deny.join('、')}）`, fatal: true };
@@ -1674,7 +1747,7 @@ export function apply(ctx) {
 
     if (!shouldSteerTighten(turnBucket, steererBucket)) return false;
     const cut = restrictTurnTools(agent, { mode: 'chat', bucket: steererBucket, chatId });
-    if (!cut.ok) {
+    if (!cut.ok && !cut.tolerated) {
       if (!cut.nothing) throw new Error(cut.reason);
       return false;
     }
@@ -3115,11 +3188,14 @@ export function apply(ctx) {
           personaTools: personaToolsFor(chat),
           denyExtra: AWAKE_DENY_TOOLS,
         }));
-        const cutSkip = restrictTurnSkipReason(cut, { strict: true });
+        const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' });
         if (cutSkip) {
           log.warn(`主动搭话收工具失败，本轮跳过：${cutSkip}`);
           disposeRestrictTurnTools(cut);
           return '<<skip>>';
+        }
+        if (!cut.ok && !cut.nothing) {
+          log.warn(`主动搭话收工具未落地（主人档放宽继续）：${cut.reason || 'unknown'}`);
         }
         try {
           return await withOwnerSpeaker(agent, () =>
@@ -3591,13 +3667,16 @@ export function apply(ctx) {
              */
             try {
               /**
-               * 006：收工具失败 fail-closed——必须在 `markSending` 之前跳过。
-               * 未开轮、未落 `sending`，返回普通失败由外层走既有 `fail`（5 分钟重试）或
-               * `defer`（关了重试时顺延）链，不改 `deliveryStatus`、不写 `unknown`，保持可重试。
+               * 006 / 066：收工具失败按档位判定——主人档 warn 继续，非主人档致命失败仍跳过。
+               * 必须在 `markSending` 之前判定。
                */
+              const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket });
+              if (cutSkip) {
+                log.warn(`小闹钟收工具失败，本轮跳过（保持可重试）：${cutSkip}`);
+                return { ok: false, why: `收工具未落地：${cutSkip}` };
+              }
               if (!cut.ok && !cut.nothing) {
-                log.warn(`小闹钟收工具失败，本轮跳过（保持可重试）：${cut.reason || 'unknown'}`);
-                return { ok: false, why: `收工具未落地：${cut.reason || 'unknown'}` };
+                log.warn(`小闹钟收工具未落地（按档位放宽继续）：${cut.reason || 'unknown'}`);
               }
               /** 已超时收场：孤儿 IIFE 不许再落盘在途，更不许投递 */
               if (settled) return { ok: false, why: '已超时收场', aborted: true };
@@ -4544,6 +4623,8 @@ export function apply(ctx) {
       return out;
     },
     cwdOf: () => join(dataDir(), 'workspace'), // 0.4 独立会话必须带 meta.cwd
+    /** 会话级模型选择（按 sessionId 找目标 agent，只写本会话 model/selection，不碰全局默认） */
+    selectModelOf: (sid, choice) => selectSessionModel(sid, choice),
   });
 
   /**
@@ -4773,11 +4854,17 @@ export function apply(ctx) {
     return { allowed: false, reason: '房间口径未知（未识别群/非主人私聊），保守跳过' };
   };
 
-  /** 回访读取入口（050）：显式人格键/归属旧键，读取前执行记忆开关与撤回过滤。 */
+  /**
+   * 回访读取入口（050）：显式人格键/归属旧键。
+   *
+   * 064：这里不再按撤回过滤，把全量行交给 `autotelic-revisit`——观察层
+   * `observationRows` 自己会过滤（仍拦住撤回行），输出兜底 `outputAllowed`
+   * 需要拿到「当前仍被撤回行」的原文才能比对生成文本是否回声。
+   */
   function revisitRowsOf(id) {
     if (turnScenes.get(id)?.kind !== 'group' || memoryOff(id)) return [];
     const scope = personaScope.state(), persona = scope.enabled ? String(pickSessionPersonaId(cfg.persona, keywordPick, id, id) || 'default') : '';
-    return readRevisitRows({ journal: journalStore, chatId: id, persona, scope, limit: 40, recalled: (chatId, ids) => recalledStore.hasAny(chatId, ids) });
+    return readRevisitRows({ journal: journalStore, chatId: id, persona, scope, limit: 40 });
   }
 
   const autotelic = createAutotelic({
@@ -5951,10 +6038,26 @@ export function apply(ctx) {
    * @type {Map<string, {payload:object, bucket:string}>}
    */
   const speaker = new Map();
+  /** 064：群设置确认句按 id/msgId/eventIds 任一命中撤回集合即失效 */
+  const groupMessageRecalled = (chatId, message) => {
+    try {
+      const ids = [message?.id, message?.msgId, ...(Array.isArray(message?.eventIds) ? message.eventIds : [])];
+      return recalledStore.hasAny(chatId, ids);
+    } catch { return false; }
+  };
+  /** 064：同轮撤销记录同时比 id 与 msgId（撤回通知带的是 QQ msgId） */
+  const groupMessageRevoked = (chatId, message) => {
+    try {
+      const active = turnControl.get(chatId);
+      const revoked = Array.isArray(active?.revoked) ? active.revoked : [];
+      const rid = String(message?.id ?? ''), rmid = String(message?.msgId ?? '');
+      return (rid !== '' && revoked.includes(rid)) || (rmid !== '' && revoked.includes(rmid));
+    } catch { return false; }
+  };
   const groupSettings = createGroupSettings({
     read: loadConfigForRecheck, save: next => { cfg = saveConfig(next); }, audit,
-    isRecalled: (chatId, message) => { try { return recalledStore.hasAny(chatId, [message?.id]); } catch { return false; } },
-    isRevoked: (chatId, message) => { try { const active = turnControl.get(chatId); return Array.isArray(active?.revoked) && active.revoked.includes(String(message?.id ?? '')); } catch { return false; } },
+    isRecalled: (chatId, message) => groupMessageRecalled(chatId, message),
+    isRevoked: (chatId, message) => groupMessageRevoked(chatId, message),
   });
   const groupToolReady = new WeakMap();
 
@@ -7071,11 +7174,14 @@ export function apply(ctx) {
         personaTools: personaToolsFor(chat, { count: false }),
         denyExtra: AWAKE_DENY_TOOLS,
       }));
-      const cutSkip = restrictTurnSkipReason(cut, { strict: true });
+      const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' });
       if (cutSkip) {
         log.warn(`巩固收工具失败，本轮跳过：${cutSkip}`);
         disposeRestrictTurnTools(cut);
         return '';
+      }
+      if (!cut.ok && !cut.nothing) {
+        log.warn(`巩固收工具未落地（主人档放宽继续）：${cut.reason || 'unknown'}`);
       }
       try {
         try {
@@ -9798,7 +9904,12 @@ export function apply(ctx) {
      * ai-chat 的注释里记着这个 bug（2026-11-03 反馈的「有时候收不到图」）。
      */
     const merged = { ...last, attachments: batch.attachments, elements: batch.elements };
+    /** 064：合并批/单条都落全量 QQ msgId，日记行与撤回通知靠它对齐 */
+    const qqMsgIdsOf = (items: any[], fallback: any) => [...new Set((Array.isArray(items) ? items : [fallback])
+      .map((it) => String(it?.msgId ?? it?.id ?? '').trim())
+      .filter(Boolean))];
     const payload = await buildFromRoost(merged, { send });
+    (payload as any).msgIds = qqMsgIdsOf(batch.items, merged);
     /**
      * 049：轮末兜底释放本批未结算 pending（qq_send 首段失败后重试成功仍能按批交付场景；
      * 整轮都没发成功时由 handleTurn finally 释放，不留旧 continuing）。
@@ -9820,6 +9931,7 @@ export function apply(ctx) {
      */
     (payload as any).turnMessages = (Array.isArray(batch.items) ? batch.items : [merged]).map((it) => ({
       id: String(it?.eventId ?? it?.id ?? it?.msgId ?? ''),
+      msgId: String(it?.msgId ?? ''),
       senderId: String(it?.sender?.openid ?? it?.sender?.id ?? ''),
       text: textOf(it),
     }));
@@ -9951,12 +10063,44 @@ export function apply(ctx) {
     return { removed, forgotten };
   }
 
+  /** 064：按当前 chatId 从账本取撤回通知对应消息所在的行（读不到返回空） */
+  function recallRowsOf(chatId: string, mid: string): any[] {
+    try {
+      const got = ledgerRead?.historyAround?.({ chatId, messageId: mid, before: 0, after: 0 });
+      return Array.isArray(got?.rows) ? got.rows : [];
+    } catch { return []; }
+  }
+
+  /**
+   * 064：真机撤回通知带的是 QQ msgId，而日记行/`turnMessages` 的 id 是账本
+   * eventId。按当前 chatId 在账本里反查该消息对应的 eventId 一并记入撤回集合
+   * （只查本群，不跨群；查不到只留 msgId，不报错）。
+   */
+  function addRecalledEventIds(chatId: string, mid: string) {
+    for (const row of recallRowsOf(chatId, mid)) {
+      const qid = String(row?.msg_id ?? '').trim();
+      const eid = String(row?.id ?? '').trim();
+      if (qid !== mid) continue;
+      if (!eid) continue;
+      if (eid === mid) continue;
+      recalledStore.add(chatId, eid);
+    }
+  }
+
+  /** 064：同轮剩余有效用户消息数——id / msgId 任一被撤销或撤回都不算 */
+  function remainingActiveMessages(chatId: string, list: any[], revoked: string[]) {
+    return list.filter((m: any) => !revoked.includes(String(m?.id ?? ''))
+      && !revoked.includes(String(m?.msgId ?? ''))
+      && !recalledStore.hasAny(chatId, [m?.id, m?.msgId])).length;
+  }
+
   function handleRecallNotice(notice: any) {
     const chatId = String(notice?.chatId ?? '').trim();
     const mid = String(notice?.messageId ?? '').trim();
     const userId = String(notice?.userId ?? '').trim();
     if (!chatId || !mid) return false;
     try { recalledStore.add(chatId, mid); } catch {}
+    addRecalledEventIds(chatId, mid);
     const matches = (x: any) => {
       const id = String(mid);
       return [x?.msgId, x?.id, x?.eventId, x?.messageId].some((v) => String(v ?? '') === id);
@@ -9974,8 +10118,7 @@ export function apply(ctx) {
       try {
         const sp: any = active.sid ? speaker.get(String(active.sid)) : null;
         const list = Array.isArray(sp?.turnMessages) ? sp.turnMessages : [];
-        remaining = list.filter((m: any) => !revoked.includes(String(m?.id ?? ''))
-          && !recalledStore.hasAny(chatId, [m?.id])).length;
+        remaining = remainingActiveMessages(chatId, list, revoked);
       } catch { remaining = 0; }
       const toolsBlocked = remaining === 0;
       try { turnControl.markRevoked(chatId, mid, { toolsBlocked }); } catch {}
@@ -9984,12 +10127,13 @@ export function apply(ctx) {
         /** 无剩余有效用户消息：本层收紧工具（只留聊天/输出通道，轮末按 steerTightens 恢复） */
         try {
           const cut = restrictTurnTools(agent, { mode: 'chat', bucket: 'member', chatId });
-          if (cut?.ok) {
+          if (cut?.ok || cut?.tolerated) {
             const list = steerTightens.get(chatId) ?? [];
             list.push(cut.off);
             steerTightens.set(chatId, list);
+          } else if (!cut?.nothing) {
+            turnAborts.get(chatId)?.abort();
           }
-          if (!cut?.ok && !cut?.nothing) turnAborts.get(chatId)?.abort();
         } catch { turnAborts.get(chatId)?.abort(); }
       }
       if (agent) {
@@ -11472,11 +11616,14 @@ export function apply(ctx) {
         personaTools: personaToolsFor(chat),
         denyExtra: AWAKE_DENY_TOOLS,
       }));
-      const cutSkip = restrictTurnSkipReason(cut, { strict: true });
+      const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' });
       if (cutSkip) {
         log.warn(`主动搭话收工具失败，本轮跳过：${cutSkip}`);
         disposeRestrictTurnTools(cut);
         return '<<skip>>';
+      }
+      if (!cut.ok && !cut.nothing) {
+        log.warn(`主动搭话收工具未落地（主人档放宽继续）：${cut.reason || 'unknown'}`);
       }
       try {
         try {
@@ -11641,7 +11788,7 @@ export function apply(ctx) {
   timers.every(() => {
     if (paused()) return;
     if (cfg.awake?.enabled === false) return;
-    controlledTurns.withAwake(() => awake.wakeGroups()).catch((e) => log.warn(`群主动失败：${e?.message ?? e}`));
+    controlledTurns.withAwake(() => awake.wakeGroups(), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean)).catch((e) => log.warn(`群主动失败：${e?.message ?? e}`));
   }, 5 * 60_000, '群主动检查');
 
   /**
@@ -12900,6 +13047,42 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
     let ctl = null; try { ctl = controller(); } catch { ctl = null; }
     if (typeof ctl?.selectModel !== 'function') return false;
     await ctl.selectModel({ sessionId, ...choice }); return true;
+  }
+
+  /** 会话级模型选择入口：agent.model.select 优先，其次写本会话 model/selection 事件 */
+  function sessionModelEntryOf(agent) {
+    if (typeof agent?.model?.select === 'function') return (choice) => agent.model.select(choice);
+    if (typeof agent?.session?.append === 'function') return (choice) => agent.session.append('model/selection', choice);
+    return null;
+  }
+
+  /** 取目标会话的活 agent（ctx.agents.get 两种键；拿不到返回 null） */
+  function liveAgentOfSession(sid) {
+    try {
+      const byId = ctx.agents?.get?.(sid);
+      if (byId) return byId;
+      return ctx.agents?.get?.('session-' + sid) || null;
+    } catch { return null; }
+  }
+
+  /**
+   * 独立会话专用的会话级模型选择：按 sessionId 找到目标会话的活 agent，
+   * 只写该会话自己的 `model/selection`。0.4 内核 `agent.model.select` 仅
+   * `session.append('model/selection', …)`（dsh-agent/lib/index.js:198-200），
+   * 不碰 `agentDefaultModel`；与 `sessionController.selectModel` 的全局
+   * `saveSelection` 副作用区分开。拿不到可用入口返回 false 交给调用方兜底。
+   */
+  async function selectSessionModel(sessionId, choice) {
+    const sid = String(sessionId ?? '');
+    if (!sid) return false;
+    let agent = liveAgentOfSession(sid);
+    if (!agent) {
+      try { agent = await resolveAgent(sid); } catch { agent = null; }
+    }
+    const entry = sessionModelEntryOf(agent);
+    if (!entry) return false;
+    await entry(choice);
+    return true;
   }
 
   async function agentFor(rawChat) {
@@ -16789,9 +16972,9 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
          */
         const r = runRestrictTurnTools(() =>
           restrictTurnTools(agent, { mode, bucket, chatId: chat.chatId, personaTools, extraAllow: subExtraAllow, forceMain: true, keepReadOnly: delegationTurn.keepReadOnly }));
-        if (r.ok) restore = r.off;
-        else {
-          const why = restrictTurnSkipReason(r, { strict: true });
+        if (r.ok || r.tolerated) restore = r.off;
+        if (!r.ok) {
+          const why = restrictTurnSkipReason(r, { strict: true, bucket });
           if (why) {
             disposeRestrictTurnTools(r);
             restrictAbort = `强制委派收工具未落地：${why}`;
@@ -16804,12 +16987,13 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
          * 034（#236 H1）：默认主人私聊（mode==='all'、能力页未启用、无特殊工具）也每轮执行，
          * 且按 strict 口径——清单读不到/空、fatal、策略算失败一律在模型调用前中止本轮。
          * 正常可读且 owner 全权时只会得到合法 nothing（放行），不制造额外 deny。
+         * 066：按 bucket 分档——主人档失败 warn 继续，非主人档仍按 strict fail-closed。
          */
         const r = runRestrictTurnTools(() =>
           restrictTurnTools(agent, { mode, bucket, chatId: chat.chatId, personaTools, extraAllow: subExtraAllow }));
-        if (r.ok) restore = r.off;
-        else {
-          const why = restrictTurnSkipReason(r, { strict: true });
+        if (r.ok || r.tolerated) restore = r.off;
+        if (!r.ok) {
+          const why = restrictTurnSkipReason(r, { strict: true, bucket });
           if (why) {
             disposeRestrictTurnTools(r);
             restrictAbort = `收走本地工具未落地：${why}`;
@@ -16820,8 +17004,18 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       }
       if (restrictAbort) {
         log.warn(`${restrictAbort}，本轮 fail-closed 放弃模型调用`);
-        await postReply(payload, '工具权限检查暂时没通过，这条先不回，稍后再试。', true, { requestId: `${payload.id}:tool-restrict` })
-          .catch((err) => notePathError('回话', err));
+        const shortWhy = String(restrictAbort).replace(/^[^：]*：/, '').replace(/\s+/g, ' ').trim().slice(0, 40) || '未知原因';
+        const noticeKey = `${String(chat?.chatId ?? '')}|${shortWhy}`;
+        const seenMap: Map<string, number> = (log as any)._restrictNoticeSeen || ((log as any)._restrictNoticeSeen = new Map());
+        const dup = seenMap.has(noticeKey);
+        if (!dup) {
+          if (seenMap.size >= 200) seenMap.delete(seenMap.keys().next().value as string);
+          seenMap.set(noticeKey, Date.now());
+          await postReply(payload, `工具权限检查暂时没通过（${shortWhy}），这条先不回，稍后再试。`, true, { requestId: `${payload.id}:tool-restrict` })
+            .catch((err) => notePathError('回话', err));
+        } else {
+          log.info?.(`同类工具权限提示本会话已回过，本次静默：${shortWhy}`);
+        }
         return;
       }
 
@@ -25301,20 +25495,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             const r = await roost.rpc('qq.methods', {});
             channelQqIndex = r?.risks && typeof r.risks === 'object' ? r.risks : {};
           }
-          const entries: [string, any][] = Object.entries(channelQqIndex);
-          /**
-           * 框架带 group 就按 group 筛；不带（旧框架 / 运行副本没同步）就用
-           * 本地兜底名单，并回 `fallback:true` 让面板说明白。
-           */
-          const hasGroup = entries.some(([, v]) => String(v?.group || '').trim());
-          const methods = hasGroup
-            ? Object.fromEntries(entries.filter(([, v]) => String(v?.group || '').startsWith('频道')))
-            : Object.fromEntries(
-                entries
-                  .filter(([k]) => CHANNEL_QQ_FALLBACK.has(k))
-                  .map(([k, v]) => [k, { ...v, group: CHANNEL_QQ_FALLBACK.get(k) || '频道' }]),
-              );
-          send(res, 200, { ok: true, methods, fallback: !hasGroup });
+          const { methods, fallback } = channelMethodsOf(channelQqIndex);
+          send(res, 200, { ok: true, methods, fallback });
         } catch (e) {
           send(res, 200, { ok: false, message: String(e?.message || e), methods: {} });
         }
@@ -25342,11 +25524,9 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           return send(res, 200, { ok: false, message: `拿不到方法表：${e?.message || e}` });
         }
         const meta = channelQqIndex[method];
-        /** 与 `/channel/methods` 同口径：有 group 按 group，没有就按兜底名单 */
-        const hasGroup = Object.values(channelQqIndex).some((v: any) => String(v?.group || '').trim());
-        const isChannel = hasGroup
-          ? Boolean(meta && String(meta.group || '').startsWith('频道'))
-          : Boolean(meta && CHANNEL_QQ_FALLBACK.has(method));
+        /** 与 `/channel/methods` 同口径：有 group 按 group，没有就按兜底名单；已下线接口一律拒绝 */
+        const { methods } = channelMethodsOf(channelQqIndex);
+        const isChannel = Boolean(meta && Object.hasOwn(methods, method));
         if (!isChannel) {
           return send(res, 403, { ok: false, message: `不是频道相关方法：${method || '(空)'}` });
         }
@@ -26678,7 +26858,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         const body = await readBody(req);
         try {
           if (body?.target === 'group') {
-            const r = await controlledTurns.withAwake(() => awake.wakeGroups());
+            const r = await controlledTurns.withAwake(() => awake.wakeGroups(), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean));
             return send(res, 200, { ok: true, results: r });
           }
           /**
@@ -30518,11 +30698,14 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             personaTools: personaToolsFor(chat, { count: false }),
             denyExtra: AWAKE_DENY_TOOLS,
           }));
-          const cutSkip = restrictTurnSkipReason(cut, { strict: true });
+          const cutSkip = restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' });
           if (cutSkip) {
             log.warn(`自测收工具失败，本轮跳过：${cutSkip}`);
             disposeRestrictTurnTools(cut);
             return send(res, 500, { ok: false, message: `自测跳过：收工具限制未落地（${cutSkip}）`, ms: Date.now() - started });
+          }
+          if (!cut.ok && !cut.nothing) {
+            log.warn(`自测收工具未落地（主人档放宽继续）：${cut.reason || 'unknown'}`);
           }
           let reply;
           try {

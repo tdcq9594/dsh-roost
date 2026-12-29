@@ -194,6 +194,7 @@ function runHandleTurnSlice({ forced = false, capEnabled = false, mode = 'all', 
   const slice = src.slice(start, end);
   const posts = [];
   const calls = [];
+  const warns = [];
   const sim = { runs: 0 };
   const sandbox = {
     delegationTurn: { forced, keepReadOnly: false },
@@ -213,16 +214,16 @@ function runHandleTurnSlice({ forced = false, capEnabled = false, mode = 'all', 
     postReply: async (payload, text) => { posts.push(text); return { ok: true }; },
     notePathError: () => {},
     payload: { id: 'm1' },
-    log: { warn() {}, info() {}, debug() {} },
+    log: { warn: (m) => warns.push(String(m)), info() {}, debug() {} },
   };
   const fn = new Function('sandbox', `with (sandbox) { return (async () => {\n${slice}\nreturn { proceed: true };\n})(); }`);
   return fn(sandbox).then((out) => {
     if (out?.proceed) sim.runs += 1;
-    return { ...out, posts, calls, sim };
+    return { ...out, posts, calls, warns, sim };
   });
 }
 
-test('034-2 默认主人私聊（mode=all、能力页关/开）每轮必调 restrictTurnTools；读失败/抛错在 turns.run 前中止', async () => {
+test('034-2 默认主人私聊（mode=all、能力页关/开）每轮必调 restrictTurnTools；主人档读失败 warn 继续，非主人档仍中止', async () => {
   for (const capEnabled of [false, true]) {
     // 可读全量：走真实 restrictTurnTools，保留全量工具且不中止
     const { restrictTurnTools } = loadRealRestrictFns({ capEnabled });
@@ -237,7 +238,7 @@ test('034-2 默认主人私聊（mode=all、能力页关/开）每轮必调 rest
     assert.equal(ok.posts.length, 0);
     assert.equal(agent.session.id, 's1');
 
-    // 读清单抛错 / 空清单 / 无读取 API：真实 restrictTurnTools 返回 fatal → 中止，不进入 turns.run
+    // 066：主人档读清单抛错 / 空清单 / 无读取 API → warn 继续本轮，不再回「工具权限检查暂时没通过」
     for (const makeBad of [
       () => fakeAgent({ schemas: () => { throw new Error('kernel boom'); } }),
       () => fakeAgent({ schemas: () => [] }),
@@ -248,20 +249,36 @@ test('034-2 默认主人私聊（mode=all、能力页关/开）每轮必调 rest
         capEnabled, mode: 'all', bucket: 'owner', agent: badAgent,
         restrictImpl: (a, opts) => restrictTurnTools(badAgent, opts),
       });
-      assert.equal(badRun.sim.runs, 0, `cap=${capEnabled} 读清单失败不得进入 turns.run`);
-      assert.equal(badRun.posts.length, 1, 'fail-closed 给用户一句提示');
+      assert.equal(badRun.sim.runs, 1, `cap=${capEnabled} 主人档读失败放宽继续本轮`);
+      assert.equal(badRun.posts.length, 0, '主人档不再回权限检查失败提示');
+      assert.ok(badRun.warns.some((w) => w.includes('收走本地工具')), '仍记录 warn 日志');
+    }
+
+    // 非主人档同条件仍 fail-closed：不回话、中止本轮、给一句提示
+    for (const makeBad of [
+      () => fakeAgent({ schemas: () => { throw new Error('kernel boom'); } }),
+      () => fakeAgent({ schemas: () => [] }),
+      () => fakeAgent({}),
+    ]) {
+      const badAgent = makeBad().agent;
+      const badRun = await runHandleTurnSlice({
+        capEnabled, mode: 'chat', bucket: 'member', agent: badAgent,
+        restrictImpl: (a, opts) => restrictTurnTools(badAgent, opts),
+      });
+      assert.equal(badRun.sim.runs, 0, `cap=${capEnabled} 非主人档读清单失败不得进入 turns.run`);
+      assert.equal(badRun.posts.length, 1, '非主人档 fail-closed 给用户一句提示');
       assert.ok(badRun.posts[0].includes('工具权限检查暂时没通过'));
     }
   }
 });
 
-test('034-2 handleTurn 源码契约：非强制分支不再有跳过权限检查的进门条件，且 strict fail-closed', () => {
+test('034-2 handleTurn 源码契约：非强制分支不再有跳过权限检查的进门条件，且按 bucket 分档 strict', () => {
   for (const rel of ['ts-src/host.ts', 'src/host.js']) {
     const src = readSrc(rel);
     const seg = src.slice(src.indexOf('async function handleTurn('), src.indexOf('awake.noteUser(', src.indexOf('async function handleTurn(')));
     assert.equal(/else if \(capStore\.enabled\(\) \|\| mode === 'chat'/.test(seg), false, `${rel}：不得保留跳过权限校验的进门条件`);
     assert.match(seg, /}\s*else \{[\s\S]*?restrictTurnTools\(agent, \{ mode, bucket, chatId: chat\.chatId, personaTools, extraAllow: subExtraAllow \}\)/, `${rel}：非强制分支无条件执行`);
-    assert.match(seg, /restrictTurnSkipReason\(r, \{ strict: true \}\)/, `${rel}：非强制分支 strict fail-closed`);
+    assert.match(seg, /restrictTurnSkipReason\(r, \{ strict: true, bucket \}\)/, `${rel}：非强制分支按 bucket 分档 strict`);
   }
 });
 

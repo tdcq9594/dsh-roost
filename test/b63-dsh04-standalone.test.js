@@ -260,6 +260,13 @@ test('0.4：get(id) 抛错时仍尝试 session- 前缀恢复（不跳过旧路�
 
 test('0.4：-v2 已存在但可恢复时复用并返回 reused 标记', async (t) => {
   const dir = tmpHome(t);
+  /**
+   * 065：already exists 的候选 id 只有在能证明属于本逻辑会话（快照映射的
+   * actualSessionId）时才允许复用；先写入 purpose → purpose-v2 的落盘映射。
+   */
+  fs.writeFileSync(join(dir, SESSIONS_FILE), JSON.stringify({
+    sessions: [{ sessionId: 'purpose', actualSessionId: 'purpose-v2', clientId: 'autotelic', sections: [], createdAt: 1 }],
+  }), 'utf8');
   const f = fake04({ oldIds: ['purpose', 'purpose-v2'], resolvable: ['purpose-v2'] });
   const a = createAgentV1({
     dir, agents: f.svc,
