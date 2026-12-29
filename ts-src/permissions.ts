@@ -137,6 +137,23 @@ export const TOOL_LIST_UNREADABLE = 'E_TOOL_LIST_UNREADABLE';
  */
 export const RESERVED_PTC_ENTRY = 'run_code';
 
+/**
+ * 工具限制未落地时的对外错误类别（纯函数）。
+ *
+ * 群回复只展示固定类别，不展示工具名/内部错误/路径；完整原因只进日志。
+ * 接受 `restrictAbort` 文本或带 `code`/`reason` 的对象。
+ */
+export function restrictAbortCategory(cut: any): string {
+  const text = typeof cut === 'string'
+    ? cut
+    : [cut?.code, cut?.reason].filter(Boolean).map(String).join(' ');
+  if (/(^|\b)E_PTC_UNSUPPORTED\b|PTC/i.test(text)) return '当前会话预设暂不支持工具校验';
+  if (
+    /E_TOOL_LIST_UNREADABLE|工具权限不兼容|收工具抛异常|工具限制未生效|工具清单只有保留项|清单读不到|读不到工具清单|收工具结果为空|收工具未落地/.test(text)
+  ) return '工具校验暂不可用';
+  return '工具权限校验未通过';
+}
+
 /** 清单读取失败的计划结果：与「读成功但确实没有可收的」严格区分（后者才是 nothing:true） */
 function unreadablePlanFailure(reason: string): any {
   return { ok: false, fatal: true, code: TOOL_LIST_UNREADABLE, reason };

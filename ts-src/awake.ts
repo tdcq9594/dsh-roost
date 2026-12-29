@@ -592,6 +592,14 @@ export function groupCandidates({ groups = [], authzOf, stateOf, cfg = {}, now =
   return out;
 }
 
+/** 按 onlyIds 过滤群白名单；未传（undefined/null）时保持全量 */
+function filterAwakeGroups(groups: any[], onlyIds: any): any[] {
+  if (onlyIds === undefined || onlyIds === null) return groups;
+  const raw = onlyIds instanceof Set ? [...onlyIds] : (Array.isArray(onlyIds) ? onlyIds : [onlyIds]);
+  const only = new Set(raw.map(id => String(id ?? '').trim()).filter(Boolean));
+  return groups.filter(g => only.has(String(g?.chatId || '').trim()));
+}
+
 /**
  * 觉醒的执行体。
  *
@@ -915,12 +923,13 @@ export function createAwake({
     return { speak: true, text: v.text, kind: opp.kind, why: opp.reason, asked: true };
   }
 
-  /** 群主动的一轮检查：每群单独问，各自决定 */
-  async function wakeGroups() {
+  /** 群主动的一轮检查：每群单独问，各自决定；onlyIds 给定时只处理集合内的群 */
+  async function wakeGroups(onlyIds?: any) {
     const c = cfg();
     if (!c.groups?.length) return [];
+    const groups = filterAwakeGroups(c.groups, onlyIds);
     const cands = groupCandidates({
-      groups: c.groups,
+      groups,
       authzOf,
       stateOf: groupState,
       cfg: c,

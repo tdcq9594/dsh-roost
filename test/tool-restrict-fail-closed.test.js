@@ -21,7 +21,7 @@ import * as hostMod from '../src/host.js';
 import {
   bindToolScope, listToolNames, planPersonaTools, planGuestTools, planNoToolsDeny,
   planDenyAllTools, planDenyTools, guestKeepTools, memberLookAllowed, protectOutputTools, matchPattern,
-  TOOL_LIST_UNREADABLE,
+  TOOL_LIST_UNREADABLE, restrictAbortCategory,
 } from '../src/permissions.js';
 import { resolvePolicy } from '../src/capabilities.js';
 import { SUBSCRIPTION_TOOLS } from '../src/subscription-tools.js';
@@ -117,6 +117,7 @@ function runHandleTurnRestrictSlice({ forced = true, capEnabled = true, mode = '
     }),
     restrictTurnSkipReason: helperOr(hostMod.restrictTurnSkipReason, () => ''),
     disposeRestrictTurnTools: helperOr(hostMod.disposeRestrictTurnTools, (c) => { try { c?.off?.(); } catch {} }),
+    restrictAbortCategory,
     postReply: async (payload, text, done, extra) => { posts.push({ text, done, extra }); return { ok: true }; },
     notePathError: () => {},
     payload: { id: 'msg-1' },
@@ -264,6 +265,7 @@ async function runInternalTurn({ kind, restrictResult, throwOnRestrict = false }
     }),
     restrictTurnSkipReason: helperOr(hostMod.restrictTurnSkipReason, () => ''),
     disposeRestrictTurnTools: helperOr(hostMod.disposeRestrictTurnTools, (c) => { try { c?.off?.(); } catch {} }),
+    restrictAbortCategory,
     log: { warn: (m) => calls.warn.push(String(m)), info() {}, debug() {} },
     send: (res, code, body) => ({ status: code, body }),
     res: {},
@@ -439,6 +441,7 @@ async function runReminderTicks({ restrictSeq, markFail = false, targetChatId = 
       }),
       restrictTurnSkipReason: helperOr(hostMod.restrictTurnSkipReason, () => ''),
       disposeRestrictTurnTools: helperOr(hostMod.disposeRestrictTurnTools, (c) => { try { c?.off?.(); } catch {} }),
+    restrictAbortCategory,
       withSpeaker: async (agent, info, fn) => fn(),
       withVolatileContext: (a, c, t) => t,
       turns: { run: async () => { counts.run += 1; return '到点提醒啦'; } },

@@ -509,7 +509,7 @@ async function withAwake(state, wake, groups) {
         return [];
     free.forEach(id => state.wakingIds.add(id));
     try {
-        return await wake();
+        return await wake(free);
     }
     finally {
         free.forEach(id => state.wakingIds.delete(id));

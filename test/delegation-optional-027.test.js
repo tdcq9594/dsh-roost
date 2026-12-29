@@ -28,6 +28,7 @@ import {
 } from '../src/delegation-tool.js';
 import { TASK_TOOL_DESCRIPTION } from '../src/delegation-model.js';
 import { featureDef } from '../src/features.js';
+import { restrictAbortCategory } from '../src/permissions.js';
 import * as hostMod from '../src/host.js';
 
 const ROOT = new URL('../', import.meta.url);
@@ -158,6 +159,7 @@ function runRestrictBranch({ forced, capEnabled = true, mode = 'all', taskToolsR
     runRestrictTurnTools: hostMod.runRestrictTurnTools,
     restrictTurnSkipReason: hostMod.restrictTurnSkipReason,
     disposeRestrictTurnTools: hostMod.disposeRestrictTurnTools,
+    restrictAbortCategory,
     postReply: async (payload, text) => { posts.push(text); return { ok: true }; },
     notePathError: () => {},
     payload: { id: 'm1' },

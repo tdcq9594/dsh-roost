@@ -40,7 +40,7 @@ import { createAvatarCache } from './avatar-cache.js';
 import { createMediaCache, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES } from './media-cache.js';
 import { createImageRefs } from './image-refs.js';
 import { createLocalFallbackFetcher } from './image-local-fallback.js';
-import { bucketOf, modeFor, describeSpeaker, rulesFor, planGuestTools, planDenyTools, planPersonaTools, planNoToolsDeny, planDenyAllTools, GUEST_KEEP_TOOLS, guestKeepTools, memberLookAllowed, AWAKE_DENY_TOOLS, protectOutputTools, isOwnerSender, shouldSteerTighten, listToolNames, readToolSchemas, bindToolScope, toolRegistrationAgent, turnToolAllowed, matchPattern } from './permissions.js';
+import { bucketOf, modeFor, describeSpeaker, rulesFor, planGuestTools, planDenyTools, planPersonaTools, planNoToolsDeny, planDenyAllTools, GUEST_KEEP_TOOLS, guestKeepTools, memberLookAllowed, AWAKE_DENY_TOOLS, protectOutputTools, isOwnerSender, shouldSteerTighten, listToolNames, readToolSchemas, bindToolScope, toolRegistrationAgent, turnToolAllowed, matchPattern, restrictAbortCategory } from './permissions.js';
 import { createQqToolState, buildOutputPrompt, registeredToolNames } from './qq-tool-state.js';
 import { resolvePolicy, dangerOf, BUCKETS, defaultStore, withExtraPool } from './capabilities.js';
 import { FEATURES, FEATURE_GROUPS, FEATURE_HOME, visibleFeatures, visibleGroups, readFeatures, readSettings, rawFeature, forcedDenyTools, patchForFeature, cannotEnable, featureDef, kindOf, normalizeSetting, isOff, isOn } from './features.js';
@@ -11826,7 +11826,7 @@ export function apply(ctx) {
   timers.every(() => {
     if (paused()) return;
     if (cfg.awake?.enabled === false) return;
-    controlledTurns.withAwake(() => awake.wakeGroups(), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean)).catch((e) => log.warn(`群主动失败：${e?.message ?? e}`));
+    controlledTurns.withAwake((ids) => awake.wakeGroups(ids), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean)).catch((e) => log.warn(`群主动失败：${e?.message ?? e}`));
   }, 5 * 60_000, '群主动检查');
 
   /**
@@ -17042,17 +17042,17 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
       }
       if (restrictAbort) {
         log.warn(`${restrictAbort}，本轮 fail-closed 放弃模型调用`);
-        const shortWhy = String(restrictAbort).replace(/^[^：]*：/, '').replace(/\s+/g, ' ').trim().slice(0, 40) || '未知原因';
-        const noticeKey = `${String(chat?.chatId ?? '')}|${shortWhy}`;
+        const category = restrictAbortCategory(restrictAbort);
+        const noticeKey = `${String(chat?.chatId ?? '')}|${category}`;
         const seenMap: Map<string, number> = (log as any)._restrictNoticeSeen || ((log as any)._restrictNoticeSeen = new Map());
         const dup = seenMap.has(noticeKey);
         if (!dup) {
           if (seenMap.size >= 200) seenMap.delete(seenMap.keys().next().value as string);
           seenMap.set(noticeKey, Date.now());
-          await postReply(payload, `工具权限检查暂时没通过（${shortWhy}），这条先不回，稍后再试。`, true, { requestId: `${payload.id}:tool-restrict` })
+          await postReply(payload, `工具权限检查暂时没通过（${category}），这条先不回，稍后再试。`, true, { requestId: `${payload.id}:tool-restrict` })
             .catch((err) => notePathError('回话', err));
         } else {
-          log.info?.(`同类工具权限提示本会话已回过，本次静默：${shortWhy}`);
+          log.info?.(`同类工具权限提示本会话已回过，本次静默：${category}`);
         }
         return;
       }
@@ -26896,7 +26896,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         const body = await readBody(req);
         try {
           if (body?.target === 'group') {
-            const r = await controlledTurns.withAwake(() => awake.wakeGroups(), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean));
+            const r = await controlledTurns.withAwake((ids) => awake.wakeGroups(ids), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean));
             return send(res, 200, { ok: true, results: r });
           }
           /**

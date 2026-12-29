@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   listToolNames, planDenyTools, planGuestTools, planNoToolsDeny, planDenyAllTools, planPersonaTools,
-  bindToolScope, TOOL_LIST_UNREADABLE,
+  bindToolScope, TOOL_LIST_UNREADABLE, restrictAbortCategory,
 } from '../src/permissions.js';
 import { defaultStore, resolvePolicy, matchPattern } from '../src/capabilities.js';
 import { SUBSCRIPTION_TOOLS } from '../src/subscription-tools.js';
@@ -212,6 +212,7 @@ function runHandleTurnSlice({ forced = false, capEnabled = false, mode = 'all', 
     runRestrictTurnTools: hostMod.runRestrictTurnTools,
     restrictTurnSkipReason: hostMod.restrictTurnSkipReason,
     disposeRestrictTurnTools: hostMod.disposeRestrictTurnTools,
+    restrictAbortCategory,
     postReply: async (payload, text) => { posts.push(text); return { ok: true }; },
     notePathError: () => {},
     payload: { id: 'm1' },

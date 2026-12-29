@@ -293,6 +293,7 @@ async function runAbortSlice({ log, chatId = 'room-1', reason = '清单读不到
     runRestrictTurnTools: hostMod.runRestrictTurnTools,
     restrictTurnSkipReason: hostMod.restrictTurnSkipReason,
     disposeRestrictTurnTools: hostMod.disposeRestrictTurnTools,
+    restrictAbortCategory: permissions.restrictAbortCategory,
     postReply: async (payload, text, done, extra) => { posts.push({ text, done, extra }); return { ok: true }; },
     notePathError: () => {},
     payload: { id: payloadId },
@@ -310,7 +311,9 @@ test('同会话同原因提示只回一次，后续静默只记日志；不同�
   const p1 = await runAbortSlice({ log, chatId: 'room-1', reason: '清单读不到' });
   assert.equal(p1.length, 1);
   assert.ok(p1[0].text.includes('工具权限检查暂时没通过'));
-  assert.ok(p1[0].text.includes('清单读不到'));
+  assert.ok(p1[0].text.includes('工具校验暂不可用'));
+  assert.equal(p1[0].text.includes('清单读不到'), false, '群回复只展示错误类别，不含内部原因');
+  assert.ok(warns.some((m) => m.includes('清单读不到')), '日志保留完整原因');
   assert.ok(p1[0].text.length < 80, '提示简短可读');
   const p2 = await runAbortSlice({ log, chatId: 'room-1', reason: '清单读不到' });
   assert.equal(p2.length, 0, '同会话同原因第二次不再 postReply');
