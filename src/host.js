@@ -4627,6 +4627,8 @@ export function apply(ctx) {
                 return out;
             },
             cwdOf: () => join(dataDir(), 'workspace'), // 0.4 独立会话必须带 meta.cwd
+            /** 会话级模型选择（按 sessionId 找目标 agent，只写本会话 model/selection，不碰全局默认） */
+            selectModelOf: (sid, choice) => selectSessionModel(sid, choice),
         });
         /**
          * 自驱引擎（实验，默认关）。
@@ -13532,6 +13534,52 @@ export function apply(ctx) {
             if (typeof ctl?.selectModel !== 'function')
                 return false;
             await ctl.selectModel({ sessionId, ...choice });
+            return true;
+        }
+        /** 会话级模型选择入口：agent.model.select 优先，其次写本会话 model/selection 事件 */
+        function sessionModelEntryOf(agent) {
+            if (typeof agent?.model?.select === 'function')
+                return (choice) => agent.model.select(choice);
+            if (typeof agent?.session?.append === 'function')
+                return (choice) => agent.session.append('model/selection', choice);
+            return null;
+        }
+        /** 取目标会话的活 agent（ctx.agents.get 两种键；拿不到返回 null） */
+        function liveAgentOfSession(sid) {
+            try {
+                const byId = ctx.agents?.get?.(sid);
+                if (byId)
+                    return byId;
+                return ctx.agents?.get?.('session-' + sid) || null;
+            }
+            catch {
+                return null;
+            }
+        }
+        /**
+         * 独立会话专用的会话级模型选择：按 sessionId 找到目标会话的活 agent，
+         * 只写该会话自己的 `model/selection`。0.4 内核 `agent.model.select` 仅
+         * `session.append('model/selection', …)`（dsh-agent/lib/index.js:198-200），
+         * 不碰 `agentDefaultModel`；与 `sessionController.selectModel` 的全局
+         * `saveSelection` 副作用区分开。拿不到可用入口返回 false 交给调用方兜底。
+         */
+        async function selectSessionModel(sessionId, choice) {
+            const sid = String(sessionId ?? '');
+            if (!sid)
+                return false;
+            let agent = liveAgentOfSession(sid);
+            if (!agent) {
+                try {
+                    agent = await resolveAgent(sid);
+                }
+                catch {
+                    agent = null;
+                }
+            }
+            const entry = sessionModelEntryOf(agent);
+            if (!entry)
+                return false;
+            await entry(choice);
             return true;
         }
         async function agentFor(rawChat) {
