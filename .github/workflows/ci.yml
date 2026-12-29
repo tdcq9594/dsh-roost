@@ -89,15 +89,20 @@ jobs:
             grep -q "$f" /tmp/pack.txt || { echo "::error::打包漏了 $f"; exit 1; }
           done
 
-  # Codecov 覆盖率上传：单独 job 跑一次完整测试并生成 lcov，
+  # Codecov 覆盖率上传：8 个分片并行跑，再合并 lcov 上传。
   # 避免 test job 的 Node 22/24 两个矩阵分片各传半份报告。
   # 走 GitHub OIDC（use_oidc），不需要 CODECOV_TOKEN。
-  coverage:
-    name: 覆盖率上传（Codecov OIDC）
+  #
+  # 只在 push main / 手动触发时跑，PR 不跑：覆盖率不是分支保护必需检查，
+  # PR 阶段由 Node 22/24 测试把关即可，避免每个 PR 多等一遍全量测试。
+  coverage-shard:
+    name: 覆盖率分片 ${{ matrix.shard }}/8
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
 
@@ -110,33 +115,51 @@ jobs:
       - name: 装类型检查所需（仅 CI，不写回 package.json）
         run: npm install --no-save --no-package-lock --no-bin-links typescript@5.9.3 @types/node@22
 
-      - name: 生成 lcov 覆盖率（分 8 片）
+      - name: 生成 lcov 覆盖率（分片 ${{ matrix.shard }}/8）
         # --test-reporter 与 --test-reporter-destination 必须成对；
-        # 全量 577 文件一次跑 --experimental-test-coverage 时父进程聚合覆盖率数据会吃满
-        # 4GB/8GB 堆（2026-12-25 两次 OOM，exit 134），故按测试文件轮转分 8 片分别生成
-        # lcov，再一并交给 Codecov 合并。分片内用并发 1（--test-concurrency=1，防内存峰值）+ 超时 120s 防挂死。
+        # 全量一次跑 --experimental-test-coverage 时父进程聚合覆盖率数据会吃满
+        # 4GB/8GB 堆（2026-12-25 两次 OOM，exit 134），故按分片分别生成 lcov 再合并上传。
+        # 分片用 scripts/test-suite.mjs 的加权划分（按耗时把重文件摊开），比字母序轮转均衡；
+        # 分片内用并发 1（--test-concurrency=1，防内存峰值）+ 超时 120s 防挂死。
+        # 各分片在独立 runner 上并行，墙钟时间取决于最慢分片。
         env:
           NODE_OPTIONS: --max-old-space-size=6144
         run: |
           mkdir -p coverage
-          mapfile -t FILES < <(find test -type f -name '*.test.js' | sort)
-          shards=8
-          for i in $(seq 0 $((shards - 1))); do
-            chunk=()
-            for ((j = i; j < ${#FILES[@]}; j += shards)); do
-              chunk+=("${FILES[$j]}")
-            done
-            [ "${#chunk[@]}" -eq 0 ] && continue
-            echo "::group::覆盖率分片 $i（${#chunk[@]} 个文件）"
-            node --test --experimental-test-coverage \
-              --test-coverage-exclude='test/**' \
-              --test-reporter=dot --test-reporter-destination=stdout \
-              --test-reporter=lcov --test-reporter-destination="coverage/lcov-$i.info" \
-              --test-concurrency=1 --test-timeout=120000 \
-              "${chunk[@]}"
-            echo "::endgroup::"
-          done
+          mapfile -t FILES < <(node scripts/test-suite.mjs --shard ${{ matrix.shard }}/8 --list | grep -v '^\[suite\]')
+          [ "${#FILES[@]}" -gt 0 ] || { echo "::error::分片 ${{ matrix.shard }} 没有测试文件"; exit 1; }
+          echo "::group::覆盖率分片 ${{ matrix.shard }}/8（${#FILES[@]} 个文件）"
+          node --test --experimental-test-coverage \
+            --test-coverage-exclude='test/**' \
+            --test-reporter=dot --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination="coverage/lcov-${{ matrix.shard }}.info" \
+            --test-concurrency=1 --test-timeout=120000 \
+            "${FILES[@]}"
+          echo "::endgroup::"
           ls -lh coverage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov-${{ matrix.shard }}
+          path: coverage/lcov-${{ matrix.shard }}.info
+          retention-days: 1
+
+  coverage:
+    name: 覆盖率上传（Codecov OIDC）
+    needs: coverage-shard
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-lcov-*
+          merge-multiple: true
+          path: coverage
 
       # codecov-action@v5 内部 Get OIDC token 步骤失败不受 fail_ci_if_error: false 约束；
       # step 级 continue-on-error 兜住整个 composite 失败，再用 steps.<id>.outcome 打可见 warning（避免静默缺报告）。
@@ -146,7 +169,7 @@ jobs:
         continue-on-error: true
         with:
           use_oidc: true
-          files: coverage/lcov-0.info,coverage/lcov-1.info,coverage/lcov-2.info,coverage/lcov-3.info,coverage/lcov-4.info,coverage/lcov-5.info,coverage/lcov-6.info,coverage/lcov-7.info
+          files: coverage/lcov-1.info,coverage/lcov-2.info,coverage/lcov-3.info,coverage/lcov-4.info,coverage/lcov-5.info,coverage/lcov-6.info,coverage/lcov-7.info,coverage/lcov-8.info
           fail_ci_if_error: false
 
       - name: Codecov 上传失败告警（不阻塞 CI）
