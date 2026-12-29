@@ -315,6 +315,14 @@ export function pickRevocationTargets(rows, { quoted = '', text = '', before = D
     return { ids, level: anchor ? 'L1' : 'L2' };
 }
 /**
+ * 064：这一轮对应的 QQ 官方消息 ID。合并批给全部 msgId，单条取 payload.msgId；
+ * 真机撤回通知带的是 msgId 而日记主键是账本 eventId，两套 ID 都要落行才能对上。
+ */
+function msgIdsOf(payload) {
+    const raw = Array.isArray(payload?.msgIds) && payload.msgIds.length ? payload.msgIds : [payload?.msgId];
+    return raw.map((v) => String(v ?? '').trim()).filter(Boolean);
+}
+/**
  * @param {{journal:object, memoryOff:(chatId:string)=>boolean, log:object}} deps
  */
 export function createJournalBridge({ journal, memoryOff, log }) {
@@ -338,6 +346,7 @@ export function createJournalBridge({ journal, memoryOff, log }) {
             const eventIds = (Array.isArray(payload?.eventIds) ? payload.eventIds : [])
                 .map(String)
                 .filter(Boolean);
+            const msgIds = msgIdsOf(payload);
             /** 2.1：bot 行的动作标记不带进日记；剥完没内容就不写空行 */
             const body = role === 'bot' ? cleanBotText(text) : String(text ?? '');
             if (!body.trim())
@@ -391,6 +400,7 @@ export function createJournalBridge({ journal, memoryOff, log }) {
                 kind,
                 text: body,
                 eventIds,
+                msgIds,
                 /**
                  * 原文快照。**存的是整段，不是逐条**——合并批的正文已经被拼成一段，
                  * 拆不回原来那几条。快照的用途是「events 按保留策略滚动删了还能看到

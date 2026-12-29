@@ -92,8 +92,15 @@ function humanChat(row) {
   return true;
 }
 
+function pushIds(list, value) {
+  if (Array.isArray(value)) list.push(...value);
+}
+
 function messageIdsOf(row) {
-  return [row?.msgId, row?.eventId, row?.id, row?.messageId];
+  const list = [row?.msgId, row?.eventId, row?.id, row?.messageId];
+  pushIds(list, row?.eventIds);
+  pushIds(list, row?.msgIds);
+  return [...new Set(list.map(v => String(v ?? '').trim()).filter(Boolean))];
 }
 
 function memoryOffAt(ctx, chatId) {
@@ -102,6 +109,31 @@ function memoryOffAt(ctx, chatId) {
 
 function recalledAt(ctx, chatId, ids) {
   try { return ctx.revisit?.recalled?.(chatId, ids) === true; } catch { return false; }
+}
+
+const RECALL_FRAGMENT = 6;
+
+function recalledTexts(ctx, chatId) {
+  try {
+    const rows = ctx.revisit?.rowsOf?.(chatId) || [];
+    return rows
+      .filter(r => unscopeKey(r?.chatId) === chatId)
+      .filter(r => recalledAt(ctx, chatId, messageIdsOf(r)))
+      .map(r => String(r?.text ?? ''))
+      .filter(Boolean);
+  } catch { return []; }
+}
+
+/** 输出兜底（064）：生成文本里出现当前仍被撤回行原文的 ≥6 字连续片段就拒绝 */
+function echoesRecalled(ctx, chatId, text) {
+  const out = String(text ?? '');
+  if (!out) return false;
+  for (const src of recalledTexts(ctx, chatId)) {
+    for (let i = 0; i + RECALL_FRAGMENT <= src.length; i += 1) {
+      if (out.includes(src.slice(i, i + RECALL_FRAGMENT))) return true;
+    }
+  }
+  return false;
 }
 
 function recentText({ text, at }, t) {
@@ -268,7 +300,7 @@ function revisitRequest(ctx, plan, lock) {
     source, chatId: plan.chatId, context: plan.context, requestId: plan.key,
     reason: '回访本群原有话题，询问是否有进展，不猜测结果',
     allowed: lock.allowed, claim: lock.claim,
-    outputAllowed: text => safeText(ctx.cfg(), text, ctx.hideText),
+    outputAllowed: text => safeText(ctx.cfg(), text, ctx.hideText) && !echoesRecalled(ctx, plan.chatId, text),
   };
 }
 

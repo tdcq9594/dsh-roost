@@ -4875,12 +4875,18 @@ export function apply(ctx) {
             }
             return { allowed: false, reason: '房间口径未知（未识别群/非主人私聊），保守跳过' };
         };
-        /** 回访读取入口（050）：显式人格键/归属旧键，读取前执行记忆开关与撤回过滤。 */
+        /**
+         * 回访读取入口（050）：显式人格键/归属旧键。
+         *
+         * 064：这里不再按撤回过滤，把全量行交给 `autotelic-revisit`——观察层
+         * `observationRows` 自己会过滤（仍拦住撤回行），输出兜底 `outputAllowed`
+         * 需要拿到「当前仍被撤回行」的原文才能比对生成文本是否回声。
+         */
         function revisitRowsOf(id) {
             if (turnScenes.get(id)?.kind !== 'group' || memoryOff(id))
                 return [];
             const scope = personaScope.state(), persona = scope.enabled ? String(pickSessionPersonaId(cfg.persona, keywordPick, id, id) || 'default') : '';
-            return readRevisitRows({ journal: journalStore, chatId: id, persona, scope, limit: 40, recalled: (chatId, ids) => recalledStore.hasAny(chatId, ids) });
+            return readRevisitRows({ journal: journalStore, chatId: id, persona, scope, limit: 40 });
         }
         const autotelic = createAutotelic({
             dir: dataDir(),
@@ -6097,21 +6103,32 @@ export function apply(ctx) {
          * @type {Map<string, {payload:object, bucket:string}>}
          */
         const speaker = new Map();
+        /** 064：群设置确认句按 id/msgId/eventIds 任一命中撤回集合即失效 */
+        const groupMessageRecalled = (chatId, message) => {
+            try {
+                const ids = [message?.id, message?.msgId, ...(Array.isArray(message?.eventIds) ? message.eventIds : [])];
+                return recalledStore.hasAny(chatId, ids);
+            }
+            catch {
+                return false;
+            }
+        };
+        /** 064：同轮撤销记录同时比 id 与 msgId（撤回通知带的是 QQ msgId） */
+        const groupMessageRevoked = (chatId, message) => {
+            try {
+                const active = turnControl.get(chatId);
+                const revoked = Array.isArray(active?.revoked) ? active.revoked : [];
+                const rid = String(message?.id ?? ''), rmid = String(message?.msgId ?? '');
+                return (rid !== '' && revoked.includes(rid)) || (rmid !== '' && revoked.includes(rmid));
+            }
+            catch {
+                return false;
+            }
+        };
         const groupSettings = createGroupSettings({
             read: loadConfigForRecheck, save: next => { cfg = saveConfig(next); }, audit,
-            isRecalled: (chatId, message) => { try {
-                return recalledStore.hasAny(chatId, [message?.id]);
-            }
-            catch {
-                return false;
-            } },
-            isRevoked: (chatId, message) => { try {
-                const active = turnControl.get(chatId);
-                return Array.isArray(active?.revoked) && active.revoked.includes(String(message?.id ?? ''));
-            }
-            catch {
-                return false;
-            } },
+            isRecalled: (chatId, message) => groupMessageRecalled(chatId, message),
+            isRevoked: (chatId, message) => groupMessageRevoked(chatId, message),
         });
         const groupToolReady = new WeakMap();
         /**
@@ -10257,7 +10274,12 @@ export function apply(ctx) {
              * ai-chat 的注释里记着这个 bug（2026-11-03 反馈的「有时候收不到图」）。
              */
             const merged = { ...last, attachments: batch.attachments, elements: batch.elements };
+            /** 064：合并批/单条都落全量 QQ msgId，日记行与撤回通知靠它对齐 */
+            const qqMsgIdsOf = (items, fallback) => [...new Set((Array.isArray(items) ? items : [fallback])
+                    .map((it) => String(it?.msgId ?? it?.id ?? '').trim())
+                    .filter(Boolean))];
             const payload = await buildFromRoost(merged, { send });
+            payload.msgIds = qqMsgIdsOf(batch.items, merged);
             /**
              * 049：轮末兜底释放本批未结算 pending（qq_send 首段失败后重试成功仍能按批交付场景；
              * 整轮都没发成功时由 handleTurn finally 释放，不留旧 continuing）。
@@ -10284,6 +10306,7 @@ export function apply(ctx) {
              */
             payload.turnMessages = (Array.isArray(batch.items) ? batch.items : [merged]).map((it) => ({
                 id: String(it?.eventId ?? it?.id ?? it?.msgId ?? ''),
+                msgId: String(it?.msgId ?? ''),
                 senderId: String(it?.sender?.openid ?? it?.sender?.id ?? ''),
                 text: textOf(it),
             }));
@@ -10420,6 +10443,40 @@ export function apply(ctx) {
             catch { }
             return { removed, forgotten };
         }
+        /** 064：按当前 chatId 从账本取撤回通知对应消息所在的行（读不到返回空） */
+        function recallRowsOf(chatId, mid) {
+            try {
+                const got = ledgerRead?.historyAround?.({ chatId, messageId: mid, before: 0, after: 0 });
+                return Array.isArray(got?.rows) ? got.rows : [];
+            }
+            catch {
+                return [];
+            }
+        }
+        /**
+         * 064：真机撤回通知带的是 QQ msgId，而日记行/`turnMessages` 的 id 是账本
+         * eventId。按当前 chatId 在账本里反查该消息对应的 eventId 一并记入撤回集合
+         * （只查本群，不跨群；查不到只留 msgId，不报错）。
+         */
+        function addRecalledEventIds(chatId, mid) {
+            for (const row of recallRowsOf(chatId, mid)) {
+                const qid = String(row?.msg_id ?? '').trim();
+                const eid = String(row?.id ?? '').trim();
+                if (qid !== mid)
+                    continue;
+                if (!eid)
+                    continue;
+                if (eid === mid)
+                    continue;
+                recalledStore.add(chatId, eid);
+            }
+        }
+        /** 064：同轮剩余有效用户消息数——id / msgId 任一被撤销或撤回都不算 */
+        function remainingActiveMessages(chatId, list, revoked) {
+            return list.filter((m) => !revoked.includes(String(m?.id ?? ''))
+                && !revoked.includes(String(m?.msgId ?? ''))
+                && !recalledStore.hasAny(chatId, [m?.id, m?.msgId])).length;
+        }
         function handleRecallNotice(notice) {
             const chatId = String(notice?.chatId ?? '').trim();
             const mid = String(notice?.messageId ?? '').trim();
@@ -10430,6 +10487,7 @@ export function apply(ctx) {
                 recalledStore.add(chatId, mid);
             }
             catch { }
+            addRecalledEventIds(chatId, mid);
             const matches = (x) => {
                 const id = String(mid);
                 return [x?.msgId, x?.id, x?.eventId, x?.messageId].some((v) => String(v ?? '') === id);
@@ -10448,8 +10506,7 @@ export function apply(ctx) {
                 try {
                     const sp = active.sid ? speaker.get(String(active.sid)) : null;
                     const list = Array.isArray(sp?.turnMessages) ? sp.turnMessages : [];
-                    remaining = list.filter((m) => !revoked.includes(String(m?.id ?? ''))
-                        && !recalledStore.hasAny(chatId, [m?.id])).length;
+                    remaining = remainingActiveMessages(chatId, list, revoked);
                 }
                 catch {
                     remaining = 0;
