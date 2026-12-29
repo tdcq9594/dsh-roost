@@ -608,7 +608,7 @@ test('172-T11 routes 临时豁免已移除，前端真有 /memory/review 入口'
   assert.ok(built.includes("'/consolidate'"), '面板要真的读取 GET /consolidate');
 });
 
-test('172-T12 文档守护：手册与 README 覆盖混合式整理全部配置键/默认值/回退口径，发版版本为 1.5.3', () => {
+test('172-T12 文档守护：手册与 README 覆盖混合式整理全部配置键/默认值/回退口径，发版版本为 1.5.4', () => {
   const manual = read('docs/USER-MANUAL.md');
   const readme = read('README.md');
   for (const must of [
@@ -646,5 +646,5 @@ test('172-T12 文档守护：手册与 README 覆盖混合式整理全部配置�
     assert.ok(readme.includes(must), `README 缺少「${must}」`);
   }
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '1.5.3', '发版后版本应为 1.5.3');
+  assert.equal(pkg.version, '1.5.4', '发版后版本应为 1.5.4');
 });
