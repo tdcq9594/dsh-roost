@@ -86,10 +86,11 @@ test('T3 端到端按 fid 命中：同 fileid 换 rkey 只下载一次，payload
   assert.deepEqual(p1.images[0].data, p2.images[0].data);
   assert.equal(p1.images[0].mediaType, 'image/png');
   assert.equal(p2.images[0].mediaType, 'image/png');
-  // rendered 文案一致（仅消息 id 造成的落盘文件名不同）
+  // rendered 文案一致（仅消息 id 造成的落盘文件名不同；只归一文件名，不碰随机临时目录）
+  const normName = (text, id) => text.replace(new RegExp(`qq-${id}-1\\.png`, 'g'), 'qq-M-1.png');
   assert.equal(
-    p1.rendered.replace(/M1/g, 'M'),
-    p2.rendered.replace(/M2/g, 'M'),
+    normName(p1.rendered, 'M1'),
+    normName(p2.rendered, 'M2'),
     'rendered 文案除文件名中的 msgId 外一致',
   );
   assert.match(p1.rendered, /已存到本地/);

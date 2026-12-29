@@ -134,6 +134,22 @@ export const TOOL_LIST_UNREADABLE = 'E_TOOL_LIST_UNREADABLE';
  * 清单只剩它时由宿主识别为 PTC 根，跳过内核掩码（见 host.ts）。
  */
 export const RESERVED_PTC_ENTRY = 'run_code';
+/**
+ * 工具限制未落地时的对外错误类别（纯函数）。
+ *
+ * 群回复只展示固定类别，不展示工具名/内部错误/路径；完整原因只进日志。
+ * 接受 `restrictAbort` 文本或带 `code`/`reason` 的对象。
+ */
+export function restrictAbortCategory(cut) {
+    const text = typeof cut === 'string'
+        ? cut
+        : [cut?.code, cut?.reason].filter(Boolean).map(String).join(' ');
+    if (/(^|\b)E_PTC_UNSUPPORTED\b|PTC/i.test(text))
+        return '当前会话预设暂不支持工具校验';
+    if (/E_TOOL_LIST_UNREADABLE|工具权限不兼容|收工具抛异常|工具限制未生效|工具清单只有保留项|清单读不到|读不到工具清单|收工具结果为空|收工具未落地/.test(text))
+        return '工具校验暂不可用';
+    return '工具权限校验未通过';
+}
 /** 清单读取失败的计划结果：与「读成功但确实没有可收的」严格区分（后者才是 nothing:true） */
 function unreadablePlanFailure(reason) {
     return { ok: false, fatal: true, code: TOOL_LIST_UNREADABLE, reason };
@@ -858,3 +874,8 @@ export function rulesFor(bucket, opts = {}) {
     }
     return '对方身份不明（拿不到权限信息）。**按最低权限对待**：只聊天，不调用任何本地工具，不读文件、不跑命令。';
 }
+/**
+ * 068：旧路回退时也要把 `capabilities.json` 的 `forceDeny` 通配模式按实际工具名展开，
+ * 复用能力策略同一套 `matchPattern` 语义；从权限模块转出，旧路切片测试的沙箱可直接取用。
+ */
+export { matchPattern } from './capabilities.js';

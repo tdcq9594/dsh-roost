@@ -465,7 +465,7 @@ async function withAwake(state, wake, groups) {
   const free = ids.filter(id => !state.wakingIds.has(id) && !state.running.has(id) && !state.pending.has(id));
   if (!free.length) return [];
   free.forEach(id => state.wakingIds.add(id));
-  try { return await wake(); } finally { free.forEach(id => state.wakingIds.delete(id)); }
+  try { return await wake(free); } finally { free.forEach(id => state.wakingIds.delete(id)); }
 }
 
 /** 插件回合和自驱回访共用宿主的同群队列、判定器、主动配额与发送回执。

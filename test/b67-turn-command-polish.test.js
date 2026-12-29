@@ -222,7 +222,7 @@ test('067-5 旧框架下发已下线频道接口被过滤，子频道公告 depr
 test('067-6 生产两处 withAwake 调用传入 awake.groups 的 chatId 列表（ts 源与构建产物）', () => {
   const ts = readFileSync(new URL('../ts-src/host.ts', import.meta.url), 'utf8');
   const js = readFileSync(new URL('../src/host.js', import.meta.url), 'utf8');
-  const wired = 'controlledTurns.withAwake(() => awake.wakeGroups(), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean))';
+  const wired = 'controlledTurns.withAwake((ids) => awake.wakeGroups(ids), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean))';
   for (const [label, source] of [['ts-src/host.ts', ts], ['src/host.js', js]]) {
     assert.equal(source.split(wired).length - 1, 2, `${label} 应有 2 处传入群列表的 withAwake 调用`);
     assert.equal(source.includes('controlledTurns.withAwake(() => awake.wakeGroups())'), false, `${label} 不应保留未传群列表的调用`);

@@ -20,8 +20,8 @@ import { tmpdir } from 'node:os';
 import * as hostMod from '../src/host.js';
 import {
   bindToolScope, listToolNames, planPersonaTools, planGuestTools, planNoToolsDeny,
-  planDenyAllTools, planDenyTools, guestKeepTools, memberLookAllowed, protectOutputTools,
-  TOOL_LIST_UNREADABLE,
+  planDenyAllTools, planDenyTools, guestKeepTools, memberLookAllowed, protectOutputTools, matchPattern,
+  TOOL_LIST_UNREADABLE, restrictAbortCategory,
 } from '../src/permissions.js';
 import { resolvePolicy } from '../src/capabilities.js';
 import { SUBSCRIPTION_TOOLS } from '../src/subscription-tools.js';
@@ -117,6 +117,7 @@ function runHandleTurnRestrictSlice({ forced = true, capEnabled = true, mode = '
     }),
     restrictTurnSkipReason: helperOr(hostMod.restrictTurnSkipReason, () => ''),
     disposeRestrictTurnTools: helperOr(hostMod.disposeRestrictTurnTools, (c) => { try { c?.off?.(); } catch {} }),
+    restrictAbortCategory,
     postReply: async (payload, text, done, extra) => { posts.push({ text, done, extra }); return { ok: true }; },
     notePathError: () => {},
     payload: { id: 'msg-1' },
@@ -264,6 +265,7 @@ async function runInternalTurn({ kind, restrictResult, throwOnRestrict = false }
     }),
     restrictTurnSkipReason: helperOr(hostMod.restrictTurnSkipReason, () => ''),
     disposeRestrictTurnTools: helperOr(hostMod.disposeRestrictTurnTools, (c) => { try { c?.off?.(); } catch {} }),
+    restrictAbortCategory,
     log: { warn: (m) => calls.warn.push(String(m)), info() {}, debug() {} },
     send: (res, code, body) => ({ status: code, body }),
     res: {},
@@ -278,69 +280,78 @@ async function runInternalTurn({ kind, restrictResult, throwOnRestrict = false }
   return { out, calls };
 }
 
-test('12 主动搭话（roost-speakup）：主人档 fatal 与非 fatal 非 nothing 均 warn 继续本轮，成功正常跑', async () => {
-  for (const result of [
-    { ok: false, fatal: true, reason: '清单读不到' },
-    { ok: false, nothing: false, fatal: false, reason: '非 fatal 限制失败' },
-  ]) {
-    const r = await runInternalTurn({ kind: 'roost-speakup', restrictResult: result });
-    assert.equal(r.calls.run, 1, `066 主人档在 ${JSON.stringify(result)} 时放宽继续`);
-    assert.equal(r.out?.proceed, true, '主人档不再返回 <<skip>>');
-    assert.equal(r.calls.off, 1, '正常路径结束时安全释放 cut.off');
-    assert.ok(r.calls.warn.some((w) => w.includes(result.reason)), 'warn 含 reason');
-  }
+test('12 主动搭话（roost-speakup）：主人档 fatal 中止，非 fatal 非 nothing warn 继续本轮，成功正常跑', async () => {
+  const fatal = await runInternalTurn({ kind: 'roost-speakup', restrictResult: { ok: false, fatal: true, reason: '清单读不到' } });
+  assert.equal(fatal.calls.run, 0, '068 主人档致命失败必须中止本轮');
+  assert.equal(fatal.out, '<<skip>>', '跳过返回 <<skip>> 标记');
+  assert.equal(fatal.calls.off, 1, '跳过路径安全释放 cut.off');
+  assert.ok(fatal.calls.warn.some((w) => w.includes('清单读不到')), 'warn 含 reason');
+
+  const soft = await runInternalTurn({ kind: 'roost-speakup', restrictResult: { ok: false, nothing: false, fatal: false, reason: '非 fatal 限制失败' } });
+  assert.equal(soft.calls.run, 1, '主人档非 fatal 失败仍 warn 继续');
+  assert.equal(soft.out?.proceed, true);
+  assert.equal(soft.calls.off, 1, '正常路径结束时安全释放 cut.off');
+  assert.ok(soft.calls.warn.some((w) => w.includes('非 fatal 限制失败')), 'warn 含 reason');
+
   const ok = await runInternalTurn({ kind: 'roost-speakup', restrictResult: { ok: true } });
   assert.equal(ok.calls.run, 1);
   assert.equal(ok.calls.off, 1);
 
   const threwCut = hostMod.runRestrictTurnTools(() => { throw new Error('restrict 抛异常'); });
   assert.equal(threwCut.fatal, true);
-  assert.equal(hostMod.restrictTurnSkipReason(threwCut, { strict: true, bucket: 'owner' }), '', '主人档 restrictTurnTools 抛错同样 warn 继续');
+  assert.notEqual(hostMod.restrictTurnSkipReason(threwCut, { strict: true, bucket: 'owner' }), '', '主人档 restrictTurnTools 抛错同样中止');
 });
 
-test('13 凌晨巩固（roost-consolidate）：主人档 fatal 与非 fatal 非 nothing 均 warn 继续本轮，成功正常跑', async () => {
-  for (const result of [
-    { ok: false, fatal: true, reason: '清单读不到' },
-    { ok: false, nothing: false, fatal: false, reason: '非 fatal 限制失败' },
-  ]) {
-    const r = await runInternalTurn({ kind: 'roost-consolidate', restrictResult: result });
-    assert.equal(r.calls.run, 1, '066 主人档巩固放宽继续');
-    assert.equal(r.out?.proceed, true, '巩固不再返回空串跳过');
-    assert.equal(r.calls.off, 1);
-    assert.ok(r.calls.warn.some((w) => w.includes(result.reason)));
-  }
+test('13 凌晨巩固（roost-consolidate）：主人档 fatal 中止，非 fatal 非 nothing warn 继续本轮，成功正常跑', async () => {
+  const fatal = await runInternalTurn({ kind: 'roost-consolidate', restrictResult: { ok: false, fatal: true, reason: '清单读不到' } });
+  assert.equal(fatal.calls.run, 0, '068 主人档巩固致命失败必须中止');
+  assert.equal(fatal.out, '');
+  assert.equal(fatal.calls.off, 1);
+  assert.ok(fatal.calls.warn.some((w) => w.includes('清单读不到')));
+
+  const soft = await runInternalTurn({ kind: 'roost-consolidate', restrictResult: { ok: false, nothing: false, fatal: false, reason: '非 fatal 限制失败' } });
+  assert.equal(soft.calls.run, 1, '主人档巩固非 fatal 放宽继续');
+  assert.equal(soft.out?.proceed, true);
+  assert.equal(soft.calls.off, 1);
+  assert.ok(soft.calls.warn.some((w) => w.includes('非 fatal 限制失败')));
+
   const ok = await runInternalTurn({ kind: 'roost-consolidate', restrictResult: { ok: true } });
   assert.equal(ok.calls.run, 1);
   assert.equal(ok.calls.off, 1);
 });
 
-test('14 觉醒主动轮（roost-awake）：主人档 fatal 与非 fatal 非 nothing 均 warn 继续本轮，成功正常跑', async () => {
-  for (const result of [
-    { ok: false, fatal: true, reason: '清单读不到' },
-    { ok: false, nothing: false, fatal: false, reason: '非 fatal 限制失败' },
-  ]) {
-    const r = await runInternalTurn({ kind: 'roost-awake', restrictResult: result });
-    assert.equal(r.calls.run, 1, '066 主人档觉醒放宽继续');
-    assert.equal(r.out?.proceed, true, '觉醒不再返回 <<skip>>');
-    assert.equal(r.calls.off, 1);
-    assert.ok(r.calls.warn.some((w) => w.includes(result.reason)));
-  }
+test('14 觉醒主动轮（roost-awake）：主人档 fatal 中止，非 fatal 非 nothing warn 继续本轮，成功正常跑', async () => {
+  const fatal = await runInternalTurn({ kind: 'roost-awake', restrictResult: { ok: false, fatal: true, reason: '清单读不到' } });
+  assert.equal(fatal.calls.run, 0, '068 主人档觉醒致命失败必须中止');
+  assert.equal(fatal.out, '<<skip>>');
+  assert.equal(fatal.calls.off, 1);
+  assert.ok(fatal.calls.warn.some((w) => w.includes('清单读不到')));
+
+  const soft = await runInternalTurn({ kind: 'roost-awake', restrictResult: { ok: false, nothing: false, fatal: false, reason: '非 fatal 限制失败' } });
+  assert.equal(soft.calls.run, 1, '主人档觉醒非 fatal 放宽继续');
+  assert.equal(soft.out?.proceed, true);
+  assert.equal(soft.calls.off, 1);
+  assert.ok(soft.calls.warn.some((w) => w.includes('非 fatal 限制失败')));
+
   const ok = await runInternalTurn({ kind: 'roost-awake', restrictResult: { ok: true } });
   assert.equal(ok.calls.run, 1);
   assert.equal(ok.calls.off, 1);
 });
 
-test('15 面板自测（/selftest）：主人档两种失败均 warn 继续并跑 turns.run，成功 200', async () => {
-  for (const result of [
-    { ok: false, fatal: true, reason: '清单读不到XYZ' },
-    { ok: false, nothing: false, fatal: false, reason: '非fatal原因ABC' },
-  ]) {
-    const r = await runInternalTurn({ kind: 'roost-selftest', restrictResult: result });
-    assert.equal(r.calls.run, 1, '066 主人档自测放宽继续');
-    assert.equal(r.out?.proceed, true, '自测不再返回 500 跳过');
-    assert.equal(r.calls.off, 1);
-    assert.ok(r.calls.warn.some((w) => w.includes(result.reason)), 'warn 含原因');
-  }
+test('15 面板自测（/selftest）：主人档 fatal 中止返回 500，非 fatal 非 nothing warn 继续并跑 turns.run', async () => {
+  const fatal = await runInternalTurn({ kind: 'roost-selftest', restrictResult: { ok: false, fatal: true, reason: '清单读不到XYZ' } });
+  assert.equal(fatal.calls.run, 0, '068 主人档自测致命失败必须中止');
+  assert.equal(fatal.out?.status, 500, '跳过返回 500');
+  assert.ok(String(fatal.out?.body?.message || '').includes('清单读不到XYZ'));
+  assert.equal(fatal.calls.off, 1);
+  assert.ok(fatal.calls.warn.some((w) => w.includes('清单读不到XYZ')), 'warn 含原因');
+
+  const soft = await runInternalTurn({ kind: 'roost-selftest', restrictResult: { ok: false, nothing: false, fatal: false, reason: '非fatal原因ABC' } });
+  assert.equal(soft.calls.run, 1, '主人档自测非 fatal 放宽继续');
+  assert.equal(soft.out?.proceed, true);
+  assert.equal(soft.calls.off, 1);
+  assert.ok(soft.calls.warn.some((w) => w.includes('非fatal原因ABC')), 'warn 含原因');
+
   const ok = await runInternalTurn({ kind: 'roost-selftest', restrictResult: { ok: true } });
   assert.equal(ok.calls.run, 1);
   assert.equal(ok.calls.off, 1);
@@ -430,6 +441,7 @@ async function runReminderTicks({ restrictSeq, markFail = false, targetChatId = 
       }),
       restrictTurnSkipReason: helperOr(hostMod.restrictTurnSkipReason, () => ''),
       disposeRestrictTurnTools: helperOr(hostMod.disposeRestrictTurnTools, (c) => { try { c?.off?.(); } catch {} }),
+    restrictAbortCategory,
       withSpeaker: async (agent, info, fn) => fn(),
       withVolatileContext: (a, c, t) => t,
       turns: { run: async () => { counts.run += 1; return '到点提醒啦'; } },
@@ -553,7 +565,7 @@ function loadRealRestrictFns({ capEnabled = true } = {}) {
       observe: () => {},
     },
     bindToolScope, listToolNames, planPersonaTools, planGuestTools, planNoToolsDeny,
-    planDenyAllTools, planDenyTools, guestKeepTools, memberLookAllowed, protectOutputTools, resolvePolicy,
+    planDenyAllTools, planDenyTools, guestKeepTools, memberLookAllowed, protectOutputTools, matchPattern, resolvePolicy,
     planForcedMainDeny: (pool) => (Array.isArray(pool) ? pool : []).filter((n) => ['bash', 'pwsh', 'mcp__x'].includes(n)),
     RAW_SUBAGENT_DENY: ['subagent', 'subagent_fork'],
     BG_TOOLS: ['bg_list', 'bg_cancel'],

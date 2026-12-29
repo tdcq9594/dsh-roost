@@ -28,6 +28,7 @@ import {
 } from '../src/delegation-tool.js';
 import { TASK_TOOL_DESCRIPTION } from '../src/delegation-model.js';
 import { featureDef } from '../src/features.js';
+import { restrictAbortCategory } from '../src/permissions.js';
 import * as hostMod from '../src/host.js';
 
 const ROOT = new URL('../', import.meta.url);
@@ -158,6 +159,7 @@ function runRestrictBranch({ forced, capEnabled = true, mode = 'all', taskToolsR
     runRestrictTurnTools: hostMod.runRestrictTurnTools,
     restrictTurnSkipReason: hostMod.restrictTurnSkipReason,
     disposeRestrictTurnTools: hostMod.disposeRestrictTurnTools,
+    restrictAbortCategory,
     postReply: async (payload, text) => { posts.push(text); return { ok: true }; },
     notePathError: () => {},
     payload: { id: 'm1' },
@@ -264,15 +266,15 @@ test('027-3 带标记显式 forceDelegate:true：仍按 MAIN_ALLOW_RE 收走 web
   assert.equal(bad.proceed, undefined, 'fatal 失败必须早退，不得进入 turns.run');
   assert.equal(bad.posts.length, 1, 'fail-closed 需给用户一句提示');
 
-  // 066：主人档强制分支同条件 warn 继续本轮（不再早退）
+  // 068：主人档强制分支致命失败同样中止本轮（不再早退放行）
   const ownerBad = await runRestrictBranch({
     forced: true,
     mode: 'chat',
     bucket: 'owner',
     restrictImpl: () => ({ ok: false, fatal: true, reason: '强制委派读不到工具清单' }),
   });
-  assert.equal(ownerBad.proceed, true, '主人档强制委派失败按 066 放宽继续');
-  assert.equal(ownerBad.posts.length, 0, '主人档不再回权限检查失败提示');
+  assert.equal(ownerBad.proceed, undefined, '主人档强制委派致命失败必须早退');
+  assert.equal(ownerBad.posts.length, 1, '主人档致命失败同样回一句提示');
 });
 
 /* ------------------------------------------------------------------ */
