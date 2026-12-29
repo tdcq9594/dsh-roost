@@ -858,3 +858,8 @@ export function rulesFor(bucket, opts = {}) {
     }
     return '对方身份不明（拿不到权限信息）。**按最低权限对待**：只聊天，不调用任何本地工具，不读文件、不跑命令。';
 }
+/**
+ * 068：旧路回退时也要把 `capabilities.json` 的 `forceDeny` 通配模式按实际工具名展开，
+ * 复用能力策略同一套 `matchPattern` 语义；从权限模块转出，旧路切片测试的沙箱可直接取用。
+ */
+export { matchPattern } from './capabilities.js';

@@ -2,9 +2,9 @@
  * 066 工具权限门禁修复回归：
  *   1. CUA 同 key 自有作用域注册 cua_run_code：member 收紧不 fatal，guard 拒执行，宿主/继承仍 deny；
  *   2. 宿主自有工具掩码失效（伪造同名源仍可见）仍 fatal；
- *   3. 主人档清单读不到 / API 缺失 → warn 继续；非主人档同条件 → fatal；
+ *   3. 主人档清单读不到 / API 缺失：068 起致命失败同样中止；非致命软失败仍 warn 继续；
  *   4. 能力策略抛错 / resolvePolicy 失败 → 回退旧档位规则继续；
- *   5. pool 含 run_code 不点名保留入口；仅 run_code 走 PTC 跳过分支且只 warn 一次；
+ *   5. pool 含 run_code 不点名保留入口；仅 run_code 识别为 PTC 根，068 起致命失败 E_PTC_UNSUPPORTED；
  *   6. 同会话同原因提示只发一次。
  */
 import { test } from 'node:test';
@@ -53,6 +53,7 @@ function loadRealRestrictFns({ capEnabled = false, extraPreknown = [], overrides
     guestKeepTools: (c, b) => permissions.guestKeepTools(c, b),
     memberLookAllowed: (c, b) => permissions.memberLookAllowed(c, b),
     protectOutputTools: permissions.protectOutputTools,
+    matchPattern: permissions.matchPattern,
     resolvePolicy,
     planForcedMainDeny: (pool) => (Array.isArray(pool) ? pool : []).filter((n) => ['bash', 'pwsh', 'mcp__x'].includes(n)),
     RAW_SUBAGENT_DENY: ['subagent', 'subagent_fork'],
@@ -164,7 +165,7 @@ test('宿主自有工具掩码失效（伪造同名源仍可见）仍 fatal 且�
 
 /* ================= 3. 主人档 / 非主人档清单失败分档 ================= */
 
-test('主人档清单读不到 / API 缺失 warn 继续；非主人档同条件仍 fatal 跳过', () => {
+test('主人档清单读不到 / API 缺失致命失败同样中止；非主人档同条件仍 fatal 跳过', () => {
   const failures = [
     ['schemas 抛错', () => fakeAgentForTools({ schemasImpl: () => { throw new Error('kernel boom'); } })],
     ['空清单', () => fakeAgentForTools({ schemasImpl: () => [] })],
@@ -176,12 +177,13 @@ test('主人档清单读不到 / API 缺失 warn 继续；非主人档同条件�
       const cut = restrictTurnTools(make(), { mode: 'all', bucket: 'owner', chatId: 'c', personaTools: null });
       assert.equal(cut.ok, false, `${capEnabled}/${label}`);
       assert.equal(cut.fatal, true, `${capEnabled}/${label} 仍带 fatal 供日志`);
-      assert.equal(hostMod.restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' }), '', `主人档 ${label} 放宽继续`);
+      assert.notEqual(hostMod.restrictTurnSkipReason(cut, { strict: true, bucket: 'owner' }), '', `主人档 ${label} 致命失败同样中止`);
       assert.notEqual(hostMod.restrictTurnSkipReason(cut, { strict: true, bucket: 'member' }), '', `非主人档 ${label} 必须跳过`);
     }
   }
-  // 主人档 verify 失败同样放宽
-  assert.equal(hostMod.restrictTurnSkipReason({ ok: false, fatal: true, reason: '工具限制未生效或定义已更换：x' }, { strict: true, bucket: 'owner' }), '');
+  // 主人档 fatal（含 verify 失败）同样中止；非 fatal 软失败仍 warn 继续
+  assert.notEqual(hostMod.restrictTurnSkipReason({ ok: false, fatal: true, reason: '工具限制未生效或定义已更换：x' }, { strict: true, bucket: 'owner' }), '');
+  assert.equal(hostMod.restrictTurnSkipReason({ ok: false, nothing: false, fatal: false, reason: '软失败' }, { strict: true, bucket: 'owner' }), '', '主人档非 fatal 软失败继续');
   // 非主人档 tolerated 放宽
   assert.equal(hostMod.restrictTurnSkipReason({ ok: false, tolerated: true, reason: '外来自有层工具' }, { strict: true, bucket: 'member' }), '');
   // 非主人档非 fatal 软失败仍按 strict 跳过
@@ -217,7 +219,7 @@ test('能力策略抛错 / resolvePolicy 失败回退旧档位规则继续，不
 
 /* ================= 5. run_code / PTC ================= */
 
-test('pool 含 run_code 不点名保留入口；仅 run_code 走 PTC 跳过分支且只 warn 一次', () => {
+test('pool 含 run_code 不点名保留入口；仅 run_code 识别为 PTC 根并 fatal E_PTC_UNSUPPORTED', () => {
   const calls = [];
   const agent = fakeAgentForTools({
     schemasImpl: () => [
@@ -248,13 +250,13 @@ test('pool 含 run_code 不点名保留入口；仅 run_code 走 PTC 跳过分�
   };
   const { restrictTurnTools: rt } = loadRealRestrictFns({ capEnabled: false, log });
   const p1 = rt(ptcAgent, { mode: 'all', bucket: 'owner', chatId: 'c', personaTools: null });
-  assert.equal(p1.ok, true);
-  assert.equal(p1.nothing, true);
-  assert.equal(p1.ptc, true);
-  assert.equal(typeof p1.off, 'function');
-  p1.off();
+  assert.equal(p1.ok, false);
+  assert.equal(p1.fatal, true);
+  assert.equal(p1.code, 'E_PTC_UNSUPPORTED');
+  assert.match(String(p1.reason), /PTC 预设无法校验工具权限/);
+  assert.equal(p1.off, undefined, 'PTC 根失败不应留下待释放句柄');
   const p2 = rt(ptcAgent, { mode: 'all', bucket: 'owner', chatId: 'c', personaTools: null });
-  assert.equal(p2.ptc, true);
+  assert.equal(p2.code, 'E_PTC_UNSUPPORTED');
   assert.equal(warns.filter((w) => w.includes('PTC 预设')).length, 1, 'PTC 提示只 warn 一次');
   // noTools 内部轮遇 PTC 根仍 fail-closed（读不到可管理清单）
   const p3 = rt(ptcAgent, { mode: 'all', bucket: 'owner', chatId: 'c', noTools: true });

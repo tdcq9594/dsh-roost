@@ -22,7 +22,7 @@ import {
   listToolNames, planDenyTools, planGuestTools, planNoToolsDeny, planDenyAllTools, planPersonaTools,
   bindToolScope, TOOL_LIST_UNREADABLE,
 } from '../src/permissions.js';
-import { defaultStore, resolvePolicy } from '../src/capabilities.js';
+import { defaultStore, resolvePolicy, matchPattern } from '../src/capabilities.js';
 import { SUBSCRIPTION_TOOLS } from '../src/subscription-tools.js';
 import { TASK_TOOL_DESCRIPTION } from '../src/delegation-model.js';
 import { TASK_TURN_HINT, TASK_TURN_HINT_KEEP_READ_ONLY, taskTurnHintOf } from '../src/delegation-tool.js';
@@ -59,6 +59,7 @@ function loadRealRestrictFns({ capEnabled = false, extraPreknown = [], cfg = { p
     guestKeepTools: (c, b) => ['memory_search', 'qq_send', 'qq_close'],
     memberLookAllowed: () => false,
     protectOutputTools: (deny) => [...deny],
+    matchPattern,
     resolvePolicy,
     planForcedMainDeny: (pool) => (Array.isArray(pool) ? pool : []).filter((n) => !/^(?:qq_|memory_|roost_)/.test(n)),
     RAW_SUBAGENT_DENY: ['subagent', 'subagent_fork'],
@@ -223,7 +224,7 @@ function runHandleTurnSlice({ forced = false, capEnabled = false, mode = 'all', 
   });
 }
 
-test('034-2 默认主人私聊（mode=all、能力页关/开）每轮必调 restrictTurnTools；主人档读失败 warn 继续，非主人档仍中止', async () => {
+test('034-2 默认主人私聊（mode=all、能力页关/开）每轮必调 restrictTurnTools；068 起致命失败主人档同样中止', async () => {
   for (const capEnabled of [false, true]) {
     // 可读全量：走真实 restrictTurnTools，保留全量工具且不中止
     const { restrictTurnTools } = loadRealRestrictFns({ capEnabled });
@@ -238,7 +239,7 @@ test('034-2 默认主人私聊（mode=all、能力页关/开）每轮必调 rest
     assert.equal(ok.posts.length, 0);
     assert.equal(agent.session.id, 's1');
 
-    // 066：主人档读清单抛错 / 空清单 / 无读取 API → warn 继续本轮，不再回「工具权限检查暂时没通过」
+    // 068：主人档读清单抛错 / 空清单 / 无读取 API 均为致命失败 → 在模型调用前中止本轮
     for (const makeBad of [
       () => fakeAgent({ schemas: () => { throw new Error('kernel boom'); } }),
       () => fakeAgent({ schemas: () => [] }),
@@ -249,8 +250,9 @@ test('034-2 默认主人私聊（mode=all、能力页关/开）每轮必调 rest
         capEnabled, mode: 'all', bucket: 'owner', agent: badAgent,
         restrictImpl: (a, opts) => restrictTurnTools(badAgent, opts),
       });
-      assert.equal(badRun.sim.runs, 1, `cap=${capEnabled} 主人档读失败放宽继续本轮`);
-      assert.equal(badRun.posts.length, 0, '主人档不再回权限检查失败提示');
+      assert.equal(badRun.sim.runs, 0, `cap=${capEnabled} 主人档读失败致命必须中止`);
+      assert.equal(badRun.posts.length, 1, '主人档致命失败也回权限检查失败提示');
+      assert.ok(badRun.posts[0].includes('工具权限检查暂时没通过'));
       assert.ok(badRun.warns.some((w) => w.includes('收走本地工具')), '仍记录 warn 日志');
     }
 

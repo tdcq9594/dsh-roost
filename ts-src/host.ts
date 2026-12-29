@@ -40,7 +40,7 @@ import { createAvatarCache } from './avatar-cache.js';
 import { createMediaCache, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES } from './media-cache.js';
 import { createImageRefs } from './image-refs.js';
 import { createLocalFallbackFetcher } from './image-local-fallback.js';
-import { bucketOf, modeFor, describeSpeaker, rulesFor, planGuestTools, planDenyTools, planPersonaTools, planNoToolsDeny, planDenyAllTools, GUEST_KEEP_TOOLS, guestKeepTools, memberLookAllowed, AWAKE_DENY_TOOLS, protectOutputTools, isOwnerSender, shouldSteerTighten, listToolNames, readToolSchemas, bindToolScope, toolRegistrationAgent, turnToolAllowed } from './permissions.js';
+import { bucketOf, modeFor, describeSpeaker, rulesFor, planGuestTools, planDenyTools, planPersonaTools, planNoToolsDeny, planDenyAllTools, GUEST_KEEP_TOOLS, guestKeepTools, memberLookAllowed, AWAKE_DENY_TOOLS, protectOutputTools, isOwnerSender, shouldSteerTighten, listToolNames, readToolSchemas, bindToolScope, toolRegistrationAgent, turnToolAllowed, matchPattern } from './permissions.js';
 import { createQqToolState, buildOutputPrompt, registeredToolNames } from './qq-tool-state.js';
 import { resolvePolicy, dangerOf, BUCKETS, defaultStore, withExtraPool } from './capabilities.js';
 import { FEATURES, FEATURE_GROUPS, FEATURE_HOME, visibleFeatures, visibleGroups, readFeatures, readSettings, rawFeature, forcedDenyTools, patchForFeature, cannotEnable, featureDef, kindOf, normalizeSetting, isOff, isOn } from './features.js';
@@ -926,23 +926,23 @@ function makeLogger(ctx) {
  *
  * 返回空串 = 可以跑；非空串 = 必须放弃本轮的原因。
  *
- * 066 分档放宽（主人批准口径）：
- *   - 主人档（bucket === 'owner'）：任何 `!ok && !nothing`（含读清单失败 / API 缺失 /
- *     verify 失败）一律 warn 继续本轮，不再中止；
- *   - 非主人档：`tolerated:true`（仅外来自有层工具验证失败且 guard 已装）warn 继续；
- *     真正的致命失败（fatal / `E_TOOL_LIST_UNREADABLE`）仍跳过；
+ * 068 收口口径（PTC / 守卫 / 强制禁用无法验证时中止本轮）：
+ *   - 致命失败（`fatal:true`、`E_TOOL_LIST_UNREADABLE`、`E_PTC_UNSUPPORTED`）
+ *     一律跳过，**不看档位**——主人档同样中止；
+ *   - `tolerated:true`（仅外来自有层工具验证失败且 guard 已装）warn 继续；
  *   - `nothing:true`（读清单成功且确实没有要收的工具）放行，但不得绕过致命失败；
- *   - `strict:true`（强制委派主轮、所有宿主内部轮）：非主人档任何 `!ok && !nothing` 都跳过；
- *   - `strict:false`（非强制普通轮）：仅保留真正的非 fatal 软失败 warn 续跑口径。
+ *   - 剩余非 fatal 软失败：主人档 warn 继续；非主人档 `strict:true`（强制委派主轮、
+ *     所有宿主内部轮）跳过，`strict:false`（非强制普通轮）保留 warn 续跑口径。
  */
 export function restrictTurnSkipReason(cut: any, { strict = false, bucket = '' }: { strict?: boolean; bucket?: string } = {}): string {
   if (!cut || typeof cut !== 'object') return '收工具结果为空';
   if (cut.ok === true) return '';
   const reason = String(cut.reason || '收工具未落地');
-  if (bucket === 'owner') return '';
   if (cut.tolerated === true) return '';
-  if (cut.fatal === true || cut.code === 'E_TOOL_LIST_UNREADABLE') return reason;
+  if (cut.fatal === true) return reason;
+  if (cut.code === 'E_TOOL_LIST_UNREADABLE' || cut.code === 'E_PTC_UNSUPPORTED') return reason;
   if (cut.nothing === true) return '';
+  if (bucket === 'owner') return '';
   return strict ? reason : '';
 }
 
@@ -1468,9 +1468,9 @@ export function apply(ctx) {
     };
   }
 
-  /** 失败结果是否属于「必须 fail-closed」的致命失败（fatal 或读清单失败码） */
+  /** 失败结果是否属于「必须 fail-closed」的致命失败（fatal 或读清单失败码 / PTC 不支持码） */
   function restrictFailureFatal(cut) {
-    return cut?.fatal === true || cut?.code === 'E_TOOL_LIST_UNREADABLE';
+    return cut?.fatal === true || cut?.code === 'E_TOOL_LIST_UNREADABLE' || cut?.code === 'E_PTC_UNSUPPORTED';
   }
 
   /** 旧路 base 阶段：按人格 / 档位白名单算基础 deny；读失败返回 fatal，合法无工具返回空 deny */
@@ -1484,7 +1484,8 @@ export function apply(ctx) {
 
   /**
    * 066：识别 PTC 根预设（清单仅返回保留程序入口 run_code，没有其它可管理工具）。
-   * `tools.restrict({deny})` 不能点名 run_code（保留 PTC 程序入口），这种轮次跳过内核掩码。
+   * 068：`tools.restrict({deny})` 不能点名 run_code，PTC 程序内又能调用宿主全部工具，
+   * 因此这种轮次无法校验权限——直接按致命失败中止本轮（所有档位，含 owner）。
    */
   function ptcRootOf(agent, t) {
     if (typeof t?.getAll !== 'function') return false;
@@ -1499,6 +1500,19 @@ export function apply(ctx) {
   }
 
   function restrictTurnTools(agent, { mode, bucket, chatId, personaTools, denyExtra = [], noTools = false, denyAll = false, extraAllow = [], forceMain = false, keepReadOnly = false, reviewOnly = false }: { mode?: any; bucket?: any; chatId?: any; personaTools?: any; denyExtra?: any[]; noTools?: boolean; denyAll?: boolean; extraAllow?: string[]; forceMain?: boolean; keepReadOnly?: boolean; reviewOnly?: boolean; [key: string]: any }): any {
+    /**
+     * 068：把 `capabilities.json` 的 `forceDeny` 模式（允许 `mcp__demo__*` 通配）
+     * 按当前实际工具名展开成具体名——旧路 `planDenyTools` 只按字面名求交，不展开会静默漏收。
+     */
+    function expandForceDenyPatterns(patterns, names) {
+      if (!Array.isArray(patterns) || !patterns.length) return [];
+      const out = new Set<string>();
+      for (const pattern of patterns) {
+        if (typeof pattern !== 'string' || !pattern) continue;
+        for (const n of names) if (matchPattern(n, pattern)) out.add(n);
+      }
+      return [...out];
+    }
     const rawT = agent?.ctx?.tools;
     if (!rawT || typeof rawT.restrict !== 'function') {
       return { ok: false, reason: '这个 agent 的 tools 服务没有 restrict（版本差异）', fatal: true };
@@ -1593,15 +1607,17 @@ export function apply(ctx) {
     }
 
     /**
-     * 066：PTC 根预设（清单只有保留程序入口 run_code）跳过内核掩码，不调 restrict 点名 run_code。
+     * 068：PTC 根预设（清单只有保留程序入口 run_code）无法校验工具权限（run_code
+     * 不能点名 deny，程序内却能调用全部宿主工具）→ 致命失败中止本轮，不得继续跑 PTC 程序。
      * 放在 noTools / denyAll / reviewOnly 之后：那些内部轮「无工具」要求仍严，读不到可管理清单仍 fail-closed。
      */
     if (ptcRootOf(agent, t)) {
+      const reason = 'PTC 预设无法校验工具权限（请切回 standard 预设）';
       if (!(log as any)._ptcWarned) {
         (log as any)._ptcWarned = true;
-        log.warn('检测到 PTC 预设，本轮跳过工具掩码，建议切回 standard 预设');
+        log.warn(reason);
       }
-      return { ok: true, nothing: true, off: () => {}, ptc: true };
+      return { ok: false, fatal: true, code: 'E_PTC_UNSUPPORTED', reason };
     }
 
     /**
@@ -1643,7 +1659,29 @@ export function apply(ctx) {
      * 「启用能力策略」。那也得真的发不出去——否则页面上关着、实际能用，
      * 是最坏的一种不一致。
      */
-    const forced = (forcedDenyTools as (cfg: any, store: any, pool?: any) => string[])(cfg, capStore.get());
+    /**
+     * 068：旧路同样保留 `capabilities.json` 的 `forceDeny`（市场撤回 / 面板强制禁用），
+     * 能力策略失败回退旧档位规则后不得丢失。读取失败按空；模式先按实际工具名展开成具体名。
+     */
+    let capNow: any = null;
+    try { capNow = capStore.get(); } catch { capNow = null; }
+    const forceDenyPatterns = Array.isArray(capNow?.forceDeny) ? capNow.forceDeny : [];
+    let forceDenyExpanded: string[] = [];
+    if (forceDenyPatterns.length) {
+      try {
+        const read = listToolNames(t);
+        if (read.ok) {
+          const names = extraNames.length ? [...new Set([...read.names, ...extraNames])] : read.names;
+          forceDenyExpanded = expandForceDenyPatterns(forceDenyPatterns, names);
+        }
+      } catch {
+        forceDenyExpanded = [];
+      }
+    }
+    const forced = [...new Set([
+      ...(forcedDenyTools as (cfg: any, store: any, pool?: any) => string[])(cfg, capNow ?? {}),
+      ...forceDenyExpanded,
+    ])];
     /**
      * 订阅中心 S2b（旧路，能力策略没启用时）：三工具默认收走，只有本轮
      * `extraAllow` 显式点名才从默认 deny 里摘出来；但 `denyExtra` / `forced` /
