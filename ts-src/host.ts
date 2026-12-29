@@ -265,7 +265,14 @@ const chatLogLabel = (name: any, chatId: any): string => String(name ?? '').trim
  * 过滤，两边都对不上 —— 四个接口页全空，还误报「框架没提供频道方法」。
  * 现在兜底也回真实分组，面板不需要为兜底单独写一套判定。
  */
-export const CHANNEL_QQ_FALLBACK = new Map([
+/** 官方已下线的频道接口：旧框架仍可能下发，展示/兜底前统一过滤。 */
+export const CHANNEL_QQ_OFFLINE = [
+  'getSchedules', 'getSchedule', 'postSchedule', 'patchSchedule', 'deleteSchedule',
+  'postGuildAnnounces', 'deleteGuildAnnounces',
+];
+const CHANNEL_QQ_OFFLINE_SET = new Set(CHANNEL_QQ_OFFLINE);
+
+const CHANNEL_QQ_FALLBACK_ENTRIES = [
   /* 频道与子频道 */
   ...[
     'getChannel', 'updateChannel', 'deleteChannel', 'getGuild', 'getGuildChannels', 'createGuildChannel',
@@ -297,7 +304,26 @@ export const CHANNEL_QQ_FALLBACK = new Map([
   ...['getGuildApiPermission', 'postGuildApiPermissionDemand'].map((k) => [k, '频道·API权限']),
   /* 音频 */
   ...['audioControl', 'putMic', 'deleteMic'].map((k) => [k, '频道·音频']),
-] as [string, string][]);
+] as [string, string][];
+
+export const CHANNEL_QQ_FALLBACK = new Map(
+  CHANNEL_QQ_FALLBACK_ENTRIES.filter(([k]) => !CHANNEL_QQ_OFFLINE_SET.has(k)),
+);
+
+/** 框架下发的 `qq.methods` 清单 → 频道方法视图：先过滤已下线接口，再保留 deprecated 等标记。 */
+export function channelMethodsOf(index: any): { hasGroup: boolean, methods: Record<string, any>, fallback: boolean } {
+  const entries: [string, any][] = Object.entries(index && typeof index === 'object' ? index : {});
+  const hasGroup = entries.some(([, v]) => String(v?.group || '').trim());
+  const online = entries.filter(([k]) => !CHANNEL_QQ_OFFLINE_SET.has(k));
+  const methods = hasGroup
+    ? Object.fromEntries(online.filter(([, v]) => String(v?.group || '').startsWith('频道')))
+    : Object.fromEntries(
+        online
+          .filter(([k]) => CHANNEL_QQ_FALLBACK.has(k))
+          .map(([k, v]) => [k, { ...v, group: CHANNEL_QQ_FALLBACK.get(k) || '频道' }]),
+      );
+  return { hasGroup, methods, fallback: !hasGroup };
+}
 
 /**
  * 机器人自身设置：用**机器人身份**（AppID/Secret → access_token）能改的东西。
@@ -11762,7 +11788,7 @@ export function apply(ctx) {
   timers.every(() => {
     if (paused()) return;
     if (cfg.awake?.enabled === false) return;
-    controlledTurns.withAwake(() => awake.wakeGroups()).catch((e) => log.warn(`群主动失败：${e?.message ?? e}`));
+    controlledTurns.withAwake(() => awake.wakeGroups(), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean)).catch((e) => log.warn(`群主动失败：${e?.message ?? e}`));
   }, 5 * 60_000, '群主动检查');
 
   /**
@@ -25469,20 +25495,8 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
             const r = await roost.rpc('qq.methods', {});
             channelQqIndex = r?.risks && typeof r.risks === 'object' ? r.risks : {};
           }
-          const entries: [string, any][] = Object.entries(channelQqIndex);
-          /**
-           * 框架带 group 就按 group 筛；不带（旧框架 / 运行副本没同步）就用
-           * 本地兜底名单，并回 `fallback:true` 让面板说明白。
-           */
-          const hasGroup = entries.some(([, v]) => String(v?.group || '').trim());
-          const methods = hasGroup
-            ? Object.fromEntries(entries.filter(([, v]) => String(v?.group || '').startsWith('频道')))
-            : Object.fromEntries(
-                entries
-                  .filter(([k]) => CHANNEL_QQ_FALLBACK.has(k))
-                  .map(([k, v]) => [k, { ...v, group: CHANNEL_QQ_FALLBACK.get(k) || '频道' }]),
-              );
-          send(res, 200, { ok: true, methods, fallback: !hasGroup });
+          const { methods, fallback } = channelMethodsOf(channelQqIndex);
+          send(res, 200, { ok: true, methods, fallback });
         } catch (e) {
           send(res, 200, { ok: false, message: String(e?.message || e), methods: {} });
         }
@@ -25510,11 +25524,9 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
           return send(res, 200, { ok: false, message: `拿不到方法表：${e?.message || e}` });
         }
         const meta = channelQqIndex[method];
-        /** 与 `/channel/methods` 同口径：有 group 按 group，没有就按兜底名单 */
-        const hasGroup = Object.values(channelQqIndex).some((v: any) => String(v?.group || '').trim());
-        const isChannel = hasGroup
-          ? Boolean(meta && String(meta.group || '').startsWith('频道'))
-          : Boolean(meta && CHANNEL_QQ_FALLBACK.has(method));
+        /** 与 `/channel/methods` 同口径：有 group 按 group，没有就按兜底名单；已下线接口一律拒绝 */
+        const { methods } = channelMethodsOf(channelQqIndex);
+        const isChannel = Boolean(meta && Object.hasOwn(methods, method));
         if (!isChannel) {
           return send(res, 403, { ok: false, message: `不是频道相关方法：${method || '(空)'}` });
         }
@@ -26846,7 +26858,7 @@ function memoryStatic(chat = null, deepOverride = null, { live = false }: any = 
         const body = await readBody(req);
         try {
           if (body?.target === 'group') {
-            const r = await controlledTurns.withAwake(() => awake.wakeGroups());
+            const r = await controlledTurns.withAwake(() => awake.wakeGroups(), (cfg.awake?.groups || []).map(g => g?.chatId).filter(Boolean));
             return send(res, 200, { ok: true, results: r });
           }
           /**

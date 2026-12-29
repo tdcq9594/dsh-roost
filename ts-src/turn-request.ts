@@ -15,9 +15,16 @@ const scopes = ['proactive:write', 'agent:write', 'message:write'];
 const success = new Set(['sent', 'review', 'dry', 'skipped']);
 const consumed = new Set(['inflight', 'sent', 'review', 'unknown']);
 const deliveryStatus = new Map([['sent', 200], ['review', 202], ['dry', 200]]);
+/** 未传群列表的 withAwake 沿用旧口径：唤醒期间全部群互斥 */
+const ANY_GROUP = '*';
 
 function hash(...items) {
   return createHash('sha256').update(JSON.stringify(items)).digest('hex');
+}
+
+/** 消息正文与受控回合 context 共用同一内容哈希口径 */
+function textHash(v) {
+  return hash(String(v ?? '').trim());
 }
 
 function requestIdentity(channel, extId, requestId) {
@@ -120,7 +127,8 @@ function inflightReceipt(job, at) {
   const identity = requestIdentity(job.source, job.extId, job.requestId);
   return {
     room: hash(job.chatId), ...identity,
-    digest: hash(job.chatId, job.reason, job.context), content: hash(job.context.trim()),
+    digest: hash(job.chatId, job.reason, job.context),
+    textHash: textHash(job.context), content: textHash(job.context),
     at, state: 'inflight', status: 409,
   };
 }
@@ -324,7 +332,7 @@ async function schedule(host, job, entry, queue) {
 }
 
 function busy(state, queue, id, entry) {
-  if (state.waking) return true;
+  if (state.wakingIds.has(id) || state.wakingIds.has(ANY_GROUP)) return true;
   if (state.running.has(id)) return true;
   if (state.pending.has(id)) return true;
   if (!queue || queue.isBusy(id)) return true;
@@ -376,9 +384,9 @@ async function run(host, state, job) {
 
 function messageConflict(rows, room, extId, body) {
   const { key } = requestIdentity('pluginCall', extId, body.requestId);
-  if (rows.some(r => r.key === key)) return true;
-  const content = hash(String(body.text || '').trim());
-  return inRoom(rows, room).some(r => r.content === content);
+  if (body.requestId !== undefined && rows.some(r => r.key === key)) return true;
+  const content = textHash(body.text);
+  return inRoom(rows, room).some(r => (r.textHash ?? r.content) === content);
 }
 
 function rememberMessage(messages, room, t) {
@@ -401,8 +409,10 @@ function acceptedMessage(out) {
 }
 
 function messageBlocked(host, state, ctx) {
+  if (state.wakingIds.has(ctx.id) || state.wakingIds.has(ANY_GROUP)) return true;
   if (state.running.has(ctx.id)) return true;
   if (state.pending.has(ctx.id)) return true;
+  if ((state.messages.get(ctx.room) || 0) > ctx.t) return true;
   return messageConflict(receipts(host.file, ctx.t), ctx.room, ctx.client.extId, ctx.body);
 }
 
@@ -438,21 +448,38 @@ function awakeAllowed(host, id) {
   } catch { return false; }
 }
 
-async function withAwake(state, wake) {
-  if (state.running.size || state.waking) return [];
-  state.waking = true;
-  try { return await wake(); } finally { state.waking = false; }
+function groupIdsOf(groups) {
+  if (groups === undefined || groups === null) return null;
+  const raw = groups instanceof Set ? [...groups] : (Array.isArray(groups) ? groups : [groups]);
+  return [...new Set(raw.map(id => String(id ?? '').trim()).filter(Boolean))];
+}
+
+/** 传入涉及群列表时只占这些群的唤醒位；缺省退化为无运行/唤醒时才进入。 */
+async function withAwake(state, wake, groups) {
+  const ids = groupIdsOf(groups);
+  if (ids === null) {
+    if (state.running.size || state.wakingIds.size) return [];
+    state.wakingIds.add(ANY_GROUP);
+    try { return await wake(); } finally { state.wakingIds.delete(ANY_GROUP); }
+  }
+  const free = ids.filter(id => !state.wakingIds.has(id) && !state.running.has(id) && !state.pending.has(id));
+  if (!free.length) return [];
+  free.forEach(id => state.wakingIds.add(id));
+  try { return await wake(); } finally { free.forEach(id => state.wakingIds.delete(id)); }
 }
 
 /** 插件回合和自驱回访共用宿主的同群队列、判定器、主动配额与发送回执。
  * 同步预占落盘后才允许生成；不确定投递不重试。持久化键不含原话、令牌或明文目标。 */
 export function createControlledTurns(deps) {
   const host = { ...deps, now: deps.now ?? Date.now };
-  const state = { running: new Set<string>(), pending: new Set<string>(), messages: new Map<string, number>(), waking: false };
+  const state = {
+    running: new Set<string>(), pending: new Set<string>(),
+    messages: new Map<string, number>(), wakingIds: new Set<string>(),
+  };
   return {
     run: job => run(host, state, job),
     message: (args, original) => message(host, state, args, original),
-    withAwake: wake => withAwake(state, wake),
+    withAwake: (wake, groups?) => withAwake(state, wake, groups),
     awakeAllowed: id => awakeAllowed(host, id),
   };
 }
