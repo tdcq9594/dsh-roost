@@ -348,9 +348,9 @@ test('B32-12 面板 / 手册 / README 出现「约 20%」且不再出现「约 3
   assert.equal(readRepo('test/compact.test.js').includes('thresholdRatio: 0.3'), false, 'compact.test.js 注释同步 0.2');
 });
 
-test('B32-13 版本与边界守护：package.json 保持 1.5.2，closing.text 文案与 compact autoSwap 默认不动', () => {
+test('B32-13 版本与边界守护：package.json 保持 1.5.3，closing.text 文案与 compact autoSwap 默认不动', () => {
   const pkg = JSON.parse(readRepo('package.json'));
-  assert.equal(pkg.version, '1.5.2', '发版后版本应为 1.5.2');
+  assert.equal(pkg.version, '1.5.3', '发版后版本应为 1.5.3');
   withFreshData(() => {
     const closing = closingMod.createClosing();
     closing.set('u13', { point: '文案核对', resume: '接着聊', kind: 'c2c' });
