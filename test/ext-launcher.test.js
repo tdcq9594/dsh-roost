@@ -129,3 +129,14 @@ test('G3-16 缺 secrets 真 spawn：仍启动成功，扩展拿到空令牌', (t
   assert.equal(child.ROOST_API_TOKEN, '');
   assert.equal(typeof LAUNCHER, 'string');
 });
+
+test('G3-17 共享依赖目录透传：ROOST_DEPS_DIR 原样给 MCP 子进程，未设时不写键，其它私有路径仍剥离', (t) => {
+  const f = fixture(t);
+  const p0 = planLaunch({ env: f.env });
+  assert.equal(p0.childEnv.ROOST_DEPS_DIR, undefined, '父环境没有 ROOST_DEPS_DIR 时不应凭空写键');
+  const deps = join(f.dir, 'deps');
+  const p = planLaunch({ env: { ...f.env, ROOST_DEPS_DIR: deps } });
+  assert.equal(p.childEnv.ROOST_DEPS_DIR, deps, 'ROOST_DEPS_DIR 应透传给 MCP 子进程');
+  assert.equal(p.childEnv.ROOST_LAUNCHER_DIR, undefined, 'ROOST_LAUNCHER_DIR 仍不得透传');
+  assert.equal(p.childEnv.ROOST_PARENT_SECRET, undefined, '父环境敏感变量仍剥离');
+});
