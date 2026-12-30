@@ -7,7 +7,8 @@
  *
  * 三条硬约束：
  *  1. 受管块里没有令牌明文、没有 `!!js`、没有 `${...}` —— 值完全不经 DSH 配置层；
- *  2. 扩展进程 env **只有**三个业务变量（TOKEN / URL / EXT_ID）+ 最小系统变量，
+ *  2. 扩展进程 env **只有**三个业务变量（TOKEN / URL / EXT_ID）+ 最小系统变量
+ *     （以及受管块显式注入的共享依赖目录 `ROOST_DEPS_DIR`，只放行这一个共享路径），
  *     拿不到 `dataDir` 全路径、`ROOST_LAUNCHER_DIR` 或任何私有文件路径；
  *  3. secrets 缺失时**注入空串**而不是崩：扩展调 `/v1` 得 401 → 记
  *     `ext.auth_failed` 审计 → 面板显示「扩展鉴权失败」，不静默失联。
@@ -33,6 +34,11 @@ import { normalizeConfigSpec, envOf } from './ext-config.js';
 const SYSTEM_ENV_KEYS = [
   'PATH', 'Path', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'LANG', 'LC_ALL',
 ];
+/**
+ * 除系统变量外唯一原样透传的宿主路径：`ROOST_DEPS_DIR`（受管块显式注入、
+ * 扩展文档承诺可读）。`ROOST_LAUNCHER_DIR` / dataDir 等私有路径仍剥离。
+ */
+const PASSTHROUGH_ENV_KEYS = [...SYSTEM_ENV_KEYS, 'ROOST_DEPS_DIR'];
 
 const EXT_ID_RE = /^[a-z][a-z0-9-]{1,31}$/;
 
@@ -69,7 +75,7 @@ export function planLaunch({ env = process.env, readJsonFn = readJson } = {}) {
   const token = typeof secret?.token === 'string' ? secret.token : '';
 
   const childEnv = {};
-  for (const k of SYSTEM_ENV_KEYS) {
+  for (const k of PASSTHROUGH_ENV_KEYS) {
     if (typeof env[k] === 'string') childEnv[k] = env[k];
   }
   childEnv.ROOST_API_TOKEN = token;
