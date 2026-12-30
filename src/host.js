@@ -13267,6 +13267,12 @@ export function apply(ctx) {
          * 那时才写得出「群号 763366431」。绑不绑是两套文案，不能混着写：
          * 没绑还写「群号」就是编的，模型会拿它去认群，换机器人就对不上了。
          */
+        /** S38：告诉模型回传扩展工具时要填的 chatId（群聊带 group: 前缀，私聊用 openid）。 */
+        function chatIdHint(isGroup, fullId) {
+            if (!fullId)
+                return '';
+            return `扩展工具要回传这个会话时，chatId 填 ${isGroup ? `group:${fullId}` : fullId}。`;
+        }
         function sceneText(scene) {
             /**
              * **场景必须由调用方给**（2026-11-22）。
@@ -13306,6 +13312,7 @@ export function apply(ctx) {
                 isGroup
                     ? `你现在在 QQ 群${s.name ? `「${s.name}」` : ''}里说话（${mark}）。这是群聊，不是私聊。`
                     : `你现在在和${s.name ? `「${s.name}」` : '对方'}私聊（${mark}）。`,
+                chatIdHint(isGroup, fullId),
             ];
             if (s.sender) {
                 const who = s.uin ? `${s.sender} / QQ ${s.uin}` : s.sender;
